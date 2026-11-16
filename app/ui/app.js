@@ -314,6 +314,7 @@ function render(snapshot) {
   }
 
   renderArmed(snapshot.armed ?? null);
+  renderUpdate(snapshot.update_available ?? null);
 
   const all = snapshot.jobs ?? [];
   const running = all.filter((job) => job.state === "running");
@@ -979,6 +980,61 @@ function updateActivity(jobs) {
       hideActivity();
     }, ACTIVITY_SETTLE);
   }
+}
+
+// ------------------------------------------------------------ a new release
+
+// Which version has already been mentioned. The snapshot carries the finding
+// on every tick, and news repeated twice a second is not news.
+let updateShown = null;
+
+// Offered rather than applied. The installer comes down as an ordinary
+// download -- same engine, same list, same resume -- and running it stays
+// the user's to do: swapping out a program while somebody is using it is not
+// a thing to do behind their back.
+function renderUpdate(found) {
+  if (!found || updateShown === found.version) return;
+  updateShown = found.version;
+
+  const box = $("notices");
+  const note = document.createElement("div");
+  note.className = "notice good";
+
+  const text = document.createElement("p");
+  const strong = document.createElement("strong");
+  // textContent: this came off the network, and a version is a string
+  // somebody else chose.
+  strong.textContent = `DivinePulse ${found.version}`;
+  text.append(strong, " has been published.");
+
+  const get = document.createElement("button");
+  get.className = "primary";
+  get.textContent = "Download it";
+  get.onclick = async () => {
+    get.disabled = true;
+    try {
+      await invoke("add_download", { url: found.download_url, filename: null });
+      note.remove();
+      box.hidden = box.childElementCount === 0;
+      toast("The installer is downloading. Run it once it finishes.");
+      refresh();
+    } catch (error) {
+      get.disabled = false;
+      toast(String(error), true);
+    }
+  };
+
+  const dismiss = document.createElement("button");
+  dismiss.className = "ghost";
+  dismiss.textContent = "Not now";
+  dismiss.onclick = () => {
+    note.remove();
+    box.hidden = box.childElementCount === 0;
+  };
+
+  note.append(text, get, dismiss);
+  box.append(note);
+  box.hidden = false;
 }
 
 // ---------------------------------------------------------------------------

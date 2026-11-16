@@ -2145,6 +2145,13 @@ button.icon.quiet:hover {
   border-radius: 8px;
 }
 
+/* Good news gets the accent rather than the warning colour. A new release is
+   not a problem the user has to deal with, and an amber bar beside it would
+   say it was. */
+.notice.good {
+  border-left-color: var(--accent);
+}
+
 .notice p {
   flex: 1;
   margin: 0;

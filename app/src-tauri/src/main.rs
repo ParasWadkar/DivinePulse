@@ -27,6 +27,7 @@ mod batch;
 mod fileicon;
 mod opened;
 mod state;
+mod update;
 mod verify;
 use state::AppState;
 
@@ -956,6 +957,7 @@ fn main() {
             start_endpoint(app.handle().clone());
             start_web(app.handle().clone());
             start_rpc(app.handle().clone());
+            start_update_checks(app.handle().clone());
 
             // Started by the Run key at sign-in: come up in the tray rather
             // than throwing a window at someone who has just logged in.
@@ -1011,6 +1013,29 @@ fn restore_downloads(app: AppHandle) {
         let restored = app.state::<AppState>().engine.restore_interrupted().await;
         if restored > 0 {
             let _ = app.emit("restored", restored);
+        }
+    });
+}
+
+/// Looks, now and then, for a release newer than this one.
+///
+/// Spawned and never awaited: nothing in the app waits on the answer, and a
+/// machine with no network should notice no difference at all. What it finds
+/// is left on the state for the next snapshot to carry out, rather than
+/// emitted, because the first look can easily finish before anyone is
+/// looking at the window.
+fn start_update_checks(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let running = app.package_info().version.to_string();
+        tokio::time::sleep(update::FIRST_LOOK).await;
+        loop {
+            let state = app.state::<AppState>();
+            let proxy = state.proxy(update::RELEASES_URL).await;
+            if let Some(found) = update::look(&running, &proxy).await {
+                tracing::info!(version = %found.version, "a newer release is published");
+                state.note_update(found);
+            }
+            tokio::time::sleep(update::EVERY).await;
         }
     });
 }

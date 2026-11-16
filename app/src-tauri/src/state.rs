@@ -28,6 +28,13 @@ pub struct AppState {
     /// change settings; the browser kill switch does not apply to it, which
     /// is the whole point of a switch the app can still reach.
     client: ClientInfo,
+    /// A published release newer than this one, once a check has found one.
+    ///
+    /// Kept here rather than announced, for the same reason as `opened`: the
+    /// first check can finish before anybody has the History pane open or
+    /// the window in front of them, and a notice sent into nothing is lost.
+    /// It rides out on every snapshot instead, like `store_error`.
+    update: std::sync::Mutex<Option<crate::update::Available>>,
     /// Files the shell opened with this app, waiting for the window to ask.
     ///
     /// Kept rather than only announced, because a double-click can launch the
@@ -49,7 +56,15 @@ impl AppState {
             store,
             store_error,
             client: ClientInfo { name: "desktop".to_owned(), client_id: None },
+            update: std::sync::Mutex::new(None),
             opened: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Records a newer release for the window to mention.
+    pub fn note_update(&self, found: crate::update::Available) {
+        if let Ok(mut update) = self.update.lock() {
+            *update = Some(found);
         }
     }
 
@@ -154,6 +169,7 @@ impl AppState {
             "queues": queues,
             "armed": armed,
             "store_error": self.store_error,
+            "update_available": self.update.lock().ok().and_then(|found| found.clone()),
         }))
     }
 
@@ -259,6 +275,7 @@ mod tests {
             store: None,
             store_error: Some("a database from the future".into()),
             client: ClientInfo { name: "test".to_owned(), client_id: None },
+            update: std::sync::Mutex::new(None),
             opened: std::sync::Mutex::new(Vec::new()),
         };
 

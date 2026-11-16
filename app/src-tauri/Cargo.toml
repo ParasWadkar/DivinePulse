@@ -19,6 +19,9 @@ idm-store = { path = "../../crates/idm-store" }
 idm-torrent = { path = "../../crates/idm-torrent" }
 serde = { workspace = true }
 serde_json.workspace = true
+# Asking GitHub whether a newer release exists. Already in the binary by way
+# of the engine; naming it here is what lets the window ask on its own behalf.
+reqwest.workspace = true
 tauri = { version = "2.11.6", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2.4.5"
 # The native folder picker for the download-folder setting. The stable 2.x line:
