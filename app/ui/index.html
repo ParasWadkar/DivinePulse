@@ -188,7 +188,10 @@
 
         <main>
           <section id="panel-active" class="panel" role="tabpanel" aria-labelledby="tab-active">
-            <div class="activity">
+            <!-- Starts away: an app opened to nothing has no activity to
+                 report, and a card reading 0 B/s is a worse answer than no
+                 card. The first running download brings it in. -->
+            <div id="activity" class="activity is-idle" hidden>
               <div class="activity-chart">
                 <h2>Download activity</h2>
                 <canvas id="graph" height="96"></canvas>

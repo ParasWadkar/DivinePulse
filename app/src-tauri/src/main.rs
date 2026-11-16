@@ -853,6 +853,18 @@ fn opened_files(state: State<'_, AppState>) -> Vec<String> {
     state.take_opened()
 }
 
+/// Saves a file dropped on the window and answers with its path.
+///
+/// The window hands over bytes rather than a path because a webview will not
+/// say where a dropped file came from. Writing it out turns a drop back into
+/// the thing the rest of the app already understands: a `.torrent` on disk,
+/// which the window then adds exactly as it adds a double-clicked one.
+#[tauri::command]
+fn stage_dropped_file(name: String, bytes: Vec<u8>) -> Result<String, String> {
+    let dir = idm_ipc::state_dir().join("dropped");
+    opened::stage(&dir, &name, &bytes).map(|path| display_path(&path))
+}
+
 /// Remembers files the shell opened with this app, and tells the window.
 fn handle_opened_files(app: &AppHandle, files: Vec<String>) {
     if files.is_empty() {
@@ -935,6 +947,7 @@ fn main() {
             choose_folder,
             browser_setup,
             opened_files,
+            stage_dropped_file,
             quit,
         ])
         .setup(|app| {

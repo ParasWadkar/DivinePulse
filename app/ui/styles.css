@@ -571,6 +571,30 @@ h2:first-child {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
+  transition:
+    opacity 500ms ease,
+    transform 500ms ease;
+}
+
+/* Gone when there is nothing to show. A card reading `0 B/s` above an empty
+   list is a worse answer to "what is happening" than no card at all.
+
+   Faded rather than switched off, and slower than the 120–300ms this file
+   uses elsewhere, because this one plays at the end of a download: the last
+   speed should be allowed to settle on screen before the card leaves. The
+   `hidden` attribute cannot do it — it is `display: none !important` above,
+   which no transition can animate and which would take the canvas down to
+   zero width, where `drawGraph` gives up. So the opacity runs first and
+   `hidden` follows once it has finished. */
+.activity.is-idle {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity {
+    transition: none;
+  }
 }
 
 .activity-chart {

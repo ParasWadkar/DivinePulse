@@ -331,6 +331,8 @@ function render(snapshot) {
   $("engine-text").className = "";
   $("engine-text").textContent = running.length ? `${running.length} downloading` : "";
 
+  updateActivity(all);
+
   // History is a list of finished things, so a thing finishing while the
   // pane is open should appear without leaving the tab and coming back.
   const nowSettled = all.filter(settled).map((job) => job.id);
@@ -902,6 +904,81 @@ function showGraphTip(event) {
 
 function hideGraphTip() {
   $("graph-tip").hidden = true;
+}
+
+// --------------------------------------------------------- the activity card
+
+// How long the card stays after the last download settles, and how long it
+// then takes to go. The wait is there so the speed dropping to zero can be
+// read rather than snatched off the screen; the fade matches the 500ms in
+// styles.css with a little room, since `hidden` must not land early.
+const ACTIVITY_SETTLE = 2500;
+const ACTIVITY_FADE = 560;
+
+// The card starts hidden -- see the markup -- because an app opened to
+// nothing has no activity to report.
+let activityShown = false;
+let activitySettle = null;
+let activityFade = null;
+
+// Paused, queued and reconnecting all count: those are downloads the user
+// means to come back to, and clearing the card out from under them would
+// read as having lost them. It is the same set `stat-active` counts.
+function anythingDoing(jobs) {
+  return jobs.some((job) => !settled(job));
+}
+
+function showActivity() {
+  clearTimeout(activitySettle);
+  clearTimeout(activityFade);
+  activitySettle = null;
+  activityFade = null;
+  if (activityShown) return;
+  activityShown = true;
+
+  const card = $("activity");
+  card.hidden = false;
+  // Reading a layout property forces `hidden` being gone to take effect
+  // before the class comes off, so the opacity has somewhere to animate
+  // from instead of jumping straight to full.
+  void card.offsetWidth;
+  card.classList.remove("is-idle");
+  // The canvas only just got its width back, and `drawGraph` gives up on a
+  // zero-width one.
+  drawGraph();
+}
+
+function hideActivity() {
+  if (!activityShown) return;
+  activityShown = false;
+
+  // The next download starts on a clean graph. The line and the peak belong
+  // to the run that just ended, and keeping them would make the next one
+  // look as though it began halfway through.
+  history.length = 0;
+  $("stat-peak").textContent = rate(0);
+
+  const card = $("activity");
+  card.classList.add("is-idle");
+  // A timer rather than `transitionend`, because `prefers-reduced-motion`
+  // takes the transition away and then the event never comes -- leaving an
+  // invisible card still holding its space.
+  activityFade = setTimeout(() => {
+    if (!activityShown) card.hidden = true;
+  }, ACTIVITY_FADE);
+}
+
+function updateActivity(jobs) {
+  if (anythingDoing(jobs)) {
+    showActivity();
+    return;
+  }
+  if (activityShown && activitySettle === null) {
+    activitySettle = setTimeout(() => {
+      activitySettle = null;
+      hideActivity();
+    }, ACTIVITY_SETTLE);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2385,7 +2462,41 @@ for (const name of ["dragleave", "drop"]) {
   });
 }
 
+// Kept in step with `MAX_DROPPED_BYTES` in opened.rs. Checked here as well so
+// that a dropped disc image is refused on the spot, rather than being read
+// into memory and carried across the IPC boundary only to be turned away.
+const MAX_DROPPED_BYTES = 10 * 1024 * 1024;
+
+// A dropped file arrives as bytes and nothing else -- the webview will not say
+// where it came from -- so the app writes it out and hands back a path, which
+// is the same thing a double-clicked `.torrent` gives us.
+async function startDroppedFiles(files) {
+  for (const file of files) {
+    try {
+      if (file.size > MAX_DROPPED_BYTES) {
+        throw new Error("that is too big to be a torrent");
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const path = await invoke("stage_dropped_file", {
+        name: file.name,
+        bytes: Array.from(bytes),
+      });
+      await invoke("add_download", { url: path, filename: null });
+    } catch (error) {
+      // textContent all the way down: a file name is chosen by whoever made
+      // the file.
+      toast(`${file.name} could not be started: ${error}`, true);
+    }
+  }
+  refresh();
+}
+
 window.addEventListener("drop", async (event) => {
+  const files = [...(event.dataTransfer?.files ?? [])];
+  if (files.length) {
+    await startDroppedFiles(files);
+    return;
+  }
   const text = event.dataTransfer?.getData("text")?.trim();
   if (!text) return;
   try {

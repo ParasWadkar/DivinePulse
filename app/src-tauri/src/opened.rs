@@ -1,4 +1,4 @@
-//! Files the shell hands to the app: a double-clicked `.torrent`.
+//! Files the shell hands to the app: a double-clicked or dropped `.torrent`.
 //!
 //! When Windows opens a file with a program it starts that program with the
 //! file's path as an argument. For this app that arrives in two ways: as the
@@ -11,8 +11,11 @@
 //! command line is not something to start reading files from on the strength
 //! of its name alone. The window asks for them and hands each to the engine,
 //! which reads the file and starts the torrent.
+//!
+//! A file dropped on the window is the same errand arriving by a different
+//! road, and [`stage`] puts it back on this one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How many files one launch may name. Selecting forty torrents in Explorer
 /// and pressing Enter does pass forty paths, and that is fine; a command line
@@ -46,6 +49,104 @@ where
         .filter(|arg| Path::new(arg).is_file())
         .take(MAX_FILES)
         .collect()
+}
+
+/// Largest dropped file accepted.
+///
+/// A `.torrent` is tens of kilobytes, so this is room for an unusually fat
+/// one and a refusal for anything that plainly is not one. The bytes travel
+/// through the window to get here, so the cap is what keeps a dropped disc
+/// image out of memory; it is not a judgement about the file.
+const MAX_DROPPED_BYTES: usize = 10 * 1024 * 1024;
+
+/// How long a staged file is kept before a later drop sweeps it away.
+///
+/// The engine reads the file once, at the start, and the torrent session
+/// keeps its own copy of the metadata from then on -- but there is no moment
+/// this module is told that happened. A day is long enough that nothing is
+/// ever pulled out from under a download, and short enough that the folder
+/// does not grow for the life of the install.
+const STAGED_LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Longest file name kept when staging. Anything longer is somebody playing.
+const MAX_NAME_CHARS: usize = 200;
+
+/// Writes a dropped file where the engine can read it, and returns the path.
+///
+/// A file dropped on the window arrives as bytes and nothing else: the
+/// webview will not say where it came from, and Tauri's own drag-drop --
+/// which would give the path -- cannot be had at the same time as the
+/// dragged *links* this window also has to accept. So the bytes are written
+/// out and the path handed on, which puts a drop back on the same road as a
+/// double-click.
+///
+/// The name comes from whoever made the file, so only its last component is
+/// used, and only after that component has been looked at: a name is not a
+/// path and must not be allowed to become one.
+pub fn stage(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    // Split on both separators whatever the platform, because the name was
+    // made somewhere else and a Windows path reaching a Unix build would
+    // otherwise keep its backslashes and arrive here intact.
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains(':') {
+        return Err("that file has no name to save it under".into());
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err("that file's name is too long".into());
+    }
+    if !Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("torrent")) {
+        return Err(format!("{name} is not a .torrent -- paste its address instead"));
+    }
+    if bytes.is_empty() {
+        return Err(format!("{name} is empty"));
+    }
+    if bytes.len() > MAX_DROPPED_BYTES {
+        return Err(format!("{name} is too big to be a torrent"));
+    }
+
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    sweep(dir);
+
+    // Stamped because two torrents are often both called `download.torrent`,
+    // and the name here is nobody's business but this folder's: a torrent is
+    // named by its own metadata, never by the file it arrived in. The
+    // counter is there because dropping several at once lands them all in
+    // the same millisecond, and the clock alone would let them overwrite one
+    // another on the way in.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis())
+        .unwrap_or_default();
+    let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("{stamp}-{seq}-{name}"));
+    std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
+/// Removes staged files older than [`STAGED_LIFETIME`].
+///
+/// Best effort throughout: a file that cannot be read or removed is left
+/// where it is. Failing to tidy is not a reason to refuse the drop the user
+/// is waiting on.
+fn sweep(dir: &Path) {
+    sweep_older_than(dir, std::time::SystemTime::now(), STAGED_LIFETIME);
+}
+
+/// [`sweep`] with the clock passed in, so a test can reach both answers
+/// without having to backdate a file.
+fn sweep_older_than(dir: &Path, now: std::time::SystemTime, lifetime: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(modified) = entry.metadata().and_then(|data| data.modified()) else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > lifetime) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -121,5 +222,79 @@ mod tests {
     fn nothing_at_all_is_fine() {
         assert!(torrent_files(Vec::<String>::new()).is_empty());
         assert!(torrent_files([""]).is_empty());
+    }
+
+    const TORRENT: &[u8] = b"d8:announce0:e";
+
+    #[test]
+    fn a_dropped_torrent_lands_where_a_double_clicked_one_would() {
+        // The round trip is the point: what `stage` writes must be something
+        // `torrent_files` accepts, or the two roads into the engine disagree.
+        let dir = tempfile::tempdir().unwrap();
+        let path = stage(dir.path(), "ubuntu.torrent", TORRENT).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), TORRENT);
+        assert_eq!(torrent_files([path.display().to_string()]).len(), 1);
+    }
+
+    #[test]
+    fn a_name_that_is_really_a_path_keeps_only_its_last_part() {
+        let dir = tempfile::tempdir().unwrap();
+        for attempt in ["../../escape.torrent", r"..\..\escape.torrent", "/etc/escape.torrent"] {
+            let path = stage(dir.path(), attempt, TORRENT).unwrap();
+            assert_eq!(path.parent(), Some(dir.path()), "{attempt} escaped to {path:?}");
+            assert!(path.to_str().unwrap().ends_with("escape.torrent"), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_nothing_usable_in_it_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for attempt in ["", "   ", ".", "..", "C:evil.torrent", "../"] {
+            assert!(stage(dir.path(), attempt, TORRENT).is_err(), "{attempt:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn anything_that_is_not_a_torrent_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for attempt in ["notes.txt", "movie.mkv", "torrent", "a.torrent.exe"] {
+            assert!(stage(dir.path(), attempt, TORRENT).is_err(), "{attempt} was accepted");
+        }
+        // The extension is matched the way the rest of this module matches it.
+        assert!(stage(dir.path(), "SHOUT.TORRENT", TORRENT).is_ok());
+    }
+
+    #[test]
+    fn an_empty_or_enormous_drop_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(stage(dir.path(), "empty.torrent", b"").is_err());
+        let huge = vec![0u8; MAX_DROPPED_BYTES + 1];
+        assert!(stage(dir.path(), "huge.torrent", &huge).is_err());
+        // Nothing was written for either, so a refusal costs no disk.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn two_drops_sharing_a_name_do_not_overwrite_each_other() {
+        // Dropping several at once puts them all in the same millisecond.
+        let dir = tempfile::tempdir().unwrap();
+        let first = stage(dir.path(), "download.torrent", b"d4:salt4:oncee").unwrap();
+        let second = stage(dir.path(), "download.torrent", b"d4:salt5:twicee").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"d4:salt4:oncee");
+        assert_eq!(std::fs::read(&second).unwrap(), b"d4:salt5:twicee");
+    }
+
+    #[test]
+    fn a_staged_file_is_swept_once_it_is_stale_and_not_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = stage(dir.path(), "old.torrent", TORRENT).unwrap();
+
+        sweep_older_than(dir.path(), std::time::SystemTime::now(), STAGED_LIFETIME);
+        assert!(path.exists(), "a fresh file was swept away");
+
+        let later = std::time::SystemTime::now() + STAGED_LIFETIME * 2;
+        sweep_older_than(dir.path(), later, STAGED_LIFETIME);
+        assert!(!path.exists(), "a stale file was left behind");
     }
 }
