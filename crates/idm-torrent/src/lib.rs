@@ -63,8 +63,18 @@ pub struct Progress {
     /// Bytes handed to other peers. Shown because a torrent is the one kind
     /// of download here that also sends.
     pub uploaded: u64,
+    pub upload_bytes_per_sec: f64,
     /// Peers actually connected, as opposed to known of.
     pub peers: u32,
+    /// Connected peers that already hold the whole torrent.
+    ///
+    /// Split out from [`Progress::peers`] because the two answer different
+    /// questions: how many connections there are, and how many of them can
+    /// actually supply what is missing. A swarm of forty leechers and no
+    /// seeder is a download that will not finish, and a bare count hides it.
+    pub seeders: u32,
+    /// Connected peers still missing some of it, so still taking.
+    pub leechers: u32,
 }
 
 /// What a torrent is doing, in the smallest set of states that are actually
@@ -197,7 +207,9 @@ impl Torrents {
             // verify of a large torrent is minutes of disk for an answer
             // librqbit wrote down when it stopped.
             fastresume: true,
-            ratelimits: limits(limit_bps),
+            // Unlimited upward at the start, because starting is downloading.
+            // `set_upload_limit` is what changes that once seeding begins.
+            ratelimits: limits(limit_bps, 0),
             ..Default::default()
         };
 
@@ -386,18 +398,37 @@ impl Torrents {
     pub async fn stop(&self) {
         self.session.stop().await;
     }
+
+    /// Caps what this hands out, in bytes a second. Zero lifts the cap.
+    ///
+    /// One limit covers every torrent at once, because librqbit keeps its
+    /// rate limits on the session rather than per torrent. Worth stating
+    /// plainly rather than discovering: seeding two torrents under a limit
+    /// of one megabyte shares that megabyte, it does not spend two.
+    ///
+    /// Retuned live, so nothing is torn down to change it.
+    pub fn set_upload_limit(&self, bytes_per_sec: u64) {
+        self.session
+            .ratelimits
+            .set_upload_bps(NonZeroU32::new(bytes_per_sec.try_into().unwrap_or(u32::MAX)));
+    }
 }
 
-/// Maps the app's one speed limit onto librqbit's.
+/// Maps the app's speed limits onto librqbit's.
 ///
-/// Download only. The upload side is left alone on purpose: BitTorrent's
-/// choking algorithm is reciprocal, so throttling what this hands out
-/// throttles what the swarm hands back, and a limit meant to keep a
-/// connection usable would instead make the download slow.
-fn limits(limit_bps: u64) -> librqbit::limits::LimitsConfig {
+/// Zero means no limit on either side, which is what `NonZeroU32::new(0)`
+/// happens to give and what librqbit reads `None` as.
+///
+/// The upload side stays unlimited while anything is still *downloading*,
+/// and the caller is the one who knows that. BitTorrent's choking algorithm
+/// is reciprocal: throttling what this hands out throttles what the swarm
+/// hands back, so an upload limit applied mid-download would quietly make
+/// the download slow. Once a torrent is only seeding there is nothing left
+/// to slow down, and a limit is simply somebody's connection back.
+fn limits(download_bps: u64, upload_bps: u64) -> librqbit::limits::LimitsConfig {
     librqbit::limits::LimitsConfig {
-        download_bps: NonZeroU32::new(limit_bps.try_into().unwrap_or(u32::MAX)),
-        upload_bps: None,
+        download_bps: NonZeroU32::new(download_bps.try_into().unwrap_or(u32::MAX)),
+        upload_bps: NonZeroU32::new(upload_bps.try_into().unwrap_or(u32::MAX)),
     }
 }
 
@@ -476,6 +507,9 @@ impl Torrent {
 /// quietly wrong, not the arithmetic.
 fn translate(stats: librqbit::TorrentStats) -> Progress {
     let live = stats.live.as_ref();
+    let swarm = live.map_or((0, 0), |live| {
+        swarm_split(live.snapshot.peer_stats.live, live.snapshot.peer_stats.live_seeders)
+    });
     let phase = if stats.finished {
         // Checked before the state, because librqbit reports a finished
         // torrent as `Live` while it seeds and as `Paused` once stopped --
@@ -502,8 +536,27 @@ fn translate(stats: librqbit::TorrentStats) -> Progress {
         total: (stats.total_bytes > 0).then_some(stats.total_bytes),
         bytes_per_sec: live.map_or(0.0, |live| live.download_speed.as_bytes() as f64),
         uploaded: stats.uploaded_bytes,
+        upload_bytes_per_sec: live.map_or(0.0, |live| live.upload_speed.as_bytes() as f64),
         peers: live.map_or(0, |live| live.snapshot.peer_stats.live),
+        seeders: swarm.0,
+        leechers: swarm.1,
     }
+}
+
+/// Splits a count of live peers into those who can supply and those who cannot.
+///
+/// librqbit tallies live peers and live seeders separately, and everybody
+/// live who is not a seeder is still taking. Both numbers are read a moment
+/// apart, though, so a peer that finishes in between would leave seeders
+/// above peers -- which a plain subtraction would turn into four billion
+/// leechers, and a plain pair would report as more seeders than connections.
+/// Neither is worth showing anyone, so both are clamped here.
+///
+/// Pulled out of [`translate`] to be testable at all: librqbit does not
+/// export the live-stats type, so the only way to reach this arithmetic from
+/// a test is to hand it the two numbers directly.
+fn swarm_split(peers: u32, seeders: u32) -> (u32, u32) {
+    (seeders.min(peers), peers.saturating_sub(seeders))
 }
 
 #[cfg(test)]
@@ -712,18 +765,51 @@ mod tests {
     fn no_speed_limit_means_no_limit_rather_than_a_limit_of_zero() {
         // `NonZeroU32::new(0)` is `None`, which is librqbit's "unlimited" --
         // the right answer, but by coincidence, so it is worth pinning.
-        assert_eq!(limits(0).download_bps, None);
-        assert_eq!(limits(1 << 20).download_bps, NonZeroU32::new(1 << 20));
+        assert_eq!(limits(0, 0).download_bps, None);
+        assert_eq!(limits(1 << 20, 0).download_bps, NonZeroU32::new(1 << 20));
         // The app's limit is a u64 and librqbit's is a u32: a limit larger
         // than 4 GB/s saturates rather than wrapping to something tiny.
-        assert_eq!(limits(u64::MAX).download_bps, NonZeroU32::new(u32::MAX));
+        assert_eq!(limits(u64::MAX, 0).download_bps, NonZeroU32::new(u32::MAX));
     }
 
     #[test]
-    fn the_upload_side_is_never_limited() {
+    fn a_download_limit_never_throttles_the_upload_side() {
+        // Replaces a test that pinned "upload is never limited at all".
+        // What actually has to hold is narrower and still load-bearing:
+        // limiting the download must not limit the upload, because
+        // BitTorrent's choking is reciprocal and throttling what goes out
+        // would throttle what comes back.
         for limit in [0, 1 << 10, u64::MAX] {
-            assert_eq!(limits(limit).upload_bps, None);
+            assert_eq!(limits(limit, 0).upload_bps, None, "a download limit of {limit} reached up");
         }
+    }
+
+    #[test]
+    fn the_swarm_splits_into_who_can_supply_and_who_cannot() {
+        assert_eq!(swarm_split(10, 4), (4, 6));
+        assert_eq!(swarm_split(0, 0), (0, 0));
+        // Everybody has it: nobody is still taking.
+        assert_eq!(swarm_split(6, 6), (6, 0));
+        // The two counters are read a moment apart, so a peer that finishes
+        // in between can leave seeders above peers. That must not become
+        // four billion leechers, nor more seeders than connections.
+        assert_eq!(swarm_split(3, 5), (3, 0));
+    }
+
+    #[test]
+    fn a_torrent_with_no_live_state_reports_an_empty_swarm() {
+        // `live` is None while a torrent is paused or still checking files.
+        // The numbers must read as nothing rather than as whatever they were.
+        let quiet = translate(stats(TorrentStatsState::Paused, false));
+        assert_eq!((quiet.peers, quiet.seeders, quiet.leechers), (0, 0, 0));
+        assert_eq!(quiet.upload_bytes_per_sec, 0.0);
+    }
+
+    #[test]
+    fn the_seed_limit_saturates_like_the_download_limit() {
+        assert_eq!(limits(0, 0).upload_bps, None);
+        assert_eq!(limits(0, 1 << 20).upload_bps, NonZeroU32::new(1 << 20));
+        assert_eq!(limits(0, u64::MAX).upload_bps, NonZeroU32::new(u32::MAX));
     }
 
     /// A `.torrent` for a folder that already holds its content, which is
