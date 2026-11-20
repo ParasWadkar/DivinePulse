@@ -226,6 +226,14 @@ impl Bridge {
                     // that a later field added to the request cannot quietly
                     // start carrying something from a web page.
                     queue: None,
+                    // Which is precisely what happened next: these two were
+                    // added for the app's add dialog, and the compiler asked
+                    // here because of the line above. A page that could name
+                    // a username and password could aim this app's
+                    // credential handling at a server of its choosing and
+                    // watch what it sent.
+                    username: None,
+                    password: None,
                 };
                 match self.ask_waking(Request::Enqueue(request)).await {
                     Ok(Response::Accepted { id }) => ToExtension::Accepted { id: id.0 },

@@ -53,7 +53,7 @@ impl std::fmt::Display for JobId {
 /// What a client asks a download to be.
 ///
 /// Note the absence of any destination directory: see the module docs.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub url: String,
     /// Other addresses serving the same file, fetched from at the same time.
@@ -77,6 +77,24 @@ pub struct DownloadRequest {
     pub cookies: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
+    /// A name and password for this one download.
+    ///
+    /// Set only by the app, from the add dialog, for the ordinary case of a
+    /// link behind a login somebody has not saved. It takes precedence over
+    /// anything in the Windows credential store for the same site, because
+    /// typing a password here is a clearer instruction than having saved one
+    /// some time ago.
+    ///
+    /// A browser extension never sets these: a page that could name a
+    /// username and password could aim this app's credential handling at a
+    /// server of its choosing and watch what it sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Treated exactly as `cookies` is: a secret. Never logged, never echoed
+    /// back in a status response, and never written to the history row --
+    /// which stores only whether a download needed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
     /// What the browser believed the size to be, used only to decide whether
     /// the download is worth taking over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +109,35 @@ pub struct DownloadRequest {
     /// it never ran and nobody noticed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<i64>,
+}
+
+/// Written out rather than derived, so the secrets stay secret.
+///
+/// The cookies have always been documented as never logged, and a derived
+/// `Debug` quietly disagreed: one `tracing` line carrying a request would
+/// have put a session cookie in a log file. Adding a password to the same
+/// struct made the gap worth closing rather than noting. Both say whether
+/// they are set, because that is the part worth debugging, and neither says
+/// what they are.
+impl std::fmt::Debug for DownloadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn held(value: &Option<String>) -> &'static str {
+            if value.is_some() { "<set>" } else { "<unset>" }
+        }
+        f.debug_struct("DownloadRequest")
+            .field("url", &self.url)
+            .field("mirrors", &self.mirrors)
+            .field("filename", &self.filename)
+            .field("referrer", &self.referrer)
+            .field("cookies", &held(&self.cookies))
+            .field("user_agent", &self.user_agent)
+            .field("username", &held(&self.username))
+            .field("password", &held(&self.password))
+            .field("size_hint", &self.size_hint)
+            .field("mime", &self.mime)
+            .field("queue", &self.queue)
+            .finish()
+    }
 }
 
 /// Most addresses one download may be told to fetch from at once.
@@ -198,6 +245,21 @@ impl DownloadRequest {
             }
             if queue <= 0 {
                 return Err("that is not a queue".into());
+            }
+        }
+
+        if self.username.is_some() || self.password.is_some() {
+            // Refused rather than ignored, for the reason the queue above
+            // is: a page that believed it had supplied a login would be
+            // wrong about what this app was doing on its behalf. And a page
+            // that could name one could point this app's credential
+            // handling at a server of its choosing and watch what it sent.
+            if !file_transfer {
+                return Err("a browser cannot supply a username or password".into());
+            }
+            let long = |value: &Option<String>| value.as_ref().is_some_and(|it| it.len() > 256);
+            if long(&self.username) || long(&self.password) {
+                return Err("that username or password is implausibly long".into());
             }
         }
 
@@ -987,6 +1049,60 @@ pub struct JobStatus {
     pub queue: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_name: Option<String>,
+    /// What a torrent is doing that an ordinary download never does.
+    ///
+    /// Absent for everything else, which is most things, hence the `Option`
+    /// rather than a pile of zeroes on every HTTP download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<TorrentView>,
+}
+
+/// A torrent's own side of a job: what it is giving away, and to whom.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TorrentView {
+    /// Bytes handed to other peers over the life of this session.
+    pub uploaded: u64,
+    pub upload_bytes_per_sec: f64,
+    /// Connected peers that already hold the whole torrent.
+    pub seeders: u32,
+    /// Connected peers still missing some of it.
+    pub leechers: u32,
+    /// Still giving bytes away after finishing.
+    ///
+    /// Not a [`JobState`]: the download is over and its outcome is
+    /// `Completed` whatever happens next. Seeding is an activity after the
+    /// outcome, not an outcome of its own, and making it a state would mean
+    /// teaching every exhaustive match in the engine, the store and the
+    /// aria2 facade a fifth word none of them has an honest use for.
+    pub seeding: bool,
+    /// Seconds until seeding stops on its own, when a time target is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_stops_in_secs: Option<u64>,
+    /// Waiting to be told which files to fetch.
+    pub choosing: bool,
+    /// Every file the torrent holds, once its metadata has arrived.
+    ///
+    /// Empty until then, which for a magnet is a swarm lookup away.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<TorrentFile>,
+}
+
+/// One file inside a torrent, as the window needs to list it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TorrentFile {
+    /// Its place in the torrent's own list, which is what `ChooseTorrentFiles`
+    /// names it by.
+    ///
+    /// Carried rather than taken from the position in this list, because
+    /// padding below keeps its number: a window that hid the padding and
+    /// then counted would ask for different files than the ones it showed.
+    pub index: usize,
+    pub path: String,
+    pub length: u64,
+    /// Filler that lines real files up with piece boundaries. Not worth a row.
+    pub padding: bool,
+    /// Whether this file is being fetched.
+    pub chosen: bool,
 }
 
 /// A post-download action counting down, as the window needs to show it.
@@ -1563,6 +1679,56 @@ mod tests {
         req = request("https://example.invalid/a.bin");
         req.filename = Some("x".repeat(600));
         assert!(req.validate().is_err());
+    }
+
+    #[test]
+    fn a_browser_cannot_supply_a_login() {
+        // A page that could name a username and password could aim this
+        // app's credential handling at a server of its choosing and watch
+        // what it sent. Refused, not ignored, so nobody is left believing
+        // a login was used.
+        let mut req = request("https://example.invalid/a.bin");
+        req.username = Some("me".into());
+        req.password = Some("hunter2".into());
+
+        let refused = req.validate_with(false).unwrap_err();
+        assert!(refused.contains("browser cannot supply"), "{refused}");
+        // The app may, which is the whole point of the field.
+        assert!(req.validate_with(true).is_ok());
+    }
+
+    #[test]
+    fn a_request_never_prints_what_it_was_told_in_confidence() {
+        // The cookies were always documented as never logged while a
+        // derived `Debug` quietly disagreed; one tracing line carrying a
+        // request would have put a session cookie in a log file.
+        let mut req = request("https://example.invalid/a.bin");
+        req.cookies = Some("session=abcdef".into());
+        req.password = Some("hunter2".into());
+        req.username = Some("me".into());
+
+        let shown = format!("{req:?}");
+        assert!(!shown.contains("abcdef"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        // Whether they are set is the part worth debugging, so it stays.
+        assert!(shown.contains("cookies: \"<set>\""), "{shown}");
+        assert!(shown.contains("password: \"<set>\""), "{shown}");
+        // A username is not a secret, and hiding it would make a wrong one
+        // impossible to spot.
+        assert!(shown.contains("me"), "{shown}");
+    }
+
+    #[test]
+    fn a_status_from_before_torrents_still_reads() {
+        // Every field added to `JobStatus` has to be optional on the wire,
+        // or an older client's saved or in-flight status stops parsing.
+        let old = serde_json::json!({
+            "id": 1, "url": "https://example.invalid/a.bin", "filename": "a.bin",
+            "output_dir": "D:\\Downloads", "state": "running",
+            "downloaded": 10, "bytes_per_sec": 1.0, "connections": 2,
+        });
+        let status: JobStatus = serde_json::from_value(old).unwrap();
+        assert!(status.torrent.is_none());
     }
 
     #[tokio::test]

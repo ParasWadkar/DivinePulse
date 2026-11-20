@@ -608,6 +608,9 @@ impl Engine {
             note: None,
             error_kind: None,
             queue,
+            // Nothing torrent-shaped is known at this point; `record_torrent`
+            // fills it in once the swarm says something.
+            torrent: None,
             // Filled in by `status`, from the queue table as it stands when
             // the window asks.
             queue_name: None,
@@ -803,6 +806,9 @@ impl Engine {
             note: None,
             error_kind: None,
             queue,
+            // Nothing torrent-shaped is known at this point; `record_torrent`
+            // fills it in once the swarm says something.
+            torrent: None,
             // Filled in by `status`, from the queue table as it stands when
             // the window asks.
             queue_name: None,
@@ -900,6 +906,9 @@ impl Engine {
                 error_kind: None,
                 queue: row.queue_id,
                 queue_name: None,
+                // A restored torrent says nothing about its swarm until it
+                // is running again and `record_torrent` hears from it.
+                torrent: None,
             };
 
             // The destination it was already using, so a new download
