@@ -13,10 +13,20 @@
 //! closes and the server slows itself down. Nothing is downloaded at full
 //! speed and then held back; it simply is not fetched any faster.
 //!
-//! One limiter for the whole engine. A limit exists so that downloading does
-//! not take over the connection, and the connection is shared by everything
-//! — a per-download limit of 5 MB/s with four downloads running is 20 MB/s.
+//! There is one limiter for the whole engine, because a limit exists so
+//! that downloading does not take over the connection and the connection is
+//! shared by everything — four downloads under a per-download 5 MB/s is
+//! 20 MB/s, which is not what anybody asked for.
+//!
+//! A download may still be given a tighter limit of its own, and that one
+//! sits *inside* the shared one rather than beside it: see
+//! [`RateLimiter::within`]. Every byte is charged to both, so a job limit
+//! can only ever slow a download further. The alternative — swapping the
+//! shared limiter out for the job's — would let a download with its own
+//! limit of 10 MB/s ignore a global ceiling of 1, which is the opposite of
+//! what setting a ceiling means.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -45,6 +55,8 @@ pub struct RateLimiter {
     /// while it was measuring, that answer describes the limit rather than
     /// the host, and must not be kept.
     waits: AtomicU64,
+    /// A wider limit this one sits inside, charged for the same bytes.
+    parent: Option<Arc<RateLimiter>>,
 }
 
 struct Bucket {
@@ -74,15 +86,30 @@ impl RateLimiter {
             rate: AtomicU64::new(bytes_per_sec),
             bucket: Mutex::new(Bucket { tokens: 0.0, last: Instant::now() }),
             waits: AtomicU64::new(0),
+            parent: None,
         }
+    }
+
+    /// A limiter at `bytes_per_sec` that also answers to a wider one.
+    ///
+    /// For a limit on a single download. Every byte is charged to both, so
+    /// this can only ever slow that download further -- it cannot buy it
+    /// more than the shared ceiling allows. Zero means this one adds no
+    /// limit of its own and only the wider one applies.
+    pub fn within(bytes_per_sec: u64, parent: Arc<RateLimiter>) -> Self {
+        Self { parent: Some(parent), ..Self::new(bytes_per_sec) }
     }
 
     pub fn rate(&self) -> u64 {
         self.rate.load(Ordering::Relaxed)
     }
 
+    /// Counting the wider limits too, because a download held up by the
+    /// shared ceiling measured the ceiling just as surely as one held up by
+    /// its own limit, and the measurement is equally not worth keeping.
     pub fn waits(&self) -> u64 {
-        self.waits.load(Ordering::Relaxed)
+        let mine = self.waits.load(Ordering::Relaxed);
+        mine + self.parent.as_ref().map_or(0, |parent| parent.waits())
     }
 
     /// Changes the limit, taking effect from the next read.
@@ -102,6 +129,19 @@ impl RateLimiter {
     /// Free when there is no limit: the rate is checked before the lock, so
     /// an unlimited download never contends for it.
     pub async fn take(&self, bytes: usize) {
+        self.charge(bytes).await;
+        // Then every wider limit this one sits inside. Charged even when
+        // this limiter is unlimited, or a download with no limit of its own
+        // would slip the shared ceiling entirely.
+        let mut wider = self.parent.as_deref();
+        while let Some(limit) = wider {
+            limit.charge(bytes).await;
+            wider = limit.parent.as_deref();
+        }
+    }
+
+    /// This limiter's own accounting, ignoring any it sits inside.
+    async fn charge(&self, bytes: usize) {
         let rate = self.rate();
         if rate == 0 || bytes == 0 {
             return;
@@ -253,6 +293,53 @@ mod tests {
         assert_eq!(limiter.waits(), 0);
         time_to_pass(&limiter, 1 << 20, 16 << 10).await;
         assert!(limiter.waits() > 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_limit_cannot_escape_the_shared_one() {
+        // The whole reason a job limit nests rather than replaces. Asking
+        // for 8 MiB/s on one download while the ceiling is 1 MiB/s must
+        // still give 1, or "limit everything to 1" would mean nothing.
+        let shared = Arc::new(RateLimiter::new(1 << 20));
+        let job = RateLimiter::within(8 << 20, Arc::clone(&shared));
+
+        let took = time_to_pass(&job, 4 << 20, 16 << 10).await;
+        let seconds = took.as_secs_f64();
+        assert!((3.5..=4.1).contains(&seconds), "took {seconds:.2}s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_limit_tighter_than_the_shared_one_is_the_one_that_bites() {
+        let shared = Arc::new(RateLimiter::new(8 << 20));
+        let job = RateLimiter::within(1 << 20, Arc::clone(&shared));
+
+        let took = time_to_pass(&job, 4 << 20, 16 << 10).await;
+        let seconds = took.as_secs_f64();
+        assert!((3.5..=4.1).contains(&seconds), "took {seconds:.2}s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_with_no_limit_of_its_own_still_answers_to_the_shared_one() {
+        // Zero means "nothing extra", not "exempt". The early return in
+        // `charge` makes this the easy thing to get wrong.
+        let shared = Arc::new(RateLimiter::new(1 << 20));
+        let job = RateLimiter::within(0, Arc::clone(&shared));
+
+        let took = time_to_pass(&job, 2 << 20, 16 << 10).await;
+        assert!(took.as_secs_f64() > 1.0, "took {took:?}, so it slipped the ceiling");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_on_the_shared_limit_still_spoils_the_measurement() {
+        // `waits` exists so a download can throw away a speed it measured
+        // while being held back. Held back by the ceiling counts: the
+        // number it measured describes the ceiling either way.
+        let shared = Arc::new(RateLimiter::new(1 << 20));
+        let job = RateLimiter::within(0, Arc::clone(&shared));
+
+        time_to_pass(&job, 2 << 20, 16 << 10).await;
+        assert_eq!(job.rate(), 0, "the job itself set no limit");
+        assert!(job.waits() > 0, "the wait happened one level up and was not counted");
     }
 
     #[test]
