@@ -26,6 +26,7 @@ mod autostart;
 mod batch;
 mod fileicon;
 mod opened;
+mod session;
 mod state;
 mod update;
 mod verify;
@@ -953,6 +954,7 @@ fn main() {
         ])
         .setup(|app| {
             build_tray(app.handle())?;
+            session::watch(app.handle());
             start_ticker(app.handle().clone());
             start_endpoint(app.handle().clone());
             start_web(app.handle().clone());
