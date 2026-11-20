@@ -161,6 +161,25 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     ALTER TABLE host_profiles DROP COLUMN h3_won_race;
     "#,
+    // Three columns for what a person decided, as opposed to what the
+    // network did. All in one step because a schema bump costs a reinstall:
+    // the installed app refuses a database newer than itself, and History
+    // goes quiet until somebody works out why. One step, one reinstall.
+    //
+    // `torrent_files` holds the chosen file indices as JSON, and NULL means
+    // the whole torrent. Not a side table: the list belongs to exactly one
+    // job, is written once when somebody ticks the boxes, and is never
+    // queried across jobs, so a row of its own per file would buy nothing
+    // but a join.
+    //
+    // The two `speed_limit` columns are bytes per second, zero for none --
+    // matching the settings field they sit beneath rather than inventing a
+    // second way to say "no limit".
+    r#"
+    ALTER TABLE jobs ADD COLUMN torrent_files TEXT;
+    ALTER TABLE jobs ADD COLUMN speed_limit INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE queues ADD COLUMN speed_limit INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 pub const LATEST: u32 = MIGRATIONS.len() as u32;
@@ -211,6 +230,33 @@ mod tests {
         assert_eq!(version(&store.conn()).unwrap(), LATEST);
     }
 
+    /// Nothing reads these yet, so nothing else would notice a typo in the
+    /// migration until the feature that needs them was being debugged.
+    #[test]
+    fn a_choice_nobody_has_made_reads_as_no_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite3")).unwrap();
+        let conn = store.conn();
+
+        let default_of = |table: &str, column: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT dflt_value FROM pragma_table_info(?1) WHERE name = ?2",
+                [table, column],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .unwrap_or_else(|error| panic!("{table}.{column} is not there: {error}"))
+        };
+
+        // NULL rather than an empty list, because the two mean opposite
+        // things: nobody was asked, against somebody was asked and chose
+        // nothing. The second would be a torrent that fetches no files.
+        assert_eq!(default_of("jobs", "torrent_files"), None);
+        // Zero is how the settings already say "no limit", so a job and a
+        // queue say it the same way rather than inventing a second spelling.
+        assert_eq!(default_of("jobs", "speed_limit").as_deref(), Some("0"));
+        assert_eq!(default_of("queues", "speed_limit").as_deref(), Some("0"));
+    }
+
     #[test]
     fn an_older_database_is_upgraded_without_losing_its_rows() {
         // The point of migrations, and the first time this one is exercised
@@ -225,9 +271,17 @@ mod tests {
             // would have: the point is that an upgrade preserves data that
             // predates the columns it adds. Every column added since has to
             // come off, or replaying that migration hits a duplicate.
-            for column in ["needs_browser_auth", "error_kind", "error_summary", "mirrors"] {
+            for column in [
+                "needs_browser_auth",
+                "error_kind",
+                "error_summary",
+                "mirrors",
+                "torrent_files",
+                "speed_limit",
+            ] {
                 conn.execute(&format!("ALTER TABLE jobs DROP COLUMN {column}"), []).unwrap();
             }
+            conn.execute("ALTER TABLE queues DROP COLUMN speed_limit", []).unwrap();
             // Tables added since v1 have to go as well, for the same
             // reason: replaying the migration that creates one would find
             // it already there.
