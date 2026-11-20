@@ -142,6 +142,31 @@ impl std::fmt::Debug for Listing {
     }
 }
 
+/// Checks a choice of files against the torrent it was made from.
+///
+/// librqbit refuses an index past the end by itself, but the complaint it
+/// raises names a number and not the thing that went wrong. An empty choice
+/// it accepts, and that is the worse one: it would start a torrent that
+/// fetches nothing and sits at zero, which reads as a download that failed
+/// silently rather than as the mistake it is. Both are better answered here,
+/// where the torrent is still in hand to say how many files it actually has.
+fn vet_selection(listing: &Listing, chosen: &[usize]) -> Result<Vec<usize>> {
+    let mut picked = chosen.to_vec();
+    picked.sort_unstable();
+    picked.dedup();
+
+    if picked.is_empty() {
+        return Err(TorrentError::Refused("no files were chosen from that torrent".into()));
+    }
+    if let Some(past) = picked.iter().find(|index| **index >= listing.files.len()) {
+        return Err(TorrentError::Refused(format!(
+            "that torrent has {} files, so there is no file {past}",
+            listing.files.len()
+        )));
+    }
+    Ok(picked)
+}
+
 /// The app's single BitTorrent session.
 ///
 /// One per process, not one per torrent. A session owns a listening socket, a
@@ -292,11 +317,21 @@ impl Torrents {
     ///
     /// From the listing's own bytes and peers, so nothing is looked up twice
     /// and the swarm is not asked for metadata it has already given.
-    pub async fn start_listed(&self, listing: &Listing, output_dir: &Path) -> Result<Torrent> {
+    /// `only_files` names which of [`Listing::files`] to fetch, by index.
+    /// `None` takes the torrent whole, which is what happens when nobody is
+    /// asked.
+    pub async fn start_listed(
+        &self,
+        listing: &Listing,
+        output_dir: &Path,
+        only_files: Option<&[usize]>,
+    ) -> Result<Torrent> {
+        let chosen = only_files.map(|chosen| vet_selection(listing, chosen)).transpose()?;
         self.add_bytes(
             AddTorrent::from_bytes(listing.bytes.clone()),
             output_dir,
             Some(listing.peers.clone()),
+            chosen,
         )
         .await
     }
@@ -304,7 +339,7 @@ impl Torrents {
     /// Adds a torrent and starts it.
     pub async fn add(&self, source: &Source, output_dir: &Path) -> Result<Torrent> {
         let add = self.describe(source)?;
-        self.add_bytes(add, output_dir, None).await
+        self.add_bytes(add, output_dir, None, None).await
     }
 
     async fn add_bytes(
@@ -312,9 +347,15 @@ impl Torrents {
         add: AddTorrent<'_>,
         output_dir: &Path,
         initial_peers: Option<Vec<std::net::SocketAddr>>,
+        only_files: Option<Vec<usize>>,
     ) -> Result<Torrent> {
         let options = AddTorrentOptions {
             initial_peers,
+            // Padding is deliberately not added back in. It holds no data of
+            // anybody's -- it exists to line real files up with piece
+            // boundaries -- so a choice that leaves it out is a choice to
+            // fetch exactly what was asked for.
+            only_files,
             output_folder: Some(output_dir.display().to_string()),
             // Required to resume at all: librqbit will not write into files
             // that already exist without it, and a half-finished torrent is
@@ -571,6 +612,37 @@ mod tests {
         assert_eq!(sizes, vec![500, 2_000, 400_000]);
         // And the whole is the sum of its parts, so nothing was left out.
         assert_eq!(sizes.iter().sum::<u64>(), listing.total);
+    }
+
+    #[tokio::test]
+    async fn a_choice_of_files_is_tidied_before_it_is_used() {
+        let (_dir, listing) =
+            listing_of(&[("a.mkv", 400_000), ("b.srt", 2_000), ("c.nfo", 500)]).await;
+
+        // Out of order and saying the same thing twice is what a list of
+        // ticked boxes looks like; librqbit should be handed neither.
+        assert_eq!(vet_selection(&listing, &[2, 0, 2]).unwrap(), vec![0, 2]);
+    }
+
+    #[tokio::test]
+    async fn choosing_nothing_is_refused_rather_than_started() {
+        // The trap: librqbit accepts an empty choice and then fetches
+        // nothing, which looks like a download that failed without saying
+        // so rather than like the mistake it is.
+        let (_dir, listing) = listing_of(&[("a.mkv", 400_000)]).await;
+
+        let refused = vet_selection(&listing, &[]).unwrap_err();
+        assert!(format!("{refused}").contains("no files were chosen"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn choosing_a_file_that_is_not_there_says_how_many_there_are() {
+        let (_dir, listing) = listing_of(&[("a.mkv", 400_000), ("b.srt", 2_000)]).await;
+
+        let refused = vet_selection(&listing, &[0, 7]).unwrap_err();
+        let said = format!("{refused}");
+        assert!(said.contains("has 2 files"), "{said}");
+        assert!(said.contains("no file 7"), "{said}");
     }
 
     #[test]

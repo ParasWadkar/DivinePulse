@@ -1720,7 +1720,7 @@ async fn run_torrent(
 
             let torrent = Arc::new(
                 session
-                    .start_listed(&listing, &output_dir)
+                    .start_listed(&listing, &output_dir, None)
                     .await
                     .map_err(Failure::from_transport)?,
             );
