@@ -82,6 +82,26 @@ pub enum Phase {
 }
 
 /// What a torrent turns out to be, read before it starts.
+/// One file inside a torrent.
+///
+/// The index is carried rather than worked out later, and that is the whole
+/// point of this type. librqbit picks files by their number in the torrent's
+/// own list, and that list includes the padding below -- filler a torrent
+/// uses to line real files up with piece boundaries, which nobody chose and
+/// nobody wants to see. Hiding the padding and then counting what is left
+/// would hand librqbit numbers that mean something else, and the mistake
+/// would surface as a torrent that fetched the wrong half of itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedFile {
+    /// Where this file sits in the torrent's own list, padding included.
+    pub index: usize,
+    /// The path inside the torrent, separators and all.
+    pub path: String,
+    pub length: u64,
+    /// Filler between real files. Keeps its index; deserves no row.
+    pub padding: bool,
+}
+
 ///
 /// Carries the resolved metadata so starting it needs no second lookup --
 /// see [`Torrents::start_listed`].
@@ -91,6 +111,13 @@ pub struct Listing {
     pub name: String,
     pub total: u64,
     pub file_count: usize,
+    /// Every file in the torrent, in the torrent's own order.
+    ///
+    /// Kept so somebody can be asked which of them they actually want. A
+    /// torrent is often a season beside a folder of samples nobody wants,
+    /// and taking the lot because the list was thrown away is the difference
+    /// between a download and an afternoon.
+    pub files: Vec<ListedFile>,
     /// The largest file in the torrent, which is what it is really *for*.
     ///
     /// The name to judge a torrent's kind by. A release is a film of two
@@ -203,21 +230,32 @@ impl Torrents {
             return Err(TorrentError::Refused("that torrent is already running".into()));
         };
 
+        // Numbered before anything is hidden, because the number is what
+        // librqbit selects by. See `ListedFile`.
+        let files: Vec<ListedFile> = listed
+            .info
+            .iter_file_details()
+            .enumerate()
+            .map(|(index, file)| ListedFile {
+                index,
+                path: file.filename.to_pathbuf().to_string_lossy().into_owned(),
+                length: file.len,
+                padding: file.attrs().padding,
+            })
+            .collect();
+
         // The largest file decides what the torrent *is*. A single-file
         // torrent is its one file; a release is a video of two gigabytes
         // beside subtitles of forty kilobytes, and calling that collection
         // "subtitles" because of what sorts last would be absurd.
-        let principal = listed
-            .info
-            .iter_file_details()
-            .filter(|file| !file.attrs().padding)
-            .max_by_key(|file| file.len)
-            .and_then(|file| {
-                file.filename
-                    .to_pathbuf()
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            });
+        let principal =
+            files.iter().filter(|file| !file.padding).max_by_key(|file| file.length).and_then(
+                |file| {
+                    std::path::Path::new(&file.path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                },
+            );
 
         Ok(Listing {
             name: listed
@@ -226,8 +264,9 @@ impl Torrents {
                 .map(|name| name.into_owned())
                 .unwrap_or_else(|| source.provisional_name()),
             total: listed.info.lengths().total_length(),
-            file_count: listed.info.iter_file_lengths().count(),
+            file_count: files.len(),
             principal_file: principal,
+            files,
             bytes: listed.torrent_bytes,
             peers: listed.seen_peers,
         })
@@ -497,7 +536,41 @@ mod tests {
     async fn a_single_file_torrent_is_judged_by_that_file() {
         let (_dir, listing) = listing_of(&[("ubuntu-24.04.iso", 50_000)]).await;
         assert_eq!(listing.file_count, 1);
+        assert_eq!(listing.files.len(), 1);
         assert_eq!(listing.principal_file.as_deref(), Some("ubuntu-24.04.iso"));
+    }
+
+    /// What a file picker has to be handed before it can offer anything.
+    ///
+    /// Not covered here: a torrent carrying padding files, because
+    /// librqbit's own `create_torrent` cannot make one -- its options are a
+    /// name, trackers and a piece length and nothing else. The invariant
+    /// that matters there is written on `ListedFile` instead: the index is
+    /// taken before anything is filtered, so hiding padding can never shift
+    /// the numbers librqbit selects by.
+    #[tokio::test]
+    async fn every_file_is_listed_with_its_own_index_and_size() {
+        let (_dir, listing) = listing_of(&[
+            ("Some.Release.2024.mkv", 400_000),
+            ("Some.Release.2024.srt", 2_000),
+            ("readme.nfo", 500),
+        ])
+        .await;
+
+        assert_eq!(listing.files.len(), 3);
+        assert_eq!(listing.files.len(), listing.file_count, "the count and the list disagree");
+
+        // The torrent's own numbering: dense, in order, counted from zero.
+        for (place, file) in listing.files.iter().enumerate() {
+            assert_eq!(file.index, place, "{:?}", listing.files);
+            assert!(!file.path.is_empty(), "a file with no path: {file:?}");
+        }
+
+        let mut sizes: Vec<u64> = listing.files.iter().map(|file| file.length).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, vec![500, 2_000, 400_000]);
+        // And the whole is the sum of its parts, so nothing was left out.
+        assert_eq!(sizes.iter().sum::<u64>(), listing.total);
     }
 
     #[test]
