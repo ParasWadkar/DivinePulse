@@ -472,14 +472,19 @@ fn rows<'a>(jobs: impl Iterator<Item = &'a JobStatus>) -> Value {
 fn described(job: &JobStatus) -> Value {
     let total = job.total.unwrap_or(0);
     let path = std::path::Path::new(&job.output_dir).join(&job.filename);
+    // Zero for everything that is not a torrent, which is the truth rather
+    // than a placeholder: an HTTP download really does upload nothing.
+    let torrent = job.torrent.as_ref();
+    let uploaded = torrent.map_or(0, |view| view.uploaded);
+    let upload_speed = torrent.map_or(0.0, |view| view.upload_bytes_per_sec);
     let mut out = json!({
         "gid": gid(job.id),
         "status": aria_state(job.state),
         "totalLength": total.to_string(),
         "completedLength": job.downloaded.to_string(),
-        "uploadLength": "0",
+        "uploadLength": uploaded.to_string(),
         "downloadSpeed": (job.bytes_per_sec as u64).to_string(),
-        "uploadSpeed": "0",
+        "uploadSpeed": (upload_speed as u64).to_string(),
         "connections": job.connections.to_string(),
         "dir": job.output_dir,
         // One file per download. A client drawing a file list wants the
@@ -576,6 +581,55 @@ mod tests {
             assert!(written.chars().all(|c| c.is_ascii_hexdigit()));
             assert_eq!(parse_gid(&written), Some(JobId(raw)));
         }
+    }
+
+    fn plain_job() -> JobStatus {
+        JobStatus {
+            id: JobId(1),
+            url: "https://example.invalid/a.bin".into(),
+            filename: "a.bin".into(),
+            output_dir: "D:/Downloads".into(),
+            state: JobState::Running,
+            downloaded: 10,
+            total: Some(100),
+            bytes_per_sec: 2.0,
+            connections: 4,
+            error: None,
+            error_kind: None,
+            retry_in_secs: None,
+            note: None,
+            queue: None,
+            queue_name: None,
+            torrent: None,
+        }
+    }
+
+    #[test]
+    fn a_torrent_reports_what_it_has_actually_uploaded() {
+        // These two were hardcoded to "0" for every job, which for a
+        // seeding torrent is simply untrue, and upload is the one number a
+        // torrent client is judged on.
+        let mut job = plain_job();
+        job.torrent = Some(idm_ipc::TorrentView {
+            uploaded: 4096,
+            upload_bytes_per_sec: 512.0,
+            seeders: 3,
+            leechers: 7,
+            ..Default::default()
+        });
+
+        let described = described(&job);
+        assert_eq!(described["uploadLength"], "4096");
+        assert_eq!(described["uploadSpeed"], "512");
+    }
+
+    #[test]
+    fn an_ordinary_download_still_says_it_uploaded_nothing() {
+        // Zero here is the truth and not a placeholder: an HTTP download
+        // really does send nothing back.
+        let described = described(&plain_job());
+        assert_eq!(described["uploadLength"], "0");
+        assert_eq!(described["uploadSpeed"], "0");
     }
 
     #[test]

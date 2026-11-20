@@ -1850,6 +1850,16 @@ fn record_torrent(inner: &Inner, id: JobId, progress: &idm_torrent::Progress) {
         // Peers, which is not the same quantity as everywhere else on this
         // field: nothing here chose the number. The swarm did.
         record.status.connections = progress.peers;
+
+        // Whatever the torrent side already says stays said. `seeding`,
+        // `choosing` and the file list are decided elsewhere and on their
+        // own schedule, so this writes only the numbers the swarm supplies
+        // and leaves the rest of the view alone.
+        let view = record.status.torrent.get_or_insert_with(Default::default);
+        view.uploaded = progress.uploaded;
+        view.upload_bytes_per_sec = progress.upload_bytes_per_sec;
+        view.seeders = progress.seeders;
+        view.leechers = progress.leechers;
     }
 }
 
