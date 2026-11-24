@@ -466,6 +466,35 @@ pub struct Settings {
     /// so that downloading does not take over the connection, and four
     /// downloads at a per-download 5 MB/s would be 20.
     pub speed_limit_bytes_per_sec: u64,
+    /// Whether a finished torrent keeps giving its bytes away.
+    ///
+    /// Off, and that is the considered answer rather than a cautious one.
+    /// Seeding spends somebody's upload, and on a domestic connection
+    /// spending the upload is what makes everything else feel slow. The
+    /// engine's rule has always been not to do it unasked; this setting is
+    /// the asking, so the rule stands either way.
+    pub seed_after_download: bool,
+    /// Stop seeding once this much has been given back, as a percentage of
+    /// the torrent's size. Zero for no target.
+    ///
+    /// A percentage rather than a fraction because it crosses the wire and
+    /// sits in a dropdown, and `150` survives both more honestly than
+    /// `1.5` does.
+    pub seed_ratio_percent: u32,
+    /// Stop seeding after this long. Zero for no target.
+    ///
+    /// Beside the ratio rather than instead of it: on a torrent nobody
+    /// else wants, a ratio target is never reached and only a clock ends
+    /// it. Whichever comes first wins.
+    pub seed_minutes: u64,
+    /// A ceiling on what seeding hands out, in bytes per second; zero for
+    /// none.
+    ///
+    /// Separate from the download limit on purpose. While a torrent is
+    /// still downloading, limiting the upload throttles the download too --
+    /// BitTorrent's choking is reciprocal -- so this applies only once
+    /// there is nothing left to fetch.
+    pub seed_upload_limit_bytes_per_sec: u64,
     /// How many downloads may run at once. The rest wait their turn.
     ///
     /// This is about the origin and the link, not the disk: every running
@@ -623,6 +652,13 @@ impl Default for Settings {
             // gone anyway, so nothing goes missing because of this.
             sort_into_folders: true,
             speed_limit_bytes_per_sec: 0,
+            // Not unasked. See the field.
+            seed_after_download: false,
+            // A fair share back, which is what most private trackers ask
+            // for and a reasonable thing to give a public one.
+            seed_ratio_percent: 100,
+            seed_minutes: 0,
+            seed_upload_limit_bytes_per_sec: 0,
             download_dir: String::new(),
             hidden_browsers: Vec::new(),
             // Not Direct: honouring the machine's own proxy configuration is
@@ -798,6 +834,15 @@ pub enum Request {
         id: JobId,
         files: Vec<usize>,
     },
+    /// Stops a finished torrent giving its bytes away.
+    ///
+    /// Separate from `Pause`, which refuses a job that has completed -- and
+    /// a seeding torrent has completed, which is the whole point of the
+    /// distinction. Seeding is work that outlives the download, so stopping
+    /// it is its own decision rather than an odd corner of pausing.
+    StopSeeding {
+        id: JobId,
+    },
     /// Cancels an armed post-download action during its countdown.
     CancelPostAction,
     /// What the machine is about to do, if anything, and how long is left.
@@ -964,7 +1009,8 @@ impl Request {
             // as how a queue is arranged -- it decides what the engine
             // spends a connection on -- and not one a paired browser gets
             // to reach for.
-            | Request::ChooseTorrentFiles { .. } => Some("manage queues"),
+            | Request::ChooseTorrentFiles { .. }
+            | Request::StopSeeding { .. } => Some("manage queues"),
 
             Request::ListBandwidthRules
             | Request::SetBandwidthRule { .. }

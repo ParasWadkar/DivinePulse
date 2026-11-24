@@ -674,6 +674,10 @@ function renderSettings(settings, force = false) {
   $("min-size").value = String(settings.min_takeover_bytes);
   $("max-concurrent").value = String(settings.max_concurrent_downloads);
   $("speed-limit").value = String(settings.speed_limit_bytes_per_sec ?? 0);
+  $("seed-after").checked = settings.seed_after_download ?? false;
+  $("seed-ratio").value = String(settings.seed_ratio_percent ?? 100);
+  $("seed-minutes").value = String(settings.seed_minutes ?? 0);
+  $("seed-upload-limit").value = String(settings.seed_upload_limit_bytes_per_sec ?? 0);
   $("sort-into-folders").checked = settings.sort_into_folders ?? true;
   $("scan-downloads").checked = settings.scan_downloads ?? true;
   $("extract-zips").checked = settings.extract_zips ?? false;
@@ -1369,6 +1373,10 @@ async function saveSettings(overrides = {}) {
     min_takeover_bytes: Number($("min-size").value),
     max_concurrent_downloads: Number($("max-concurrent").value),
     speed_limit_bytes_per_sec: Number($("speed-limit").value),
+    seed_after_download: $("seed-after").checked,
+    seed_ratio_percent: Number($("seed-ratio").value),
+    seed_minutes: Number($("seed-minutes").value),
+    seed_upload_limit_bytes_per_sec: Number($("seed-upload-limit").value),
     sort_into_folders: $("sort-into-folders").checked,
     scan_downloads: $("scan-downloads").checked,
     extract_zips: $("extract-zips").checked,
@@ -2568,6 +2576,10 @@ for (const id of [
   "min-size",
   "max-concurrent",
   "speed-limit",
+  "seed-after",
+  "seed-ratio",
+  "seed-minutes",
+  "seed-upload-limit",
   "sort-into-folders",
   "scan-downloads",
   "extract-zips",

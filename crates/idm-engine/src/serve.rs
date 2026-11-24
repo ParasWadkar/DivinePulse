@@ -171,6 +171,11 @@ struct Inner {
     live_torrents: Mutex<HashMap<JobId, Arc<idm_torrent::Torrent>>>,
     /// Where an answer to "which files?" is posted, for the job waiting on it.
     pickers: Mutex<HashMap<JobId, tokio::sync::oneshot::Sender<Vec<usize>>>>,
+    /// Torrents still giving their bytes away, and the task watching each.
+    ///
+    /// Not `JobRecord::abort`, which `finish` clears the moment a download
+    /// completes -- and completing is exactly when seeding starts.
+    seeders: Mutex<HashMap<JobId, tokio::task::AbortHandle>>,
 }
 
 /// Runs downloads on behalf of IPC clients.
@@ -255,6 +260,7 @@ impl Engine {
                 torrent_users: AtomicUsize::new(0),
                 live_torrents: Mutex::new(HashMap::new()),
                 pickers: Mutex::new(HashMap::new()),
+                seeders: Mutex::new(HashMap::new()),
                 queues: Mutex::new(queues),
                 rules: Mutex::new(rules),
                 // Whatever the settings say until the schedule task has
@@ -1781,10 +1787,16 @@ async fn run_torrent(
 
         match &progress.phase {
             idm_torrent::Phase::Finished => {
-                // Stops talking to peers. See `stop_seeding` for why this app
-                // does not keep seeding on somebody's connection unasked.
-                torrent.stop_seeding().await;
-                inner.live_torrents.lock().await.remove(&id);
+                // Unasked is the operative word. Without the setting this
+                // still stops talking to peers the moment it is done; with
+                // it, the asking has happened and seeding is what was asked
+                // for.
+                if seeding_wanted(inner).await {
+                    begin_seeding(inner, id, Arc::clone(&torrent), progress.total).await;
+                } else {
+                    torrent.stop_seeding().await;
+                    inner.live_torrents.lock().await.remove(&id);
+                }
                 return Ok(progress.total);
             }
             idm_torrent::Phase::Failed(reason) => {
@@ -1797,6 +1809,115 @@ async fn run_torrent(
             _ => {}
         }
     }
+}
+
+/// How often a seeding torrent is looked in on.
+///
+/// Slower than a download's poll: nothing here is being waited for, and the
+/// numbers it refreshes are a count of peers and a total given away.
+const SEED_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a finished torrent should keep giving its bytes away.
+async fn seeding_wanted(inner: &Arc<Inner>) -> bool {
+    inner.settings.lock().await.seed_after_download
+}
+
+/// Keeps a finished torrent in the swarm until a target is reached.
+///
+/// Spawned rather than awaited, and that is the whole shape of it: the
+/// download is over, so `finish` must run now and the job must become
+/// `Completed` now. Seeding is an activity after the outcome, watched by a
+/// task of its own.
+async fn begin_seeding(
+    inner: &Arc<Inner>,
+    id: JobId,
+    torrent: Arc<idm_torrent::Torrent>,
+    total: Option<u64>,
+) {
+    let owned = Arc::clone(inner);
+    let watching = tokio::spawn(async move {
+        let inner = owned;
+        // Taken inside the task, before `run_torrent`'s own guard drops, so
+        // the count never reaches zero in between and the session is not
+        // torn down underneath a torrent that is still in the swarm.
+        let _using = TorrentUse::begin(&inner);
+        apply_upload_limit(&inner).await;
+
+        let settings = inner.settings.lock().await.clone();
+        let started = tokio::time::Instant::now();
+        let mut ticker = tokio::time::interval(SEED_POLL);
+
+        loop {
+            ticker.tick().await;
+            let progress = torrent.progress();
+            record_torrent(&inner, id, &progress);
+
+            if let Some(record) = inner.jobs.lock().await.get_mut(&id) {
+                let view = record.status.torrent.get_or_insert_with(Default::default);
+                view.seeding = true;
+                view.seed_stops_in_secs = (settings.seed_minutes > 0).then(|| {
+                    let whole = std::time::Duration::from_secs(settings.seed_minutes * 60);
+                    whole.saturating_sub(started.elapsed()).as_secs()
+                });
+            }
+
+            // Whole-session upload against the torrent's size, which is
+            // what every torrent client means by a share ratio.
+            let shared_enough = match (settings.seed_ratio_percent, total) {
+                (0, _) | (_, None) => false,
+                (target, Some(size)) if size > 0 => {
+                    progress.uploaded as u128 * 100 >= size as u128 * target as u128
+                }
+                _ => false,
+            };
+            let long_enough = settings.seed_minutes > 0
+                && started.elapsed() >= std::time::Duration::from_secs(settings.seed_minutes * 60);
+
+            if shared_enough || long_enough {
+                break;
+            }
+        }
+
+        torrent.stop_seeding().await;
+        settle_seeding(&inner, id).await;
+    });
+
+    inner.seeders.lock().await.insert(id, watching.abort_handle());
+}
+
+/// Takes a torrent out of the swarm's books, however it got there.
+async fn settle_seeding(inner: &Arc<Inner>, id: JobId) {
+    inner.seeders.lock().await.remove(&id);
+    inner.live_torrents.lock().await.remove(&id);
+    if let Some(record) = inner.jobs.lock().await.get_mut(&id)
+        && let Some(view) = record.status.torrent.as_mut()
+    {
+        view.seeding = false;
+        view.seed_stops_in_secs = None;
+    }
+    apply_upload_limit(inner).await;
+}
+
+/// Sets the session's upload ceiling to suit what it is currently doing.
+///
+/// One limit covers every torrent, because librqbit keeps rate limits on
+/// the session. It is lifted entirely while anything is still downloading:
+/// BitTorrent gives back in proportion to what it receives, so throttling
+/// the upload mid-download throttles the download. Once everything left is
+/// seeding there is nothing to slow down, and the limit is somebody's
+/// connection handed back to them.
+async fn apply_upload_limit(inner: &Arc<Inner>) {
+    let Some(session) = inner.torrents.lock().await.clone() else {
+        return;
+    };
+    let seeding_only = {
+        let seeders = inner.seeders.lock().await;
+        let live = inner.live_torrents.lock().await;
+        !seeders.is_empty() && live.keys().all(|id| seeders.contains_key(id))
+    };
+    let limit =
+        if seeding_only { inner.settings.lock().await.seed_upload_limit_bytes_per_sec } else { 0 };
+    session.set_upload_limit(limit);
 }
 
 /// The file choice stored against a job, if it parses.
@@ -2701,6 +2822,23 @@ impl Engine {
     }
 
     /// Moves a download into a queue, or out of one.
+    /// Stops a torrent seeding, before whatever target it was working to.
+    async fn stop_seeding(&self, id: JobId) -> Response {
+        let Some(watching) = self.inner.seeders.lock().await.remove(&id) else {
+            return Response::Rejected { reason: "that download is not seeding".into() };
+        };
+        // Aborted rather than signalled: the task is a poll loop with
+        // nothing to say to it, and its `TorrentUse` guard is released by
+        // the drop, which is what lets the session be put away.
+        watching.abort();
+
+        if let Some(torrent) = self.inner.live_torrents.lock().await.get(&id).cloned() {
+            torrent.stop_seeding().await;
+        }
+        settle_seeding(&self.inner, id).await;
+        self.status(Some(id)).await
+    }
+
     /// Answers a torrent that is waiting to be told which files to fetch.
     async fn choose_torrent_files(&self, id: JobId, files: Vec<usize>) -> Response {
         // Tidied here as well as in idm-torrent: what is stored and shown
@@ -3341,8 +3479,17 @@ async fn maybe_arm(inner: &Arc<Inner>) -> Option<(ArmedAction, bool)> {
         return None;
     }
     // Still working: arming now could suspend the machine mid-download.
-    let busy =
-        jobs.values().any(|job| matches!(job.status.state, JobState::Queued | JobState::Running));
+    //
+    // Seeding counts, and the day it did not would have been found the hard
+    // way. A torrent that finishes leaves every job `Completed`, which also
+    // satisfies `all_succeeded` below -- so with seeding switched on, the
+    // last torrent finishing would have armed sleep or shutdown while it
+    // was still in the swarm, and the machine would have gone down
+    // mid-upload with the countdown looking perfectly reasonable.
+    let busy = jobs.values().any(|job| {
+        matches!(job.status.state, JobState::Queued | JobState::Running)
+            || job.status.torrent.as_ref().is_some_and(|view| view.seeding)
+    });
     if busy {
         return None;
     }
@@ -3572,6 +3719,7 @@ impl Handler for Engine {
             Request::GetSettings => self.get_settings().await,
             Request::SetSettings(settings) => self.set_settings(settings).await,
             Request::ChooseTorrentFiles { id, files } => self.choose_torrent_files(id, files).await,
+            Request::StopSeeding { id } => self.stop_seeding(id).await,
             Request::CancelPostAction => self.cancel_post_action().await,
             Request::ArmedAction => self.armed_action().await,
             Request::PeekArchive { url } => self.peek_archive(url).await,
@@ -3670,6 +3818,88 @@ mod tests {
             Response::Accepted { id } => id,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Marks a job as a torrent that has finished and is still seeding.
+    async fn now_seeding(engine: &Arc<Engine>, id: JobId) {
+        let mut jobs = engine.inner.jobs.lock().await;
+        let job = jobs.get_mut(&id).unwrap();
+        job.waiting = false;
+        job.status.state = JobState::Completed;
+        job.status.torrent = Some(idm_ipc::TorrentView { seeding: true, ..Default::default() });
+    }
+
+    #[tokio::test]
+    async fn the_machine_is_not_sent_to_sleep_while_a_torrent_is_seeding() {
+        // The bug this guards is the expensive kind. A finished torrent
+        // leaves every job `Completed`, which is both "nothing is running"
+        // and "everything succeeded" -- so the post-download action would
+        // have armed while the torrent was still in the swarm, and the
+        // machine would have gone down mid-upload.
+        let (_dir, engine) = engine();
+        let id = one_job(&engine, "magnet:?xt=urn:btih:0123456789abcdef").await;
+
+        let mut settings = match engine.handle(&desktop(), Request::GetSettings).await {
+            Response::Settings(settings) => settings,
+            other => panic!("{other:?}"),
+        };
+        settings.post_action = PostActionSetting::Sleep;
+        engine.handle(&desktop(), Request::SetSettings(settings)).await;
+
+        now_seeding(&engine, id).await;
+        assert!(
+            maybe_arm(&engine.inner).await.is_none(),
+            "a seeding torrent is still working, and sleeping would cut it off"
+        );
+
+        // And once it stops seeding, the countdown is fair game again.
+        if let Some(record) = engine.inner.jobs.lock().await.get_mut(&id)
+            && let Some(view) = record.status.torrent.as_mut()
+        {
+            view.seeding = false;
+        }
+        assert!(maybe_arm(&engine.inner).await.is_some(), "nothing is working now");
+    }
+
+    #[tokio::test]
+    async fn stopping_something_that_is_not_seeding_is_refused() {
+        let (_dir, engine) = engine();
+        let id = one_job(&engine, "https://example.invalid/a.bin").await;
+
+        let reply = engine.handle(&desktop(), Request::StopSeeding { id }).await;
+        let Response::Rejected { reason } = reply else { panic!("{reply:?}") };
+        assert!(reason.contains("not seeding"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn seeding_is_off_until_it_is_asked_for() {
+        // The engine has always refused to seed on somebody's connection
+        // unasked; the setting is the asking, and its default is what keeps
+        // that promise for anyone who never opens Settings.
+        let (_dir, engine) = engine();
+        assert!(!Settings::default().seed_after_download);
+        assert!(!seeding_wanted(&engine.inner).await);
+    }
+
+    #[tokio::test]
+    async fn a_seeding_torrent_is_let_go_of_when_it_is_stopped() {
+        let (dir, engine) = engine();
+        *engine.inner.torrents.lock().await = Some(parked_session(dir.path()).await);
+        let id = one_job(&engine, "magnet:?xt=urn:btih:0123456789abcdef").await;
+        now_seeding(&engine, id).await;
+
+        // Stand in for the watching task begun by `begin_seeding`.
+        let watching = tokio::spawn(async { std::future::pending::<()>().await });
+        engine.inner.seeders.lock().await.insert(id, watching.abort_handle());
+
+        let reply = engine.handle(&desktop(), Request::StopSeeding { id }).await;
+        assert!(matches!(reply, Response::Status { .. }), "{reply:?}");
+
+        assert!(engine.inner.seeders.lock().await.is_empty(), "the watcher should be gone");
+        let jobs = engine.inner.jobs.lock().await;
+        let view = jobs.get(&id).unwrap().status.torrent.as_ref().unwrap();
+        assert!(!view.seeding, "it should no longer say it is seeding");
+        assert_eq!(view.seed_stops_in_secs, None);
     }
 
     #[tokio::test]
@@ -4340,6 +4570,10 @@ mod tests {
             start_with_windows: true,
             sort_into_folders: false,
             speed_limit_bytes_per_sec: 1_000_000,
+            seed_after_download: true,
+            seed_ratio_percent: 250,
+            seed_minutes: 45,
+            seed_upload_limit_bytes_per_sec: 256_000,
             max_concurrent_downloads: 9,
             download_dir: dir.path().display().to_string(),
             hidden_browsers: vec!["Firefox".to_owned()],

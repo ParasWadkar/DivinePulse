@@ -506,6 +506,65 @@
               </button>
             </div>
 
+            <h2>Torrents</h2>
+
+            <!-- Off unless somebody switches it on. Seeding spends the
+                 upload, and on a domestic connection spending the upload is
+                 what makes everything else feel slow; the engine has always
+                 refused to do it unasked, and this is the asking. -->
+            <label
+              class="row switch"
+              title="A finished torrent keeps giving its bytes back to the swarm until one of the targets below is reached."
+            >
+              <input type="checkbox" id="seed-after" />
+              <span>Keep seeding after a torrent finishes</span>
+            </label>
+
+            <label
+              class="row"
+              title="Stop once this much has been given back. A torrent nobody else wants may never reach it, which is what the time limit is for."
+            >
+              <span>Seed until this share is returned</span>
+              <select id="seed-ratio">
+                <option value="0">No limit</option>
+                <option value="50">0.5&times;</option>
+                <option value="100">1&times;</option>
+                <option value="150">1.5&times;</option>
+                <option value="200">2&times;</option>
+                <option value="300">3&times;</option>
+              </select>
+            </label>
+
+            <label
+              class="row"
+              title="Stop after this long, whatever the share. Whichever target is reached first ends it."
+            >
+              <span>Or stop seeding after</span>
+              <select id="seed-minutes">
+                <option value="0">No limit</option>
+                <option value="30">30 minutes</option>
+                <option value="60">1 hour</option>
+                <option value="360">6 hours</option>
+                <option value="1440">1 day</option>
+                <option value="10080">1 week</option>
+              </select>
+            </label>
+
+            <label
+              class="row"
+              title="Applies only once a torrent has finished. While it is still downloading the upload is left alone, because BitTorrent gives back in proportion to what it receives."
+            >
+              <span>Upload at most, while seeding</span>
+              <select id="seed-upload-limit">
+                <option value="0">No limit</option>
+                <option value="32768">32 KB/s</option>
+                <option value="131072">128 KB/s</option>
+                <option value="524288">512 KB/s</option>
+                <option value="1048576">1 MB/s</option>
+                <option value="5242880">5 MB/s</option>
+              </select>
+            </label>
+
             <h2>Across the network</h2>
 
             <!-- The only setting in this program that opens a port. Off
