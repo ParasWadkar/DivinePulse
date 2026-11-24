@@ -573,7 +573,14 @@ impl Engine {
         config.fetch.limiter = Some(Arc::clone(&self.inner.limiter));
         config.http.proxy =
             crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &config.url).await;
-        self.attach_credential(&mut config).await;
+        // A name without a password is somebody halfway through typing, and
+        // sending it alone would ask the server to refuse an empty secret.
+        let typed = request
+            .username
+            .clone()
+            .zip(request.password.clone())
+            .filter(|(name, _)| !name.is_empty());
+        self.attach_credential(&mut config, typed).await;
         config.profiles =
             self.inner.store.clone().map(|store| store as Arc<dyn idm_core::sched::ProfileStore>);
 
@@ -809,7 +816,10 @@ impl Engine {
         config.fetch.limiter = Some(Arc::clone(&self.inner.limiter));
         config.http.proxy =
             crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &config.url).await;
-        self.attach_credential(&mut config).await;
+        // Nothing typed to recover: a password supplied for one download is
+        // never written down, so a download picked up from History falls
+        // back to whatever is saved for the site, as it always has.
+        self.attach_credential(&mut config, None).await;
         config.profiles =
             self.inner.store.clone().map(|store| store as Arc<dyn idm_core::sched::ProfileStore>);
 
@@ -906,7 +916,8 @@ impl Engine {
             config.http.proxy =
                 crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &config.url)
                     .await;
-            self.attach_credential(&mut config).await;
+            // As in `resume_history`: a typed password was never stored.
+            self.attach_credential(&mut config, None).await;
             config.profiles = self
                 .inner
                 .store
@@ -2646,7 +2657,17 @@ impl Engine {
     ///
     /// Nothing is read before this, so a download from a host with no saved
     /// password carries no credential at all rather than an empty one.
-    async fn attach_credential(&self, config: &mut idm_net::download::DownloadConfig) {
+    /// Gives a download whatever login it should use.
+    ///
+    /// `typed` is a name and password supplied for this one download, which
+    /// wins over anything saved for the same site: typing a password now is
+    /// a clearer instruction than having saved one some time ago, and the
+    /// commonest reason to type one is that the saved one is wrong.
+    async fn attach_credential(
+        &self,
+        config: &mut idm_net::download::DownloadConfig,
+        typed: Option<(String, String)>,
+    ) {
         // The proxy's password first, because it is a different secret from
         // the site's and is wanted even when the site asks for nothing: the
         // proxy stands between this machine and every download, so a 407
@@ -2658,14 +2679,18 @@ impl Engine {
                 Some(idm_net::auth::HttpCredential::new(found.username, found.secret.expose()));
         }
 
-        let Some(found) = crate::credentials::for_url(self.inner.vault.as_ref(), &config.url)
-        else {
-            return;
+        let credential = match typed {
+            Some((username, password)) => idm_net::auth::HttpCredential::new(username, password),
+            None => {
+                let Some(found) =
+                    crate::credentials::for_url(self.inner.vault.as_ref(), &config.url)
+                else {
+                    return;
+                };
+                idm_net::auth::HttpCredential::new(found.username, found.secret.expose())
+            }
         };
-        let state = Arc::new(idm_net::auth::AuthState::new(idm_net::auth::HttpCredential::new(
-            found.username,
-            found.secret.expose(),
-        )));
+        let state = Arc::new(idm_net::auth::AuthState::new(credential));
         config.http.auth = Some(Arc::clone(&state));
         config.fetch.auth = Some(state);
     }
@@ -3859,6 +3884,36 @@ mod tests {
             view.seeding = false;
         }
         assert!(maybe_arm(&engine.inner).await.is_some(), "nothing is working now");
+    }
+
+    #[tokio::test]
+    async fn a_login_typed_for_one_download_is_used_for_it() {
+        // Nothing is saved for this site -- there is no vault in a test --
+        // so without the typed pair nothing would be attached at all. That
+        // it is attached is the whole of the feature.
+        let (dir, engine) = engine();
+        let mut config = idm_net::download::DownloadConfig::new(
+            "https://example.invalid/private.bin",
+            dir.path(),
+        );
+        assert!(config.http.auth.is_none());
+
+        engine.attach_credential(&mut config, Some(("me".into(), "hunter2".into()))).await;
+        assert!(config.http.auth.is_some(), "the typed login should have been used");
+        assert!(config.fetch.auth.is_some(), "and the segment fetcher needs it too");
+    }
+
+    #[tokio::test]
+    async fn half_a_login_is_not_a_login() {
+        // A name with no password is somebody mid-keystroke. Sending it
+        // would ask the server to refuse an empty secret, and the refusal
+        // would look like the password being wrong.
+        let (dir, engine) = engine();
+        let mut config =
+            idm_net::download::DownloadConfig::new("https://example.invalid/a.bin", dir.path());
+
+        engine.attach_credential(&mut config, None).await;
+        assert!(config.http.auth.is_none(), "nothing saved and nothing typed");
     }
 
     #[tokio::test]
