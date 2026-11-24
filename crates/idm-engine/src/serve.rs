@@ -570,7 +570,12 @@ impl Engine {
         config.referrer = request.referrer.clone();
         config.cookies = request.cookies.clone();
         config.mirrors = request.mirrors.clone();
-        config.fetch.limiter = Some(Arc::clone(&self.inner.limiter));
+        // Nested, never swapped in: a cap on one download must not let it
+        // out of the shared ceiling. See `RateLimiter::within`.
+        config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::within(
+            0,
+            Arc::clone(&self.inner.limiter),
+        )));
         config.http.proxy =
             crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &config.url).await;
         // A name without a password is somebody halfway through typing, and
@@ -637,6 +642,7 @@ impl Engine {
             note: None,
             error_kind: None,
             queue,
+            speed_limit: 0,
             // Nothing torrent-shaped is known at this point; `record_torrent`
             // fills it in once the swarm says something.
             torrent: None,
@@ -813,7 +819,10 @@ impl Engine {
         config.conn.per_host_max = self.inner.max_connections;
         config.referrer = row.referrer.clone();
         config.mirrors = row.mirrors.clone();
-        config.fetch.limiter = Some(Arc::clone(&self.inner.limiter));
+        config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::within(
+            row.speed_limit.max(0) as u64,
+            Arc::clone(&self.inner.limiter),
+        )));
         config.http.proxy =
             crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &config.url).await;
         // Nothing typed to recover: a password supplied for one download is
@@ -842,6 +851,7 @@ impl Engine {
             note: None,
             error_kind: None,
             queue,
+            speed_limit: 0,
             // Nothing torrent-shaped is known at this point; `record_torrent`
             // fills it in once the swarm says something.
             torrent: None,
@@ -912,7 +922,10 @@ impl Engine {
             config.conn.per_host_max = self.inner.max_connections;
             config.referrer = row.referrer.clone();
             config.mirrors = row.mirrors.clone();
-            config.fetch.limiter = Some(Arc::clone(&self.inner.limiter));
+            config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::within(
+                row.speed_limit.max(0) as u64,
+                Arc::clone(&self.inner.limiter),
+            )));
             config.http.proxy =
                 crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &config.url)
                     .await;
@@ -945,6 +958,8 @@ impl Engine {
                 error_kind: None,
                 queue: row.queue_id,
                 queue_name: None,
+                // Whatever cap it was under before the restart.
+                speed_limit: row.speed_limit.max(0) as u64,
                 // A restored torrent says nothing about its swarm until it
                 // is running again and `record_torrent` hears from it.
                 torrent: None,
@@ -2847,6 +2862,33 @@ impl Engine {
     }
 
     /// Moves a download into a queue, or out of one.
+    /// Caps one download's rate, now rather than when it next starts.
+    async fn set_job_limit(&self, id: JobId, bytes_per_sec: u64) -> Response {
+        let limiter = {
+            let mut jobs = self.inner.jobs.lock().await;
+            let Some(record) = jobs.get_mut(&id) else {
+                return Response::Rejected { reason: "there is no such download".into() };
+            };
+            record.status.speed_limit = bytes_per_sec;
+            record.config.fetch.limiter.clone()
+        };
+
+        // The running task holds a clone of this very `Arc`, so retuning it
+        // here is what makes the change take hold mid-download rather than
+        // at the next start.
+        if let Some(limiter) = limiter {
+            limiter.set_rate(bytes_per_sec).await;
+        }
+
+        if let (Some(store), Some(row)) =
+            (self.inner.store.clone(), self.inner.rows.lock().await.get(&id).copied())
+            && let Err(error) = store.set_job_limit(row, bytes_per_sec as i64)
+        {
+            tracing::warn!(%error, "could not record the download's speed limit");
+        }
+        self.status(Some(id)).await
+    }
+
     /// Stops a torrent seeding, before whatever target it was working to.
     async fn stop_seeding(&self, id: JobId) -> Response {
         let Some(watching) = self.inner.seeders.lock().await.remove(&id) else {
@@ -3745,6 +3787,9 @@ impl Handler for Engine {
             Request::SetSettings(settings) => self.set_settings(settings).await,
             Request::ChooseTorrentFiles { id, files } => self.choose_torrent_files(id, files).await,
             Request::StopSeeding { id } => self.stop_seeding(id).await,
+            Request::SetJobLimit { id, bytes_per_sec } => {
+                self.set_job_limit(id, bytes_per_sec).await
+            }
             Request::CancelPostAction => self.cancel_post_action().await,
             Request::ArmedAction => self.armed_action().await,
             Request::PeekArchive { url } => self.peek_archive(url).await,
@@ -3884,6 +3929,43 @@ mod tests {
             view.seeding = false;
         }
         assert!(maybe_arm(&engine.inner).await.is_some(), "nothing is working now");
+    }
+
+    #[tokio::test]
+    async fn a_cap_on_one_download_takes_hold_without_restarting_it() {
+        // The reason the limiter is retuned rather than replaced: the
+        // running task holds a clone of that very `Arc`, so swapping the
+        // config's copy would change nothing until the next start.
+        let (_dir, engine) = engine();
+        let id = one_job(&engine, "https://example.invalid/big.bin").await;
+
+        let held = engine
+            .inner
+            .jobs
+            .lock()
+            .await
+            .get(&id)
+            .and_then(|job| job.config.fetch.limiter.clone())
+            .expect("a job should be given a limiter of its own");
+        assert_eq!(held.rate(), 0, "and no cap until one is asked for");
+
+        let reply =
+            engine.handle(&desktop(), Request::SetJobLimit { id, bytes_per_sec: 65_536 }).await;
+        assert!(matches!(reply, Response::Status { .. }), "{reply:?}");
+
+        assert_eq!(held.rate(), 65_536, "the limiter the task is holding was not retuned");
+        let jobs = engine.inner.jobs.lock().await;
+        assert_eq!(jobs.get(&id).unwrap().status.speed_limit, 65_536);
+    }
+
+    #[tokio::test]
+    async fn a_cap_on_a_download_that_is_gone_is_refused() {
+        let (_dir, engine) = engine();
+        let reply = engine
+            .handle(&desktop(), Request::SetJobLimit { id: JobId(999), bytes_per_sec: 1 })
+            .await;
+        let Response::Rejected { reason } = reply else { panic!("{reply:?}") };
+        assert!(reason.contains("no such download"), "{reason}");
     }
 
     #[tokio::test]

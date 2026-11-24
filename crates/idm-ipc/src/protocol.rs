@@ -834,6 +834,14 @@ pub enum Request {
         id: JobId,
         files: Vec<usize>,
     },
+    /// Caps one download's rate, in bytes per second; zero lifts the cap.
+    ///
+    /// Takes effect at once on a download already running, because the
+    /// limiter it is given is the one the running task holds.
+    SetJobLimit {
+        id: JobId,
+        bytes_per_sec: u64,
+    },
     /// Stops a finished torrent giving its bytes away.
     ///
     /// Separate from `Pause`, which refuses a job that has completed -- and
@@ -1010,7 +1018,8 @@ impl Request {
             // spends a connection on -- and not one a paired browser gets
             // to reach for.
             | Request::ChooseTorrentFiles { .. }
-            | Request::StopSeeding { .. } => Some("manage queues"),
+            | Request::StopSeeding { .. }
+            | Request::SetJobLimit { .. } => Some("manage queues"),
 
             Request::ListBandwidthRules
             | Request::SetBandwidthRule { .. }
@@ -1111,6 +1120,12 @@ pub struct JobStatus {
     pub queue: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_name: Option<String>,
+    /// A cap on this download alone, in bytes per second; zero for none.
+    ///
+    /// Sits inside the shared limit rather than beside it, so it can only
+    /// ever slow this download further.
+    #[serde(default)]
+    pub speed_limit: u64,
     /// What a torrent is doing that an ordinary download never does.
     ///
     /// Absent for everything else, which is most things, hence the `Option`

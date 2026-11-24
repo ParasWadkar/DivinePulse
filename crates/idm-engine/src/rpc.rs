@@ -600,6 +600,7 @@ mod tests {
             note: None,
             queue: None,
             queue_name: None,
+            speed_limit: 0,
             torrent: None,
         }
     }

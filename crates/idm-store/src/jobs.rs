@@ -155,12 +155,14 @@ pub struct StoredJob {
     /// by a newer version -- or corrupted -- cannot stop a job being read
     /// at all; it is parsed where it is used.
     pub torrent_files: Option<String>,
+    /// A cap on this download alone, in bytes per second; zero for none.
+    pub speed_limit: i64,
 }
 
 pub(crate) const COLUMNS: &str = "id, url, filename, output_dir, state, downloaded, total, error, category, \
                        referrer, user_agent, mime, queue_id, position, created_at_ms, \
                        updated_at_ms, finished_at_ms, needs_browser_auth, error_kind, \
-                       error_summary, mirrors, torrent_files";
+                       error_summary, mirrors, torrent_files, speed_limit";
 
 /// Splits the stored form back into addresses.
 ///
@@ -209,6 +211,7 @@ pub(crate) fn read(row: &Row<'_>) -> rusqlite::Result<StoredJob> {
         error_summary: row.get(19)?,
         mirrors: split_mirrors(row.get::<_, Option<String>>(20)?.as_deref()),
         torrent_files: row.get(21)?,
+        speed_limit: row.get(22)?,
     })
 }
 
@@ -277,6 +280,15 @@ impl Store {
     /// settled only once the swarm supplies the metadata. Without this the
     /// history would keep the placeholder for good and point Open folder at
     /// the wrong place.
+    /// Records a cap on one download, so a resume keeps it.
+    pub fn set_job_limit(&self, id: i64, bytes_per_sec: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE jobs SET speed_limit = ?1 WHERE id = ?2",
+            rusqlite::params![bytes_per_sec, id],
+        )?;
+        Ok(())
+    }
+
     /// Records which files of a torrent were chosen, so a resume keeps them.
     ///
     /// Without this a restart re-asks at best, and at worst quietly starts
