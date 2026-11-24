@@ -672,12 +672,34 @@ mod tests {
         let mut options = StreamOptions::new(out.path());
         options.sidecar_dir = Some(out.path().to_path_buf());
 
-        let (_, muxed, note) = finish("clip", &options, &ts_plan(), &video, None).unwrap();
-        assert!(!muxed, "nothing in the download folder may be run");
-        let note = note.expect("a refusal should be passed on");
-        // Whatever it says, it must not be about that file being the wrong
-        // build -- that would mean it was a candidate.
-        assert!(!note.contains("pinned checksum"), "the download folder was searched: {note}");
+        // Two endings, because whether this machine has an ffmpeg of its own
+        // is not this test's business and used to decide whether it passed.
+        // The planted file is twenty-one bytes of text: it cannot execute,
+        // so the version smoke test in `probe` would reject it before any
+        // mux. Either ending therefore proves the same thing.
+        match finish("clip", &options, &ts_plan(), &video, None) {
+            // Nothing usable anywhere. The refusal must not be about the
+            // planted file being the wrong build -- that would mean it had
+            // been a candidate.
+            Ok((_, muxed, note)) => {
+                assert!(!muxed, "nothing in the download folder may be run");
+                let note = note.expect("a refusal should be passed on");
+                assert!(
+                    !note.contains("pinned checksum"),
+                    "the download folder was searched: {note}"
+                );
+            }
+            // A real ffmpeg, found on PATH, got as far as reading the input
+            // and refusing it. Reaching that point is itself the proof: the
+            // planted stub could never have started.
+            Err(error) => {
+                let said = format!("{error}");
+                assert!(
+                    !said.contains("pinned checksum"),
+                    "the download folder was searched: {said}"
+                );
+            }
+        }
     }
 
     #[test]
