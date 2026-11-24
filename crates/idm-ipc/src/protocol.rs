@@ -787,6 +787,17 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue: Option<i64>,
     },
+    /// Which files of a waiting torrent to fetch, by their index in
+    /// [`TorrentView::files`].
+    ///
+    /// A torrent whose metadata names more than one real file stops and
+    /// waits for this instead of guessing, so the answer is what lets it
+    /// start. Indices, not names: a torrent may hold two files of the same
+    /// name in different folders, and padding keeps its number.
+    ChooseTorrentFiles {
+        id: JobId,
+        files: Vec<usize>,
+    },
     /// Cancels an armed post-download action during its countdown.
     CancelPostAction,
     /// What the machine is about to do, if anything, and how long is left.
@@ -948,7 +959,12 @@ impl Request {
             | Request::SetQueue { .. }
             | Request::EnableQueue { .. }
             | Request::RemoveQueue { .. }
-            | Request::AssignQueue { .. } => Some("manage queues"),
+            | Request::AssignQueue { .. }
+            // Which files are worth fetching is the same kind of decision
+            // as how a queue is arranged -- it decides what the engine
+            // spends a connection on -- and not one a paired browser gets
+            // to reach for.
+            | Request::ChooseTorrentFiles { .. } => Some("manage queues"),
 
             Request::ListBandwidthRules
             | Request::SetBandwidthRule { .. }
@@ -1716,6 +1732,12 @@ mod tests {
         // A username is not a secret, and hiding it would make a wrong one
         // impossible to spot.
         assert!(shown.contains("me"), "{shown}");
+    }
+
+    #[test]
+    fn deciding_a_torrent_s_files_is_not_a_browser_s_to_make() {
+        let asking = Request::ChooseTorrentFiles { id: JobId(1), files: vec![0] };
+        assert_eq!(asking.local_only(), Some("manage queues"));
     }
 
     #[test]

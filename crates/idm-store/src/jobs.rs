@@ -148,12 +148,19 @@ pub struct StoredJob {
     /// written before they were recorded, which is also what no mirrors
     /// looks like -- the two need not be told apart.
     pub mirrors: Vec<String>,
+    /// Which files of a torrent were chosen, as stored JSON.
+    ///
+    /// `None` means nobody was asked, which is what makes the whole torrent
+    /// the right answer on a resume. Kept as the raw text so a row written
+    /// by a newer version -- or corrupted -- cannot stop a job being read
+    /// at all; it is parsed where it is used.
+    pub torrent_files: Option<String>,
 }
 
 pub(crate) const COLUMNS: &str = "id, url, filename, output_dir, state, downloaded, total, error, category, \
                        referrer, user_agent, mime, queue_id, position, created_at_ms, \
                        updated_at_ms, finished_at_ms, needs_browser_auth, error_kind, \
-                       error_summary, mirrors";
+                       error_summary, mirrors, torrent_files";
 
 /// Splits the stored form back into addresses.
 ///
@@ -201,6 +208,7 @@ pub(crate) fn read(row: &Row<'_>) -> rusqlite::Result<StoredJob> {
         error_kind: row.get(18)?,
         error_summary: row.get(19)?,
         mirrors: split_mirrors(row.get::<_, Option<String>>(20)?.as_deref()),
+        torrent_files: row.get(21)?,
     })
 }
 
@@ -269,6 +277,18 @@ impl Store {
     /// settled only once the swarm supplies the metadata. Without this the
     /// history would keep the placeholder for good and point Open folder at
     /// the wrong place.
+    /// Records which files of a torrent were chosen, so a resume keeps them.
+    ///
+    /// Without this a restart re-asks at best, and at worst quietly starts
+    /// fetching the files somebody had deliberately left out.
+    pub fn set_torrent_files(&self, id: i64, files: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE jobs SET torrent_files = ?1 WHERE id = ?2",
+            rusqlite::params![files, id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_job_destination(&self, id: i64, filename: &str, output_dir: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE jobs SET filename = ?1, output_dir = ?2 WHERE id = ?3",

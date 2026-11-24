@@ -172,6 +172,22 @@ impl Failure {
         }
     }
 
+    /// A download that stopped because nobody answered it.
+    ///
+    /// Permanent, and for the same reason [`Failure::from_tool`] is: trying
+    /// again straight away would ask the same question into the same empty
+    /// room, every few seconds, for as long as the retry loop kept asking.
+    /// The way out is somebody starting it again, which asks afresh.
+    pub fn unanswered(detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        Self {
+            kind: Kind::Unclassified,
+            summary: first_sentence(&detail),
+            detail,
+            transient: false,
+        }
+    }
+
     /// A download that stopped sending without anyone saying why.
     ///
     /// The stall watchdog notices an absence rather than catching an error,

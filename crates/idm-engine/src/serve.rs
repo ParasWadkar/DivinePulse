@@ -61,6 +61,19 @@ struct JobRecord {
     attempts: u32,
     /// When bytes last reached the disk, for the stall watchdog.
     last_progress: std::time::Instant,
+    /// Stopped, waiting to be told which files of a torrent to fetch.
+    ///
+    /// Deliberately not a [`JobState`]: nothing has gone wrong and nothing
+    /// has finished, and every exhaustive match over states would have to
+    /// learn a word it has no other use for. It is a job that is running in
+    /// every sense except that it is waiting on a person.
+    picking: bool,
+    /// Which files of a torrent were chosen, by index.
+    ///
+    /// `None` means nobody was ever asked, which is what makes the whole
+    /// torrent the right answer. An empty list would mean somebody was
+    /// asked and chose nothing, which is refused rather than stored.
+    torrent_files: Option<Vec<usize>>,
 }
 
 /// Shared engine state.
@@ -156,6 +169,8 @@ struct Inner {
     /// the task -- it lives in the session and would keep running, and keep
     /// talking to peers, with nothing left watching it.
     live_torrents: Mutex<HashMap<JobId, Arc<idm_torrent::Torrent>>>,
+    /// Where an answer to "which files?" is posted, for the job waiting on it.
+    pickers: Mutex<HashMap<JobId, tokio::sync::oneshot::Sender<Vec<usize>>>>,
 }
 
 /// Runs downloads on behalf of IPC clients.
@@ -239,6 +254,7 @@ impl Engine {
                 torrents: Mutex::new(None),
                 torrent_users: AtomicUsize::new(0),
                 live_torrents: Mutex::new(HashMap::new()),
+                pickers: Mutex::new(HashMap::new()),
                 queues: Mutex::new(queues),
                 rules: Mutex::new(rules),
                 // Whatever the settings say until the schedule task has
@@ -627,6 +643,8 @@ impl Engine {
                 queue,
                 attempts: 0,
                 last_progress: std::time::Instant::now(),
+                picking: false,
+                torrent_files: None,
             },
         );
         pump(Arc::clone(&self.inner)).await;
@@ -645,7 +663,9 @@ impl Engine {
             .await
             .values()
             .filter(|job| {
-                !job.waiting && matches!(job.status.state, JobState::Queued | JobState::Running)
+                !job.waiting
+                    && !job.picking
+                    && matches!(job.status.state, JobState::Queued | JobState::Running)
             })
             .count()
     }
@@ -827,6 +847,8 @@ impl Engine {
                 queue,
                 attempts: 0,
                 last_progress: std::time::Instant::now(),
+                picking: false,
+                torrent_files: None,
             },
         );
 
@@ -930,6 +952,11 @@ impl Engine {
                     queue: row.queue_id,
                     attempts: 0,
                     last_progress: std::time::Instant::now(),
+                    picking: false,
+                    // Whatever was chosen before the restart, so a resumed
+                    // torrent does not quietly start fetching the files
+                    // somebody had left out.
+                    torrent_files: chosen_files(row.torrent_files.as_deref()),
                 },
             );
             restored += 1;
@@ -1727,9 +1754,14 @@ async fn run_torrent(
             let listing = session.inspect(&source).await.map_err(Failure::from_transport)?;
             let output_dir = place_torrent(inner, config, &listing).await?;
 
+            // The metadata is the first moment anyone could be asked, and
+            // the last moment the answer is free: once a piece has been
+            // fetched, unpicking it is a deletion rather than a choice.
+            let chosen = settle_files(inner, id, &listing).await?;
+
             let torrent = Arc::new(
                 session
-                    .start_listed(&listing, &output_dir, None)
+                    .start_listed(&listing, &output_dir, chosen.as_deref())
                     .await
                     .map_err(Failure::from_transport)?,
             );
@@ -1765,6 +1797,105 @@ async fn run_torrent(
             _ => {}
         }
     }
+}
+
+/// The file choice stored against a job, if it parses.
+///
+/// A list that does not parse is treated as no choice at all rather than as
+/// an error: the row may have been written by a newer version, and refusing
+/// to restore a download over it would be a worse answer than asking again.
+fn chosen_files(stored: Option<&str>) -> Option<Vec<usize>> {
+    serde_json::from_str(stored?).ok()
+}
+
+/// How long a torrent waits to be told which of its files to fetch.
+///
+/// Bounded, and not generously, because waiting is not free: the job is
+/// holding the librqbit session open, and that session is a DHT node and a
+/// listening socket. An hour of that so somebody can come back from lunch
+/// is a worse trade than asking them to press the button again.
+const PICK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Settles which files of a torrent to fetch, asking if nobody has said.
+///
+/// Returns `None` for the whole torrent, which is both the single-file case
+/// and what a choice of everything amounts to.
+///
+/// Running out of patience is deliberately **not** "take the lot". A torrent
+/// nobody answered for could be a hundred gigabytes of files somebody was
+/// about to untick, and starting that because a dialog went unread is the
+/// one outcome worth avoiding. The job fails with something to act on, and
+/// starting it again asks again.
+async fn settle_files(
+    inner: &Arc<Inner>,
+    id: JobId,
+    listing: &idm_torrent::Listing,
+) -> std::result::Result<Option<Vec<usize>>, Failure> {
+    // Everything that is not padding; padding is nobody's to choose and
+    // keeps its index so the numbers still line up. See `ListedFile`.
+    let offerable: Vec<&idm_torrent::ListedFile> =
+        listing.files.iter().filter(|file| !file.padding).collect();
+
+    // Already answered -- on a previous run, before a restart.
+    if let Some(chosen) = inner.jobs.lock().await.get(&id).and_then(|job| job.torrent_files.clone())
+    {
+        return Ok(Some(chosen));
+    }
+    // Nothing to choose between.
+    if offerable.len() < 2 {
+        return Ok(None);
+    }
+
+    let (tell, told) = tokio::sync::oneshot::channel();
+    inner.pickers.lock().await.insert(id, tell);
+    publish_files(inner, id, listing, true).await;
+
+    let answer = tokio::time::timeout(PICK_TIMEOUT, told).await;
+
+    inner.pickers.lock().await.remove(&id);
+    publish_files(inner, id, listing, false).await;
+
+    match answer {
+        Ok(Ok(chosen)) => Ok(Some(chosen)),
+        // Dropped: the job was cancelled or the engine is going down, and
+        // either way nothing should start.
+        Ok(Err(_)) => Err(Failure::unanswered("the download was stopped before it began")),
+        Err(_) => {
+            Err(Failure::unanswered("nobody chose which files to fetch; start it again to choose"))
+        }
+    }
+}
+
+/// Puts a torrent's file list where the window can show it.
+async fn publish_files(
+    inner: &Arc<Inner>,
+    id: JobId,
+    listing: &idm_torrent::Listing,
+    choosing: bool,
+) {
+    let chosen_now: Option<Vec<usize>> =
+        inner.jobs.lock().await.get(&id).and_then(|job| job.torrent_files.clone());
+
+    let mut jobs = inner.jobs.lock().await;
+    let Some(record) = jobs.get_mut(&id) else {
+        return;
+    };
+    record.picking = choosing;
+    let view = record.status.torrent.get_or_insert_with(Default::default);
+    view.choosing = choosing;
+    view.files = listing
+        .files
+        .iter()
+        .map(|file| idm_ipc::TorrentFile {
+            index: file.index,
+            path: file.path.clone(),
+            length: file.length,
+            padding: file.padding,
+            // Everything, until somebody says otherwise: that is what
+            // starting without being asked would have done.
+            chosen: chosen_now.as_ref().is_none_or(|chosen| chosen.contains(&file.index)),
+        })
+        .collect();
 }
 
 /// Which folder a torrent's files belong in.
@@ -2091,7 +2222,13 @@ async fn pump_inner(inner: Arc<Inner>) {
             let outstanding = jobs
                 .values()
                 .filter(|job| {
-                    !job.waiting && matches!(job.status.state, JobState::Queued | JobState::Running)
+                    // `picking` is excluded because a job waiting on a
+                    // person is not using the connection it was handed, and
+                    // holding a slot open while somebody reads a file list
+                    // would stall everything behind it.
+                    !job.waiting
+                        && !job.picking
+                        && matches!(job.status.state, JobState::Queued | JobState::Running)
                 })
                 .count() as u32;
             if outstanding >= limit {
@@ -2104,6 +2241,7 @@ async fn pump_inner(inner: Arc<Inner>) {
             let mut busy: HashMap<i64, u32> = HashMap::new();
             for job in jobs.values() {
                 let held = !job.waiting
+                    && !job.picking
                     && matches!(job.status.state, JobState::Queued | JobState::Running);
                 if let (true, Some(queue)) = (held, job.queue) {
                     *busy.entry(queue).or_default() += 1;
@@ -2563,6 +2701,49 @@ impl Engine {
     }
 
     /// Moves a download into a queue, or out of one.
+    /// Answers a torrent that is waiting to be told which files to fetch.
+    async fn choose_torrent_files(&self, id: JobId, files: Vec<usize>) -> Response {
+        // Tidied here as well as in idm-torrent: what is stored and shown
+        // should be the same list librqbit is handed, not a near miss of it.
+        let mut chosen: Vec<usize> = files;
+        chosen.sort_unstable();
+        chosen.dedup();
+        if chosen.is_empty() {
+            return Response::Rejected {
+                reason: "choose at least one file, or cancel the download".into(),
+            };
+        }
+
+        // Taken, not peeked at: the sender is good for one answer, and
+        // leaving it in place would let a second request find a channel
+        // nobody is listening to any more.
+        let Some(tell) = self.inner.pickers.lock().await.remove(&id) else {
+            return Response::Rejected {
+                reason: "that download is not waiting for a choice of files".into(),
+            };
+        };
+
+        // Recorded before it is acted on, so a crash between the two leaves
+        // the choice made rather than the download started blind.
+        if let Some(record) = self.inner.jobs.lock().await.get_mut(&id) {
+            record.torrent_files = Some(chosen.clone());
+        }
+        if let (Some(store), Some(row)) =
+            (self.inner.store.clone(), self.inner.rows.lock().await.get(&id).copied())
+            && let Ok(written) = serde_json::to_string(&chosen)
+            && let Err(error) = store.set_torrent_files(row, Some(&written))
+        {
+            tracing::warn!(%error, "could not record the chosen files");
+        }
+
+        // The receiver is gone only if the job stopped waiting -- cancelled,
+        // or timed out between the lookup above and here.
+        if tell.send(chosen).is_err() {
+            return Response::Rejected { reason: "that download is no longer waiting".into() };
+        }
+        self.status(Some(id)).await
+    }
+
     async fn assign_queue(&self, id: JobId, queue: Option<i64>) -> Response {
         if let Some(wanted) = queue {
             let queues = self.inner.queues.lock().await;
@@ -3390,6 +3571,7 @@ impl Handler for Engine {
             Request::AssignQueue { id, queue } => self.assign_queue(id, queue).await,
             Request::GetSettings => self.get_settings().await,
             Request::SetSettings(settings) => self.set_settings(settings).await,
+            Request::ChooseTorrentFiles { id, files } => self.choose_torrent_files(id, files).await,
             Request::CancelPostAction => self.cancel_post_action().await,
             Request::ArmedAction => self.armed_action().await,
             Request::PeekArchive { url } => self.peek_archive(url).await,
@@ -3479,6 +3661,110 @@ mod tests {
     /// socket or join a swarm.
     async fn parked_session(dir: &std::path::Path) -> Arc<idm_torrent::Torrents> {
         Arc::new(idm_torrent::Torrents::offline(dir, dir.to_path_buf()).await.unwrap())
+    }
+
+    /// Enqueues one download and hands back its id.
+    async fn one_job(engine: &Arc<Engine>, url: &str) -> JobId {
+        let request = DownloadRequest { url: url.into(), ..Default::default() };
+        match engine.handle(&desktop(), Request::Enqueue(request)).await {
+            Response::Accepted { id } => id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_waiting_for_a_file_choice_holds_no_slot() {
+        // The reason `picking` exists at all. A torrent sitting on a
+        // question is not using the connection it was handed, and holding
+        // a slot open while somebody reads a file list would stall
+        // everything queued behind it.
+        let (_dir, engine) = engine();
+        let id = one_job(&engine, "https://example.invalid/a.bin").await;
+
+        {
+            let mut jobs = engine.inner.jobs.lock().await;
+            let job = jobs.get_mut(&id).unwrap();
+            job.waiting = false;
+            job.status.state = JobState::Running;
+        }
+        assert_eq!(engine.outstanding().await, 1, "a running job holds a slot");
+
+        engine.inner.jobs.lock().await.get_mut(&id).unwrap().picking = true;
+        assert_eq!(engine.outstanding().await, 0, "waiting on a person is not holding a slot");
+    }
+
+    #[tokio::test]
+    async fn choosing_nothing_is_refused_rather_than_recorded() {
+        // An empty list would start a torrent that fetches nothing and sits
+        // at zero, which reads as a failure nobody caused.
+        let (_dir, engine) = engine();
+        let id = one_job(&engine, "https://example.invalid/a.bin").await;
+
+        let reply =
+            engine.handle(&desktop(), Request::ChooseTorrentFiles { id, files: Vec::new() }).await;
+        let Response::Rejected { reason } = reply else { panic!("{reply:?}") };
+        assert!(reason.contains("at least one file"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn answering_a_download_that_asked_nothing_is_refused() {
+        let (_dir, engine) = engine();
+        let id = one_job(&engine, "https://example.invalid/a.bin").await;
+
+        let reply =
+            engine.handle(&desktop(), Request::ChooseTorrentFiles { id, files: vec![0] }).await;
+        let Response::Rejected { reason } = reply else { panic!("{reply:?}") };
+        assert!(reason.contains("not waiting"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_choice_reaches_the_torrent_that_was_waiting_for_it() {
+        let (_dir, engine) = engine();
+        let id = one_job(&engine, "https://example.invalid/a.bin").await;
+
+        // Stand in for the torrent sitting inside `settle_files`.
+        let (tell, told) = tokio::sync::oneshot::channel();
+        engine.inner.pickers.lock().await.insert(id, tell);
+
+        // Out of order and repeating itself, the way a list of ticked boxes
+        // arrives; what is stored and sent on must be neither.
+        let reply = engine
+            .handle(&desktop(), Request::ChooseTorrentFiles { id, files: vec![2, 0, 2] })
+            .await;
+        assert!(matches!(reply, Response::Status { .. }), "{reply:?}");
+        assert_eq!(told.await.unwrap(), vec![0, 2]);
+
+        // And remembered, so a restart does not ask again or quietly fetch
+        // the files that were left out.
+        let jobs = engine.inner.jobs.lock().await;
+        assert_eq!(jobs.get(&id).unwrap().torrent_files.as_deref(), Some(&[0usize, 2][..]));
+    }
+
+    #[tokio::test]
+    async fn a_second_answer_finds_nothing_left_to_answer() {
+        // The sender is good for one reply, so it is taken rather than
+        // peeked at; a second request must not find a dead channel.
+        let (_dir, engine) = engine();
+        let id = one_job(&engine, "https://example.invalid/a.bin").await;
+        let (tell, _told) = tokio::sync::oneshot::channel();
+        engine.inner.pickers.lock().await.insert(id, tell);
+
+        engine.handle(&desktop(), Request::ChooseTorrentFiles { id, files: vec![0] }).await;
+        let again =
+            engine.handle(&desktop(), Request::ChooseTorrentFiles { id, files: vec![1] }).await;
+        let Response::Rejected { reason } = again else { panic!("{again:?}") };
+        assert!(reason.contains("not waiting"), "{reason}");
+    }
+
+    #[test]
+    fn a_stored_choice_that_does_not_parse_is_treated_as_no_choice() {
+        // Rather than refusing to restore the download at all: the row may
+        // have been written by a newer version, and asking again is a far
+        // better answer than losing the job.
+        assert_eq!(chosen_files(Some("[0,2]")), Some(vec![0, 2]));
+        assert_eq!(chosen_files(Some("not json")), None);
+        assert_eq!(chosen_files(Some("")), None);
+        assert_eq!(chosen_files(None), None);
     }
 
     #[tokio::test(start_paused = true)]
