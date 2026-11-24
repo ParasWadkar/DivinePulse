@@ -5,6 +5,35 @@ use std::sync::Arc;
 use idm_ipc::server::Handler;
 use idm_ipc::{ClientInfo, DownloadRequest, Request, Response};
 
+/// What the add dialog's Advanced section can supply for one download.
+///
+/// A struct rather than four more arguments, because two of them are
+/// secrets and keeping them named together is what lets the `Debug` below
+/// be written once instead of being remembered at every call.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Advanced {
+    pub referrer: Option<String>,
+    pub cookies: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+/// Written out, so the cookies and the password cannot reach a log.
+impl std::fmt::Debug for Advanced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn held(value: &Option<String>) -> &'static str {
+            if value.is_some() { "<set>" } else { "<unset>" }
+        }
+        f.debug_struct("Advanced")
+            .field("referrer", &self.referrer)
+            .field("cookies", &held(&self.cookies))
+            .field("username", &held(&self.username))
+            .field("password", &held(&self.password))
+            .finish()
+    }
+}
+
 pub struct AppState {
     pub engine: Arc<idm_engine::Engine>,
     /// Read-only companion handle for the history view.
@@ -102,8 +131,19 @@ impl AppState {
         filename: Option<String>,
         mirrors: Vec<String>,
         queue: Option<i64>,
+        advanced: Advanced,
     ) -> Result<u64, String> {
-        let request = DownloadRequest { url, filename, mirrors, queue, ..Default::default() };
+        let request = DownloadRequest {
+            url,
+            filename,
+            mirrors,
+            queue,
+            referrer: advanced.referrer,
+            cookies: advanced.cookies,
+            username: advanced.username,
+            password: advanced.password,
+            ..Default::default()
+        };
         match self.request(Request::Enqueue(request)).await {
             Response::Accepted { id } => Ok(id.0),
             Response::Rejected { reason } => Err(reason),

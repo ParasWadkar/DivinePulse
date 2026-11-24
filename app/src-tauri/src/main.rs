@@ -60,6 +60,7 @@ async fn add_download(
     filename: Option<String>,
     mirrors: Option<Vec<String>>,
     queue: Option<i64>,
+    advanced: Option<state::Advanced>,
 ) -> Result<usize, String> {
     let addresses = batch::expand(url.trim())?;
     let mirrors: Vec<String> = mirrors
@@ -78,7 +79,21 @@ async fn add_download(
     for (index, address) in addresses.iter().enumerate() {
         let name = if index == 0 { filename.clone() } else { None };
         let mirrors = if index == 0 { mirrors.clone() } else { Vec::new() };
-        match state.add_download(address.clone(), name, mirrors, queue).await {
+        // A login and a referer belong to the address they were typed for,
+        // so past the first of a batch they are not carried over: sending
+        // one site's password to another because both were in the same
+        // range is not a thing to do quietly.
+        let advanced = if index == 0 {
+            state::Advanced {
+                referrer: advanced.as_ref().and_then(|it| it.referrer.clone()),
+                cookies: advanced.as_ref().and_then(|it| it.cookies.clone()),
+                username: advanced.as_ref().and_then(|it| it.username.clone()),
+                password: advanced.as_ref().and_then(|it| it.password.clone()),
+            }
+        } else {
+            state::Advanced::default()
+        };
+        match state.add_download(address.clone(), name, mirrors, queue, advanced).await {
             Ok(_) => queued += 1,
             Err(error) => failed = failed.or(Some(error)),
         }
@@ -286,7 +301,7 @@ async fn add_links(
     let mut queued = 0;
     let mut failed: Option<String> = None;
     for url in urls {
-        match state.add_download(url, None, Vec::new(), queue).await {
+        match state.add_download(url, None, Vec::new(), queue, Default::default()).await {
             Ok(_) => queued += 1,
             Err(error) => failed = failed.or(Some(error)),
         }
@@ -472,6 +487,42 @@ async fn enable_queue(
 #[tauri::command]
 async fn remove_queue(state: State<'_, AppState>, id: i64) -> Result<serde_json::Value, String> {
     queue_reply(state.request(Request::RemoveQueue { id }).await)
+}
+
+/// Tells a waiting torrent which of its files to fetch.
+#[tauri::command]
+async fn choose_torrent_files(
+    state: State<'_, AppState>,
+    id: u64,
+    files: Vec<usize>,
+) -> Result<serde_json::Value, String> {
+    status_reply(state.request(Request::ChooseTorrentFiles { id: JobId(id), files }).await)
+}
+
+/// Stops a finished torrent giving its bytes away.
+#[tauri::command]
+async fn stop_seeding(state: State<'_, AppState>, id: u64) -> Result<serde_json::Value, String> {
+    status_reply(state.request(Request::StopSeeding { id: JobId(id) }).await)
+}
+
+/// Caps one download's rate. Zero lifts the cap.
+#[tauri::command]
+async fn set_job_limit(
+    state: State<'_, AppState>,
+    id: u64,
+    bytes_per_sec: u64,
+) -> Result<serde_json::Value, String> {
+    status_reply(state.request(Request::SetJobLimit { id: JobId(id), bytes_per_sec }).await)
+}
+
+/// The shape every one of the three above answers with.
+fn status_reply(response: Response) -> Result<serde_json::Value, String> {
+    match response {
+        Response::Status { jobs } => serde_json::to_value(jobs).map_err(|error| error.to_string()),
+        Response::Rejected { reason } => Err(reason),
+        Response::Error { message } => Err(message),
+        other => Err(format!("unexpected reply: {other:?}")),
+    }
 }
 
 /// Moves a download into a queue, or out of one when `queue` is absent.
@@ -950,6 +1001,9 @@ fn main() {
             browser_setup,
             opened_files,
             stage_dropped_file,
+            choose_torrent_files,
+            stop_seeding,
+            set_job_limit,
             quit,
         ])
         .setup(|app| {
