@@ -199,8 +199,13 @@
               </div>
               <div class="activity-stats">
                 <div id="speed-now" class="stat-big">0 B/s</div>
-                <!-- Four numbers, each one the engine actually measures. A
-                     download manager has nothing to say about upload. -->
+                <!-- Four numbers, each one the engine actually measures, and
+                     all four about coming down. Upload exists now, but it
+                     belongs to the one torrent spending it rather than to
+                     the app, so it is said on that row and not here: a fifth
+                     figure reading 0 B/s whenever nothing happened to be
+                     seeding would be noise in the place somebody looks to
+                     see how fast things are going. -->
                 <div class="stat-grid">
                   <div class="stat">
                     <span id="stat-peak" class="stat-value">0 B/s</span>
@@ -879,6 +884,33 @@
         <div class="modal-actions">
           <button id="archive-close" class="ghost">Close</button>
           <button id="archive-download">Download it</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- The one dialog in this app a download is actually waiting on. The
+         torrent has its metadata and has fetched nothing: it is holding a
+         swarm connection open until this is answered, which is why the note
+         says what happens if it is not. -->
+    <div id="pick-modal" class="modal-overlay" hidden>
+      <div class="modal modal-wide">
+        <p id="pick-message">Which files to fetch</p>
+        <div class="links-head">
+          <label class="links-every">
+            <input type="checkbox" id="pick-every" />
+            <span>Tick everything</span>
+          </label>
+          <span class="spacer"></span>
+          <small id="pick-total"></small>
+        </div>
+        <div id="pick-list" class="links-list"></div>
+        <p class="note">
+          Nothing is fetched until this is answered. Left too long it gives up
+          rather than guessing, and starting the download again asks again.
+        </p>
+        <div class="modal-actions">
+          <button id="pick-cancel" class="ghost">Not now</button>
+          <button id="pick-ok">Fetch the ticked ones</button>
         </div>
       </div>
     </div>

@@ -141,7 +141,21 @@ for (const field of fields) {
 // `video-quality` the day it was added, with the rest of this file passing,
 // because the rest of this file checks the save and not what causes one.
 
-const autoSaveAt = app.indexOf("for (const id of [");
+// Found by the listener the loop installs, not by the shape of the loop.
+// `for (const id of [` is a sentence anybody may write again anywhere in the
+// file, and the first time somebody did -- for a set of job ids, a thousand
+// lines above -- this started reading their list instead and reported every
+// control in the panel as unsaved. Anchoring on the call means a wrong
+// answer here can only come from that call having moved or been renamed,
+// which is a thing worth being told about.
+const INSTALLS = '$(id).addEventListener("change", () => saveSettings());';
+const installsAt = app.indexOf(INSTALLS);
+const autoSaveAt = installsAt < 0 ? -1 : app.lastIndexOf("for (const id of [", installsAt);
+check(
+  installsAt >= 0,
+  "the auto-save loop is where this file expects it",
+  installsAt >= 0 ? "" : `no \`${INSTALLS}\` in app.js, so the list below cannot be found`,
+);
 const autoSave = new Set(
   autoSaveAt < 0
     ? []

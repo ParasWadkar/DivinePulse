@@ -819,6 +819,13 @@ canvas {
   color: var(--good);
 }
 
+/* Giving bytes away, which is neither finished nor failed. The accent would
+   have said "downloading" and the good green "done and gone"; this is the
+   one state in the list where the app is spending rather than receiving. */
+.job-state.seeding {
+  color: var(--warn);
+}
+
 .job-state.failed {
   color: var(--bad);
 }
@@ -2310,6 +2317,36 @@ button.queue-remove:hover {
 /* On the job's own row, among the figures, because which queue holds a
    download is a fact about it like its speed. Small and quiet: it is there
    to be found when wanted, not to compete with the name. */
+/* The two things that can only be done from the row itself: telling a
+   torrent which files to fetch, and telling one to stop seeding. Sized to
+   the 12px foot they sit in, where an ordinary button stands taller than the
+   row it is on. They never share a row with "New link", which is why that
+   one is left at its own size. */
+.job-foot .job-act {
+  flex: none;
+  padding: 3px 10px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.job-foot .job-act:hover {
+  color: var(--text);
+  border-color: var(--accent-dim);
+}
+
+/* The download is held on this one and will fail without it, so it is the
+   only thing in a row of grey that is not grey. */
+.job-foot .job-act.is-wanted {
+  color: #0b1018;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
 .job-foot .job-queue {
   max-width: 12rem;
   padding: 3px 6px;

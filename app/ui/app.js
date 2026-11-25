@@ -170,6 +170,15 @@ const ICONS = {
     ["path", { d: "m7 11 5 5 5-5" }],
     ["path", { d: "M5 20h14" }],
   ],
+  // `speed` mirrored, for the one figure in this app that measures bytes
+  // leaving: an arrow rising into a line above it, where the download glyph
+  // falls onto a line below. The same pair the Import and Export buttons
+  // already use, so the direction means the same thing wherever it appears.
+  upload: [
+    ["path", { d: "M12 20V9" }],
+    ["path", { d: "m7 14 5-5 5 5" }],
+    ["path", { d: "M5 4h14" }],
+  ],
 };
 
 function icon(name) {
@@ -321,18 +330,25 @@ function render(snapshot) {
   const total = running.reduce((sum, job) => sum + (job.bytes_per_sec ?? 0), 0);
   const connections = running.reduce((sum, job) => sum + (job.connections ?? 0), 0);
 
-  // Four numbers, each one the engine measures. Nothing here uploads, so
-  // there is no upload figure to show -- a meter pinned at zero reads as
-  // broken rather than as idle.
+  // Four numbers, each one the engine measures, and all four about coming
+  // down. A seeding torrent's upload is shown on its own row instead: up
+  // here it would read 0 B/s almost always, and a meter pinned at zero
+  // reads as broken rather than as idle.
   $("speed-now").textContent = rate(total);
   $("speed-conns").textContent = String(connections);
   $("stat-active").textContent = String(all.filter((job) => !settled(job)).length);
   $("stat-done").textContent = String(all.filter((job) => job.state === "completed").length);
 
   $("engine-text").className = "";
-  $("engine-text").textContent = running.length ? `${running.length} downloading` : "";
+  // A torrent held on the file question is running in the engine's sense and
+  // fetching nothing, so it is not one of the things this counts.
+  const fetching = running.filter((job) => !job.torrent?.choosing);
+  $("engine-text").textContent = fetching.length ? `${fetching.length} downloading` : "";
 
   updateActivity(all);
+  // After the list, so the card behind the dialog is already drawn when it
+  // goes up: a modal over a stale row is a modal about the wrong download.
+  updatePicker(all);
 
   // History is a list of finished things, so a thing finishing while the
   // pane is open should appear without leaving the tab and coming back.
@@ -391,6 +407,12 @@ function renderPairing(pending) {
  * spells it, which is why they alone were lower case.
  */
 function stateLabel(job) {
+  // Two things a torrent can be doing that the engine has no state for, and
+  // deliberately so: one is waiting on a person, the other happens after the
+  // outcome. Both are what the row should say it is doing, and neither
+  // belongs in the enum the store and the aria2 facade also read.
+  if (job.torrent?.choosing) return "Waiting to be told which files";
+  if (job.torrent?.seeding) return "Seeding";
   if (job.state === "reconnecting") {
     return typeof job.retry_in_secs === "number"
       ? `Reconnecting in ${job.retry_in_secs}s`
@@ -407,9 +429,46 @@ function stateLabel(job) {
   return names[job.state] ?? job.state;
 }
 
+/**
+ * Who is on the other end of a torrent, in the two numbers that mean
+ * something.
+ *
+ * Seeders and leechers rather than one peer count: seeders are where the
+ * bytes come from and leechers are who else is after them, and a swarm of
+ * forty with no seeders in it is a download that is going nowhere -- which
+ * a single "40 peers" would have hidden.
+ */
+function swarmLabel(torrent) {
+  const seeders = torrent.seeders ?? 0;
+  const leechers = torrent.leechers ?? 0;
+  return `${seeders} seeding, ${leechers} leeching`;
+}
+
+/**
+ * The freshest copy of a job, by id.
+ *
+ * A card's handlers close over the job as it was when the row was built, so
+ * anything that wants the current one -- a file list that arrived after the
+ * row did, a limit somebody has since changed -- asks for it by id.
+ */
+const jobNow = (id) => (latest?.jobs ?? []).find((job) => job.id === id);
+
 /** Whether a download has stopped for good, one way or the other. */
 const settled = (job) =>
   job.state === "completed" || job.state === "failed" || job.state === "cancelled";
+
+/**
+ * Whether a download still belongs in the list above rather than the one
+ * below it.
+ *
+ * Not the same question as `settled`, which asks whether the download is
+ * over. A seeding torrent's download is over -- its outcome is Finished and
+ * History is right to hold it -- and it is still giving bytes away, with a
+ * speed to show and something to stop. Filed as finished it would sit in a
+ * collapsed list as a tick and a size, with no way to stop it and no sign it
+ * was doing anything at all.
+ */
+const working = (job) => !settled(job) || job.torrent?.seeding === true;
 
 /** How many of the ones that landed are worth repeating outside History. */
 const RECENT_DONE = 5;
@@ -470,32 +529,60 @@ function jobCard(job) {
   // While it runs, the three things that are moving. While it does not, the
   // one thing that matters is why -- so the same row carries the state word
   // instead, rather than three figures frozen at their last value.
+  const torrent = job.torrent ?? null;
+  const seeding = torrent?.seeding === true;
+  const choosing = torrent?.choosing === true;
+
   const foot = document.createElement("div");
   foot.className = "job-foot";
-  if (job.state === "running") {
+  const stateWord = (tone) => {
+    const state = document.createElement("span");
+    state.className = `job-state ${tone}`;
+    state.textContent = stateLabel(job);
+    return state;
+  };
+  if (seeding) {
+    // The mirror image of a running download: bytes out rather than in, and
+    // the one figure that decides whether to keep going -- how much has been
+    // given back -- said in bytes rather than as a ratio, because a ratio
+    // means nothing without the size of the torrent beside it.
+    foot.append(stateWord("seeding"));
+    foot.append(fact("upload", rate(torrent.upload_bytes_per_sec)));
+    foot.append(fact("check", `${bytes(torrent.uploaded)} given back`));
+    foot.append(fact("link", swarmLabel(torrent)));
+    if (typeof torrent.seed_stops_in_secs === "number") {
+      foot.append(fact("clock", `stops in ${duration(torrent.seed_stops_in_secs)}`));
+    }
+  } else if (choosing) {
+    // Running, in the engine's sense, and fetching nothing: a speed of zero
+    // and a bar at nought would read as a download that had stalled.
+    foot.append(stateWord("running"));
+  } else if (job.state === "running") {
     foot.append(fact("speed", rate(job.bytes_per_sec)));
     if (known && job.bytes_per_sec > 0) {
       const left = (job.total - job.downloaded) / job.bytes_per_sec;
       foot.append(fact("clock", `${duration(left)} remaining`));
     }
-    if (job.connections) {
-      // The same field, but not the same quantity: for a torrent nothing on
-      // this side chose the number, the swarm did, and "connections" would
-      // suggest a setting that governs it.
+    // A torrent knows who is on the other end; an HTTP download only knows
+    // how many sockets it opened. Not the same quantity, so not the same
+    // words: "connections" would suggest a setting governs the number, and
+    // for a swarm nothing on this side chose it.
+    if (torrent) {
+      foot.append(fact("link", swarmLabel(torrent)));
+    } else if (job.connections) {
       const unit = isTorrent(job.url) ? "peers" : "connections";
       foot.append(fact("link", `${job.connections} ${unit}`));
     }
   } else {
-    const state = document.createElement("span");
-    state.className = `job-state ${job.state}`;
-    state.textContent = stateLabel(job);
-    foot.append(state);
+    foot.append(stateWord(job.state));
   }
 
   // Both the answer to "which queue is this in" and the way to change it.
   // One control rather than a chip plus a menu: the chip would have to be
   // clicked to find out there was a menu at all.
-  if (queues.length > 0) {
+  // Not for one that is only seeding: its download is over, and which queue
+  // would have started it is a question about the past.
+  if (queues.length > 0 && !seeding) {
     const pick = document.createElement("select");
     pick.className = "job-queue";
     pick.title = "Which queue holds this download";
@@ -508,16 +595,51 @@ function jobCard(job) {
     foot.append(pick);
   }
 
+  // Not for a torrent: the per-download limiter is the one the HTTP, FTP and
+  // SFTP transports read, and librqbit's rate limit is session-wide -- a
+  // control here would be a dial attached to nothing. The address test is
+  // rough, so a torrent may show it for the tick before its metadata lands;
+  // after that `job.torrent` settles the question properly.
+  if (!seeding && !choosing && !job.torrent && !isTorrent(job.url)) {
+    foot.append(limitPicker(job));
+  }
+
   const spacer = document.createElement("span");
   spacer.className = "spacer";
   foot.append(spacer);
 
   const going = job.state === "running" || job.state === "queued";
 
+  // The way back into a dialog that was closed without answering. The
+  // engine is still holding the download on the question, and without this
+  // the only way back to it would be to let it time out and start again.
+  if (choosing) {
+    const choose = document.createElement("button");
+    choose.className = "job-act is-wanted";
+    choose.textContent = "Choose files";
+    // The freshest copy, not this card's: a magnet's file list can arrive
+    // after the row was drawn, and a dialog built from the old one would
+    // offer a shorter list than the torrent has.
+    choose.onclick = () => showPicker(jobNow(job.id) ?? job);
+    foot.append(choose);
+  }
+
+  // Seeding is the one thing in this app that spends the upload, so the way
+  // to stop it sits on the row doing the spending rather than in Settings
+  // -- which governs the next torrent, not this one.
+  if (seeding) {
+    const stop = document.createElement("button");
+    stop.className = "job-act";
+    stop.textContent = "Stop seeding";
+    stop.title = "Stop giving this torrent's bytes away. The files stay.";
+    stop.onclick = () => act("stop_seeding", { id: job.id });
+    foot.append(stop);
+  }
+
   // For a link that expired while the download sat waiting. The bytes are
   // still good; only the way back to the rest of them is stale, so this
   // changes the address and keeps the file.
-  if (!going) {
+  if (!going && !seeding) {
     const refresh = document.createElement("button");
     refresh.className = "ghost";
     refresh.textContent = "New link";
@@ -572,9 +694,6 @@ function jobCard(job) {
   const controls = document.createElement("div");
   controls.className = "job-controls";
 
-  const toggle = iconButton(going ? "pause" : "play", going ? "Pause" : "Resume");
-  toggle.onclick = () => act(going ? "pause_job" : "resume_job", { id: job.id });
-
   const cancel = iconButton("close", "Cancel", { quiet: true });
   // It cannot be undone, and the tooltip saying so is invisible until a
   // mouse happens to rest on it -- while clearing history, which deletes no
@@ -582,15 +701,69 @@ function jobCard(job) {
   cancel.title = "Stop and delete what has been downloaded";
   cancel.onclick = async () => {
     const sure = await confirmDialog(
-      `Stop ${job.filename} and delete the ${bytes(job.downloaded)} downloaded so far? Pausing keeps it.`,
+      // A seeding torrent has already finished, so pointing at Pause would
+      // be pointing at a button the engine refuses. Stop seeding is the one
+      // that keeps the file, and it is on the row.
+      seeding
+        ? `Delete ${job.filename}, all ${bytes(job.downloaded)} of it? “Stop seeding” keeps the files.`
+        : `Stop ${job.filename} and delete the ${bytes(job.downloaded)} downloaded so far? Pausing keeps it.`,
       { confirm: "Stop and delete", rememberKey: "skip-cancel-download-confirm" },
     );
     if (sure) act("cancel_job", { id: job.id });
   };
 
-  controls.append(toggle, cancel);
+  // No pause for a torrent that is only seeding: the download is over, and
+  // the engine refuses both Pause and Resume for a finished job -- a button
+  // whose only outcome is a refusal is worse than no button.
+  if (!seeding) {
+    const toggle = iconButton(going ? "pause" : "play", going ? "Pause" : "Resume");
+    toggle.onclick = () => act(going ? "pause_job" : "resume_job", { id: job.id });
+    controls.append(toggle);
+  }
+  controls.append(cancel);
   card.append(main, controls);
   return card;
+}
+
+/** The caps one download can be held to, mirroring Settings' own list. */
+const LIMIT_STEPS = [
+  0, 131072, 524288, 1048576, 2097152, 5242880, 10485760, 26214400, 52428800,
+];
+
+/**
+ * A cap for one download, nested inside the app-wide one.
+ *
+ * Per download because the global limit is the wrong tool for the usual
+ * reason somebody wants one: a single enormous thing should be made to get
+ * out of everything else's way, not the whole app slowed down to make room
+ * for it. It can only ever slow this download further -- the engine nests
+ * the two limiters, so a per-download cap above the global one buys nothing,
+ * and this control cannot be used to escape a limit somebody else set.
+ */
+function limitPicker(job) {
+  const pick = document.createElement("select");
+  pick.className = "job-queue job-limit";
+  pick.title = "Hold this one download to a speed. The app-wide limit still applies.";
+
+  const current = job.speed_limit ?? 0;
+  // A cap set from somewhere this list does not offer -- the aria2 interface,
+  // or a list this window has since shortened -- is shown rather than
+  // rounded to the nearest option, which would quietly change it.
+  const steps = LIMIT_STEPS.includes(current)
+    ? LIMIT_STEPS
+    : [...LIMIT_STEPS, current].sort((a, b) => a - b);
+
+  for (const step of steps) {
+    const option = document.createElement("option");
+    option.value = String(step);
+    option.textContent = step === 0 ? "No cap" : rate(step);
+    pick.append(option);
+  }
+  pick.value = String(current);
+  // `bytesPerSec`, not `bytes_per_sec`: Tauri renames a command's arguments
+  // to camelCase, and the snake_case spelling arrives as nothing at all.
+  pick.onchange = () => act("set_job_limit", { id: job.id, bytesPerSec: Number(pick.value) });
+  return pick;
 }
 
 /** One that landed: what it was, how big, and the way back to it. */
@@ -625,11 +798,22 @@ function doneRow(job) {
 }
 
 function renderJobs(jobs) {
+  // Not while a dropdown in the list is open. Each row is rebuilt from
+  // scratch, and replacing a `<select>` closes its popup -- which at two
+  // ticks a second means the only way to use one is to be faster than the
+  // engine. Everything else on the panel keeps moving; the real fix is to
+  // stop rebuilding rows that have not changed, and that is a larger change
+  // than one guard.
+  const open = document.activeElement;
+  if (open?.tagName === "SELECT" && $("jobs").contains(open)) return;
+
   // A cancelled or failed download has nothing left to show moving: showing
   // it here any longer is how a stale progress bar is left looking alive.
   // It belongs in History now, with the Resume and Remove it offers there.
-  const live = ordered(jobs.filter((job) => !settled(job)).filter(matchesFilter));
-  const landed = jobs.filter((job) => job.state === "completed").filter(matchesFilter);
+  const live = ordered(jobs.filter(working).filter(matchesFilter));
+  const landed = jobs
+    .filter((job) => job.state === "completed" && !working(job))
+    .filter(matchesFilter);
 
   // With nothing running, the panel below already says to drop a file or
   // paste a URL, so saying it again here would be the same sentence twice.
@@ -2376,6 +2560,147 @@ function showArchive(url, inside) {
   // Named so the dialog says which archive, since the address box behind
   // it is covered.
   void url;
+}
+
+// ---------------------------------------------------------------------------
+// Which files out of a torrent
+// ---------------------------------------------------------------------------
+
+/**
+ * Torrents whose picker has already been put up.
+ *
+ * The snapshot carries `choosing` on every tick, twice a second, and
+ * without this the dialog would be rebuilt from scratch under the ticks
+ * somebody was in the middle of making. Forgotten once the engine stops
+ * asking, so a torrent that comes back to the same question is asked again.
+ */
+const asked = new Set();
+
+/** The torrent the open picker belongs to, or null when none is open. */
+let picking = null;
+
+/** Everything in a torrent that is somebody's to choose. */
+const offerable = (job) => (job.torrent?.files ?? []).filter((file) => !file.padding);
+
+function updatePicker(jobs) {
+  const waiting = jobs.filter((job) => job.torrent?.choosing && offerable(job).length > 0);
+  for (const id of [...asked]) {
+    if (!waiting.some((job) => job.id === id)) asked.delete(id);
+  }
+  // One at a time. Two of these stacked would mean the second was answered
+  // by somebody who believed they were still looking at the first.
+  if (picking !== null) return;
+  const next = waiting.find((job) => !asked.has(job.id));
+  if (next) {
+    asked.add(next.id);
+    showPicker(next);
+  }
+}
+
+/**
+ * Asks which files of a torrent to fetch, and tells the engine.
+ *
+ * Everything starts ticked: that is what the engine did before it learned to
+ * ask, so somebody who wants the lot is still one button from it, and the
+ * untickers are the ones with a reason to be here.
+ */
+function showPicker(job) {
+  const files = offerable(job);
+  const chosen = new Set(files.map((file) => file.index));
+  picking = job.id;
+
+  const list = $("pick-list");
+  const every = $("pick-every");
+  const ok = $("pick-ok");
+  const cancel = $("pick-cancel");
+  const ticks = [];
+
+  const paint = () => {
+    const picked = files.filter((file) => chosen.has(file.index));
+    const size = picked.reduce((sum, file) => sum + file.length, 0);
+    $("pick-total").textContent = `${picked.length} of ${files.length} — ${bytes(size)}`;
+    every.checked = picked.length === files.length;
+    // Nothing ticked is not a choice the engine accepts, so the button that
+    // would send it says so by being unavailable rather than by refusing.
+    ok.disabled = picked.length === 0;
+    ok.textContent =
+      picked.length === files.length ? "Fetch all of them" : `Fetch ${picked.length}`;
+  };
+
+  list.replaceChildren(
+    ...files.map((file) => {
+      const row = document.createElement("label");
+      row.className = "link-row";
+
+      const tick = document.createElement("input");
+      tick.type = "checkbox";
+      tick.checked = true;
+      tick.addEventListener("change", () => {
+        if (tick.checked) chosen.add(file.index);
+        else chosen.delete(file.index);
+        paint();
+      });
+      ticks.push(tick);
+
+      const what = document.createElement("span");
+      what.className = "link-what";
+      const text = document.createElement("span");
+      text.className = "link-text";
+      // The path as the torrent spells it, folders and all: two files called
+      // `01.mkv` in different folders are told apart by nothing else.
+      text.textContent = file.path;
+      what.append(text);
+
+      const size = document.createElement("small");
+      size.className = "link-kind";
+      size.textContent = bytes(file.length);
+
+      row.append(tick, what, size);
+      return row;
+    }),
+  );
+
+  $("pick-message").textContent = `${job.filename} holds ${files.length} files.`;
+  paint();
+
+  const overlay = $("pick-modal");
+  const finish = () => {
+    picking = null;
+    overlay.hidden = true;
+    every.removeEventListener("change", onEvery);
+    ok.removeEventListener("click", onOk);
+    cancel.removeEventListener("click", onCancel);
+    overlay.removeEventListener("keydown", onKey);
+  };
+  const onEvery = () => {
+    for (const tick of ticks) tick.checked = every.checked;
+    chosen.clear();
+    if (every.checked) for (const file of files) chosen.add(file.index);
+    paint();
+  };
+  const onOk = () => {
+    // Sorted and by the torrent's own index, which is what the engine
+    // validates against -- padding keeps its number, so a count of the rows
+    // shown here would name different files than the ones ticked.
+    const answer = [...chosen].sort((a, b) => a - b);
+    finish();
+    act("choose_torrent_files", { id: job.id, files: answer });
+  };
+  // Closing answers nothing, deliberately: the engine is holding the
+  // download on this question and inventing an answer to tidy the screen up
+  // is how somebody ends up with a hundred gigabytes they were about to
+  // untick. The card keeps the way back in.
+  const onCancel = () => finish();
+  const onKey = (event) => {
+    if (event.key === "Escape") onCancel();
+  };
+
+  every.addEventListener("change", onEvery);
+  ok.addEventListener("click", onOk);
+  cancel.addEventListener("click", onCancel);
+  overlay.addEventListener("keydown", onKey);
+  overlay.hidden = false;
+  ok.focus();
 }
 
 // ---------------------------------------------------------------------------

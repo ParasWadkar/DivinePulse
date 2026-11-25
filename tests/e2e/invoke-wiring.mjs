@@ -134,7 +134,12 @@ check(
 
 const calls = [];
 let skipped = 0;
-const invocation = /\binvoke\(\s*"([a-z_0-9]+)"\s*(,)?/g;
+// `act` and `queueAction` are the window's own two-line wrappers around
+// `invoke`, and most of the calls in the file go through one of them -- every
+// Pause, every Cancel, every queue change. Reading only bare `invoke` left
+// all of those uncovered by the very check that exists because a name on one
+// side of this boundary can disagree with the other and nothing will say so.
+const invocation = /\b(?:invoke|act|queueAction)\(\s*"([a-z_0-9]+)"\s*(,)?/g;
 for (const match of js.matchAll(invocation)) {
   const name = match[1];
   const after = match.index + match[0].length;
