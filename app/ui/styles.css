@@ -1570,6 +1570,51 @@ select {
   user-select: text;
 }
 
+/* Two short fields side by side and two long ones across, because a
+   username and a password are a pair and a cookie header is not: given a
+   row each they would have read as four unrelated questions. Collapses to
+   one column where there is no room for two, which is the same width at
+   which the address bar above stops fitting its buttons. */
+.advanced-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 12px;
+  margin-top: 10px;
+}
+
+.advanced-grid > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.advanced-grid .advanced-wide {
+  grid-column: 1 / -1;
+}
+
+.advanced-grid .text-input {
+  width: 100%;
+}
+
+.advanced-keep {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+@media (max-width: 720px) {
+  .advanced-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .mirrors-note {
   max-width: 60ch;
   margin: 6px 0 0;

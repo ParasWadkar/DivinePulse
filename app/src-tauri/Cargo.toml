@@ -15,6 +15,10 @@ path = "src/main.rs"
 idm-core = { path = "../../crates/idm-core" }
 idm-engine = { path = "../../crates/idm-engine" }
 idm-ipc = { path = "../../crates/idm-ipc" }
+# For `parse_rate` alone, so a limit typed into Settings is read by the same
+# parser the command line and the aria2 interface use. Already in the binary
+# by way of the engine; naming it here is what lets the window call it.
+idm-net = { path = "../../crates/idm-net" }
 idm-store = { path = "../../crates/idm-store" }
 idm-torrent = { path = "../../crates/idm-torrent" }
 serde = { workspace = true }

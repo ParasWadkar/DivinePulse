@@ -489,6 +489,17 @@ async fn remove_queue(state: State<'_, AppState>, id: i64) -> Result<serde_json:
     queue_reply(state.request(Request::RemoveQueue { id }).await)
 }
 
+/// Reads an amount somebody typed — `5M`, `500K`, `1048576` — as bytes.
+///
+/// The engine's own parser rather than a second one written in JavaScript.
+/// Two parsers for one notation is two sets of edge cases that drift apart,
+/// and a limit typed into Settings should mean exactly what the same words
+/// mean to `--limit` on the command line and to the aria2 interface.
+#[tauri::command]
+fn parse_amount(text: String) -> Result<u64, String> {
+    idm_net::limiter::parse_rate(&text)
+}
+
 /// Tells a waiting torrent which of its files to fetch.
 #[tauri::command]
 async fn choose_torrent_files(
@@ -1004,6 +1015,7 @@ fn main() {
             choose_torrent_files,
             stop_seeding,
             set_job_limit,
+            parse_amount,
             quit,
         ])
         .setup(|app| {

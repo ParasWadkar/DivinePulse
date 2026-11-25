@@ -167,6 +167,67 @@
           </p>
         </details>
 
+        <!-- Closed, like the one above it. Nearly every download is an
+             address and nothing else, and a password box standing open is an
+             invitation to type one where none was wanted. Each of these
+             belongs to the address in the box above and is cleared with it,
+             so nothing typed for one site is still sitting here when the
+             next is pasted in. -->
+        <details id="advanced-wrap" class="mirrors">
+          <summary>A login, a referer, or cookies for this download</summary>
+          <div class="advanced-grid">
+            <label>
+              <span>Username</span>
+              <input
+                id="adv-user"
+                class="text-input"
+                type="text"
+                spellcheck="false"
+                autocomplete="off"
+              />
+            </label>
+            <label>
+              <span>Password</span>
+              <!-- A real password field, so it is not read over a shoulder
+                   and not offered to the engine's own autofill as text. -->
+              <input id="adv-pass" class="text-input" type="password" autocomplete="off" />
+            </label>
+            <label class="advanced-wide">
+              <span>Referer</span>
+              <input
+                id="adv-referrer"
+                class="text-input"
+                type="text"
+                placeholder="The page the link was on, for a server that insists on one."
+                spellcheck="false"
+                autocomplete="off"
+              />
+            </label>
+            <label class="advanced-wide">
+              <span>Cookies</span>
+              <input
+                id="adv-cookies"
+                class="text-input"
+                type="text"
+                placeholder="name=value; name=value"
+                spellcheck="false"
+                autocomplete="off"
+              />
+            </label>
+          </div>
+          <label class="advanced-keep">
+            <input type="checkbox" id="adv-remember" />
+            <span>Remember the login for this site</span>
+          </label>
+          <p class="mirrors-note">
+            A login typed here is used for this one download and then
+            forgotten, unless the box above is ticked — which keeps it in
+            Windows' Credential Manager, where Settings can take it back out.
+            Either way it beats a login already saved for the site, because
+            the usual reason to type one is that the saved one is wrong.
+          </p>
+        </details>
+
         <!-- The machine is about to be taken away, and until this existed
              the only place that was said was the process's stderr, which
              nobody running a windowed app ever sees. Above the panels and
@@ -408,6 +469,7 @@
                 <option value="5242880">5 MB</option>
                 <option value="10485760">10 MB</option>
                 <option value="52428800">50 MB</option>
+                <option value="custom">Something else…</option>
               </select>
             </label>
 
@@ -501,6 +563,7 @@
                 <option value="10485760">10 MB/s</option>
                 <option value="26214400">25 MB/s</option>
                 <option value="52428800">50 MB/s</option>
+                <option value="custom">Something else…</option>
               </select>
             </label>
 

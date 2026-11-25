@@ -2772,6 +2772,7 @@ dependencies = [
  "idm-core",
  "idm-engine",
  "idm-ipc",
+ "idm-net",
  "idm-store",
  "idm-torrent",
  "md-5",

@@ -855,9 +855,13 @@ function renderSettings(settings, force = false) {
     return;
   }
   $("integration").checked = settings.browser_integration;
-  $("min-size").value = String(settings.min_takeover_bytes);
+  // Through `offerAmount`, because either of these may hold a number this
+  // dropdown does not offer -- typed here, or set from the command line.
+  // Assigning `.value` to one of those leaves the control showing nothing
+  // at all, which reads as the setting having been lost.
+  offerAmount($("min-size"), settings.min_takeover_bytes);
+  offerAmount($("speed-limit"), settings.speed_limit_bytes_per_sec ?? 0);
   $("max-concurrent").value = String(settings.max_concurrent_downloads);
-  $("speed-limit").value = String(settings.speed_limit_bytes_per_sec ?? 0);
   $("seed-after").checked = settings.seed_after_download ?? false;
   $("seed-ratio").value = String(settings.seed_ratio_percent ?? 100);
   $("seed-minutes").value = String(settings.seed_minutes ?? 0);
@@ -2703,6 +2707,135 @@ function showPicker(job) {
   ok.focus();
 }
 
+// ------------------------------------------------- amounts nobody listed
+
+/**
+ * What each amount dropdown was showing before the change in progress.
+ *
+ * Needed because choosing "Something else…" is a change the control makes
+ * before the question is answered: if the answer never comes, the dropdown
+ * has to be put back, and the only thing that knows where back is, is this.
+ */
+const amountWas = new Map();
+
+/** What to ask, per dropdown, and what the answer tends to look like. */
+const AMOUNT_ASKS = {
+  "min-size": ["How big must a download be before this app takes it over?", "2M"],
+  "speed-limit": ["How fast, at most, across every download at once?", "5M, or off"],
+};
+
+/**
+ * Puts a value on a dropdown that does not offer it, and selects it.
+ *
+ * The label is written in bytes rather than through `rate`, so it does not
+ * change its mind when somebody flips the display between MB/s and Mbps --
+ * the fixed options beside it are plain text and would not have followed.
+ */
+function offerAmount(pick, value) {
+  const wanted = String(value);
+  if (![...pick.options].some((option) => option.value === wanted)) {
+    const option = document.createElement("option");
+    option.value = wanted;
+    option.textContent = pick.id === "speed-limit" ? `${bytes(value)}/s` : bytes(value);
+    // Above "Something else…", which stays last: it is the way to add
+    // another answer, not one of the answers.
+    pick.insertBefore(option, pick.lastElementChild);
+  }
+  pick.value = wanted;
+  amountWas.set(pick.id, wanted);
+}
+
+/**
+ * Handles a change on one of the amount dropdowns, custom entry included.
+ *
+ * The fixed lists cover the usual answers and stop there: the speed limit's
+ * ends at 50 MB/s, which on a faster connection is a choice between no limit
+ * and a severe one. What is typed is read by the engine's own parser rather
+ * than by a second one written here, so `5M` means the same thing in this
+ * box as it does to `--limit`.
+ */
+async function customAmount(id) {
+  const pick = $(id);
+  if (pick.value !== "custom") {
+    amountWas.set(id, pick.value);
+    saveSettings();
+    return;
+  }
+
+  const [question, placeholder] = AMOUNT_ASKS[id];
+  const typed = await askFor(question, { placeholder, confirm: "Use this" });
+  let value = null;
+  if (typed !== null) {
+    try {
+      value = await invoke("parse_amount", { text: typed });
+    } catch (error) {
+      toast(String(error), true);
+    }
+  }
+
+  if (value === null) {
+    // Cancelled, or not a number. Put it back rather than leaving the
+    // control reading "Something else…" over a setting that never changed.
+    pick.value = amountWas.get(id) ?? pick.options[0].value;
+    return;
+  }
+  offerAmount(pick, value);
+  saveSettings();
+}
+
+// --------------------------------------------- the add dialog's extra fields
+
+/**
+ * What the Advanced section is holding, in the shape the command takes.
+ *
+ * Empty means absent, not an empty string: a referer of `""` is a header
+ * saying the link came from nowhere, which is not the same as not sending
+ * one, and an empty password is refused by servers in a way that reads to
+ * somebody as the wrong password.
+ */
+function advancedFields() {
+  const some = (id) => $(id).value.trim() || null;
+  return {
+    referrer: some("adv-referrer"),
+    cookies: some("adv-cookies"),
+    username: some("adv-user"),
+    // Not trimmed. Leading and trailing spaces are as much a part of a
+    // password as any other character, and silently removing them produces
+    // a refusal nobody can account for.
+    password: $("adv-pass").value || null,
+  };
+}
+
+/** Emptied with the address they belonged to, the tick included. */
+function clearAdvanced() {
+  for (const id of ["adv-referrer", "adv-cookies", "adv-user", "adv-pass"]) $(id).value = "";
+  $("adv-remember").checked = false;
+  $("advanced-wrap").open = false;
+}
+
+/**
+ * Keeps a login in Windows' Credential Manager, for the whole site.
+ *
+ * Reported rather than thrown: the download has already started by the time
+ * this runs, and failing the add because the vault was unavailable would
+ * undo the thing that worked to report the thing that did not.
+ */
+async function keepLogin(url, advanced) {
+  try {
+    credentialRows = await invoke("save_credential", {
+      scope: { kind: "site", url },
+      username: advanced.username,
+      password: advanced.password,
+    });
+    // So Settings is right if it is opened next, rather than right only
+    // after the list happens to be read again.
+    renderCredentials();
+    toast(`Login saved for ${sourceLabel(url)}`);
+  } catch (error) {
+    toast(`The download started, but the login was not saved: ${error}`, true);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Wiring
 // ---------------------------------------------------------------------------
@@ -2717,6 +2850,7 @@ $("add").addEventListener("submit", async (event) => {
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean);
+  const advanced = advancedFields();
   try {
     const chosen = $("queue-pick").value;
     const queued = await invoke("add_download", {
@@ -2724,7 +2858,15 @@ $("add").addEventListener("submit", async (event) => {
       filename: null,
       mirrors,
       queue: chosen === "" ? null : Number(chosen),
+      advanced,
     });
+    // Only once the engine has taken the download, and only if asked: a
+    // password saved for a site that turned out to refuse it is worse than
+    // no password, because the next attempt uses it without asking.
+    if ($("adv-remember").checked && advanced.username && advanced.password) {
+      await keepLogin(url, advanced);
+    }
+    clearAdvanced();
     field.value = "";
     // The box is empty now, so the button for what was in it should go
     // with it rather than offering to look inside nothing.
@@ -2896,11 +3038,11 @@ window.addEventListener("drop", async (event) => {
   }
 });
 
+// Not in this list: #min-size and #speed-limit, which take a typed answer
+// as well as a listed one and so have a listener of their own below.
 for (const id of [
   "integration",
-  "min-size",
   "max-concurrent",
-  "speed-limit",
   "seed-after",
   "seed-ratio",
   "seed-minutes",
@@ -2923,6 +3065,13 @@ for (const id of [
   // settings.
   $(id).addEventListener("change", () => saveSettings());
 }
+
+// Written out, one line each, rather than folded into the loop above: these
+// two go through `customAmount`, and `tests/e2e/settings-wiring.mjs` reads
+// this file as text to prove every control saves -- a registration it cannot
+// see is a control it reports as never saving.
+$("min-size").addEventListener("change", () => customAmount("min-size"));
+$("speed-limit").addEventListener("change", () => customAmount("speed-limit"));
 
 // Not in the list above: choosing a mode that needs an address reveals a box
 // that is still empty, and the engine rightly refuses an empty one. Saving on
