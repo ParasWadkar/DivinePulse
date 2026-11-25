@@ -484,6 +484,16 @@ async fn enable_queue(
     queue_reply(state.request(Request::EnableQueue { id, enabled }).await)
 }
 
+/// Caps everything one queue runs. Zero lifts the cap.
+#[tauri::command]
+async fn set_queue_limit(
+    state: State<'_, AppState>,
+    id: i64,
+    bytes_per_sec: u64,
+) -> Result<serde_json::Value, String> {
+    queue_reply(state.request(Request::SetQueueLimit { id, bytes_per_sec }).await)
+}
+
 #[tauri::command]
 async fn remove_queue(state: State<'_, AppState>, id: i64) -> Result<serde_json::Value, String> {
     queue_reply(state.request(Request::RemoveQueue { id }).await)
@@ -1015,6 +1025,7 @@ fn main() {
             choose_torrent_files,
             stop_seeding,
             set_job_limit,
+            set_queue_limit,
             parse_amount,
             quit,
         ])

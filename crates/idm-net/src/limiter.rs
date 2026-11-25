@@ -342,6 +342,39 @@ mod tests {
         assert!(job.waits() > 0, "the wait happened one level up and was not counted");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_limit_is_shared_by_everything_in_it() {
+        // Three levels, which is what the engine builds: download inside
+        // queue inside shared. Two downloads from the same queue come to the
+        // queue's limit between them, not to it each -- the whole difference
+        // between a limit on a queue and the same number set on each of its
+        // downloads.
+        let shared = Arc::new(RateLimiter::new(0));
+        let queue = Arc::new(RateLimiter::within(1 << 20, shared));
+        let one = RateLimiter::within(0, Arc::clone(&queue));
+        let two = RateLimiter::within(0, Arc::clone(&queue));
+
+        // 2 MiB each, at the same time, through a shared 1 MiB/s: four
+        // seconds for the pair however the bytes are divided up.
+        let started = Instant::now();
+        tokio::join!(time_to_pass(&one, 2 << 20, 16 << 10), time_to_pass(&two, 2 << 20, 16 << 10));
+        let seconds = started.elapsed().as_secs_f64();
+        assert!((3.5..=4.5).contains(&seconds), "took {seconds:.2}s for 4 MiB at 1 MiB/s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_cannot_outrun_its_queue_by_asking_for_more() {
+        // The same argument as the shared ceiling, one level down: a queue
+        // held to 1 MiB/s means nothing if a download in it can ask for 8.
+        let shared = Arc::new(RateLimiter::new(0));
+        let queue = Arc::new(RateLimiter::within(1 << 20, shared));
+        let job = RateLimiter::within(8 << 20, queue);
+
+        let took = time_to_pass(&job, 4 << 20, 16 << 10).await;
+        let seconds = took.as_secs_f64();
+        assert!((3.5..=4.1).contains(&seconds), "took {seconds:.2}s");
+    }
+
     #[test]
     fn rates_are_read_the_way_people_write_them() {
         assert_eq!(parse_rate("5M").unwrap(), 5 << 20);

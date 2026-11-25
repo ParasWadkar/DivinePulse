@@ -96,6 +96,19 @@ struct Inner {
     rows: Mutex<HashMap<JobId, i64>>,
     /// One speed limit for every download the engine runs.
     limiter: Arc<idm_net::limiter::RateLimiter>,
+    /// One limiter per queue, each sitting inside the shared one above.
+    ///
+    /// Shared by everything that queue is running, which is what makes it a
+    /// limit on the queue rather than on each of its downloads: five
+    /// downloads from a queue held to 1 MB/s come to 1 MB/s, not five.
+    ///
+    /// Retuned in place rather than replaced, because a running download
+    /// holds this very `Arc` as its limiter's parent -- which is also why a
+    /// download moved into a different queue while it is running stays
+    /// under the old queue's limit until it next starts. Making the link
+    /// swappable would put a lock in the path every chunk of every download
+    /// takes, to serve the rarest way of using this.
+    queue_limiters: Mutex<HashMap<i64, Arc<idm_net::limiter::RateLimiter>>>,
     /// Destinations a running download has claimed.
     ///
     /// Two downloads that derive the same name — `setup.exe` from two
@@ -235,7 +248,19 @@ impl Engine {
         // Read once, here, rather than on demand. Without this the first
         // handover after a restart would find no queues and start everything
         // a queue was meant to hold back.
-        let queues = store.as_deref().map(read_queues).unwrap_or_default();
+        let rows = store.as_deref().map(read_queues).unwrap_or_default();
+        let queues = for_scheduling(&rows);
+        // Built before `Inner`, because each one needs the shared limiter as
+        // its parent and that has to exist first.
+        let limiter = Arc::new(idm_net::limiter::RateLimiter::new(starting_limit));
+        let queue_limiters = rows
+            .iter()
+            .map(|queue| {
+                let within =
+                    idm_net::limiter::RateLimiter::within(queue.speed_limit, Arc::clone(&limiter));
+                (queue.id, Arc::new(within))
+            })
+            .collect();
         // Read here too, and for the same reason: without it the first
         // handover after a restart would find no rules and start downloads
         // a schedule was meant to be holding back.
@@ -253,7 +278,8 @@ impl Engine {
                 settings_file,
                 store,
                 rows: Mutex::new(HashMap::new()),
-                limiter: Arc::new(idm_net::limiter::RateLimiter::new(starting_limit)),
+                limiter,
+                queue_limiters: Mutex::new(queue_limiters),
                 claimed: Mutex::new(std::collections::HashSet::new()),
                 armed: Mutex::new(None),
                 torrents: Mutex::new(None),
@@ -571,10 +597,11 @@ impl Engine {
         config.cookies = request.cookies.clone();
         config.mirrors = request.mirrors.clone();
         // Nested, never swapped in: a cap on one download must not let it
-        // out of the shared ceiling. See `RateLimiter::within`.
+        // out of its queue's, nor either of them out of the shared ceiling.
+        // See `RateLimiter::within`.
         config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::within(
             0,
-            Arc::clone(&self.inner.limiter),
+            queue_limiter(&self.inner, queue).await,
         )));
         config.http.proxy =
             crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &config.url).await;
@@ -821,7 +848,7 @@ impl Engine {
         config.mirrors = row.mirrors.clone();
         config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::within(
             row.speed_limit.max(0) as u64,
-            Arc::clone(&self.inner.limiter),
+            queue_limiter(&self.inner, row.queue_id).await,
         )));
         config.http.proxy =
             crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &config.url).await;
@@ -924,7 +951,7 @@ impl Engine {
             config.mirrors = row.mirrors.clone();
             config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::within(
                 row.speed_limit.max(0) as u64,
-                Arc::clone(&self.inner.limiter),
+                queue_limiter(&self.inner, row.queue_id).await,
             )));
             config.http.proxy =
                 crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &config.url)
@@ -2771,10 +2798,16 @@ impl Engine {
         }
         drop(jobs);
 
+        // From the limiters rather than from the store: they are kept in
+        // step with it by `reload_queues`, and reading them costs an atomic
+        // load where the store would cost a query on every snapshot tick.
+        let limits = self.inner.queue_limiters.lock().await;
+
         Response::Queues {
             queues: queues
                 .into_iter()
                 .map(|queue| QueueView {
+                    speed_limit: limits.get(&queue.id).map_or(0, |limiter| limiter.rate()),
                     running: running.get(&queue.id).copied().unwrap_or(0),
                     waiting: waiting.get(&queue.id).copied().unwrap_or(0),
                     id: queue.id,
@@ -2987,9 +3020,45 @@ impl Engine {
 
     /// Re-reads the queues from the store into the copy the scheduler uses.
     async fn reload_queues(&self) {
-        if let Some(store) = &self.inner.store {
-            *self.inner.queues.lock().await = read_queues(store.as_ref());
+        let Some(store) = &self.inner.store else { return };
+        let rows = read_queues(store.as_ref());
+        *self.inner.queues.lock().await = for_scheduling(&rows);
+
+        // The limiters follow the list: one that has gone takes its limiter
+        // with it, one that has just arrived gets one, and one that is still
+        // here is retuned rather than replaced -- downloads running under it
+        // hold that very `Arc`.
+        let mut limiters = self.inner.queue_limiters.lock().await;
+        limiters.retain(|id, _| rows.iter().any(|queue| queue.id == *id));
+        for queue in &rows {
+            match limiters.get(&queue.id) {
+                Some(limiter) => limiter.set_rate(queue.speed_limit).await,
+                None => {
+                    let within = idm_net::limiter::RateLimiter::within(
+                        queue.speed_limit,
+                        Arc::clone(&self.inner.limiter),
+                    );
+                    limiters.insert(queue.id, Arc::new(within));
+                }
+            }
         }
+    }
+
+    /// Caps everything one queue runs. Zero lifts the cap.
+    async fn set_queue_limit(&self, id: i64, bytes_per_sec: u64) -> Response {
+        let Some(store) = self.inner.store.clone() else {
+            return Response::Rejected { reason: NO_STORE.into() };
+        };
+        if crate::queues::find(&self.inner.queues.lock().await, id).is_none() {
+            return Response::Rejected { reason: "there is no such queue".into() };
+        }
+        if let Err(error) = store.set_queue_limit(id, bytes_per_sec as i64) {
+            return Response::Rejected { reason: error.to_string() };
+        }
+        // Which retunes the live limiter, so downloads already running under
+        // this queue feel it now rather than at their next start.
+        self.reload_queues().await;
+        self.list_queues().await
     }
 
     /// The most of an archive's index that will be fetched.
@@ -3713,17 +3782,9 @@ fn read_rules(store: &idm_store::Store) -> Vec<crate::schedule::Rule> {
 }
 
 /// The queues as the store holds them, in the form the scheduler wants.
-fn read_queues(store: &idm_store::Store) -> Vec<crate::queues::Queue> {
+fn read_queues(store: &idm_store::Store) -> Vec<idm_store::Queue> {
     match store.queues() {
-        Ok(queues) => queues
-            .into_iter()
-            .map(|queue| crate::queues::Queue {
-                id: queue.id,
-                name: queue.name,
-                max_concurrent: queue.max_concurrent,
-                enabled: queue.enabled,
-            })
-            .collect(),
+        Ok(queues) => queues,
         Err(error) => {
             // Empty means every download starts freely, which is the old
             // behaviour and the safe direction: the alternative would be
@@ -3732,6 +3793,39 @@ fn read_queues(store: &idm_store::Store) -> Vec<crate::queues::Queue> {
             Vec::new()
         }
     }
+}
+
+/// The limiter a download in this queue should sit inside.
+///
+/// The shared one when there is no queue, or when the queue has somehow no
+/// limiter of its own -- which is the same thing as a queue with no limit,
+/// and a safer answer than leaving the download outside the shared ceiling.
+async fn queue_limiter(
+    inner: &Arc<Inner>,
+    queue: Option<i64>,
+) -> Arc<idm_net::limiter::RateLimiter> {
+    let Some(id) = queue else { return Arc::clone(&inner.limiter) };
+    inner
+        .queue_limiters
+        .lock()
+        .await
+        .get(&id)
+        .map_or_else(|| Arc::clone(&inner.limiter), Arc::clone)
+}
+
+/// What the scheduler needs out of the stored queues, and nothing more.
+///
+/// The two types are deliberately separate -- see `crate::queues::Queue` --
+/// and this is the one place that maps between them.
+fn for_scheduling(rows: &[idm_store::Queue]) -> Vec<crate::queues::Queue> {
+    rows.iter()
+        .map(|queue| crate::queues::Queue {
+            id: queue.id,
+            name: queue.name.clone(),
+            max_concurrent: queue.max_concurrent,
+            enabled: queue.enabled,
+        })
+        .collect()
 }
 
 fn save_settings(path: &PathBuf, settings: &Settings) {
@@ -3789,6 +3883,9 @@ impl Handler for Engine {
             Request::StopSeeding { id } => self.stop_seeding(id).await,
             Request::SetJobLimit { id, bytes_per_sec } => {
                 self.set_job_limit(id, bytes_per_sec).await
+            }
+            Request::SetQueueLimit { id, bytes_per_sec } => {
+                self.set_queue_limit(id, bytes_per_sec).await
             }
             Request::CancelPostAction => self.cancel_post_action().await,
             Request::ArmedAction => self.armed_action().await,
@@ -5104,6 +5201,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_queue_limit_reaches_the_downloads_already_in_it() {
+        let (_dir, engine) = engine_with_queues();
+        set_limit(&engine, 8).await;
+        let overnight = make_queue(&engine, "overnight", 2).await;
+        let request = queued_request("http://127.0.0.1:9/slow.bin", overnight).await;
+        let Response::Accepted { id } = engine.enqueue(&desktop(), request).await else {
+            panic!("the download was not taken");
+        };
+
+        let reply = engine
+            .handle(&desktop(), Request::SetQueueLimit { id: overnight, bytes_per_sec: 1 << 20 })
+            .await;
+        let Response::Queues { queues } = reply else { panic!("expected the queue list back") };
+        let listed = queues.iter().find(|queue| queue.id == overnight).expect("the queue");
+        assert_eq!(listed.speed_limit, 1 << 20, "the window is told what it set");
+
+        // The limiter the running download holds, reached through its own:
+        // retuned in place, so a download that started before the limit was
+        // set is under it now rather than at its next start.
+        let jobs = engine.inner.jobs.lock().await;
+        let job = jobs.get(&id).expect("the job");
+        let limiter = job.config.fetch.limiter.as_ref().expect("a limiter");
+        assert_eq!(limiter.rate(), 0, "the download itself was given no cap");
+        assert_eq!(
+            engine.inner.queue_limiters.lock().await.get(&overnight).map(|limit| limit.rate()),
+            Some(1 << 20),
+            "the queue's own limiter is the one carrying it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_limit_on_a_queue_that_is_not_there_is_refused() {
+        let (_dir, engine) = engine_with_queues();
+        let reply = engine
+            .handle(&desktop(), Request::SetQueueLimit { id: 404, bytes_per_sec: 1 << 20 })
+            .await;
+        assert!(
+            matches!(reply, Response::Rejected { .. }),
+            "a limit written against nothing would be lost without a word"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queue_limit_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+
+        let first = engine_with_store(dir.path(), Arc::clone(&store));
+        let overnight = make_queue(&first, "overnight", 2).await;
+        first
+            .handle(&desktop(), Request::SetQueueLimit { id: overnight, bytes_per_sec: 2 << 20 })
+            .await;
+
+        // A second engine over the same rows, as a restart would be. The
+        // limit belongs to the queue, so it has to be there before anything
+        // is put in it -- not recovered from a download that happens to
+        // remember what it was running under.
+        let second = engine_with_store(dir.path(), store);
+        assert_eq!(
+            second.inner.queue_limiters.lock().await.get(&overnight).map(|limit| limit.rate()),
+            Some(2 << 20),
+            "the queue came back without its limit"
+        );
+    }
+
+    #[tokio::test]
     async fn taking_a_download_out_of_a_queue_lets_it_start() {
         let (_dir, engine) = engine_with_queues();
         set_limit(&engine, 8).await;
@@ -5194,6 +5357,7 @@ mod tests {
             Request::EnableQueue { id: 1, enabled: false },
             Request::RemoveQueue { id: 1 },
             Request::AssignQueue { id: JobId(1), queue: Some(1) },
+            Request::SetQueueLimit { id: 1, bytes_per_sec: 1 << 20 },
         ] {
             assert!(
                 matches!(engine.handle(&browser, request).await, Response::Rejected { .. }),

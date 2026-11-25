@@ -158,6 +158,9 @@ pub struct QueueView {
     pub running: u32,
     /// Downloads of this queue waiting for one.
     pub waiting: u32,
+    /// Bytes per second shared by everything it runs; zero means no limit.
+    #[serde(default)]
+    pub speed_limit: u64,
 }
 
 impl DownloadRequest {
@@ -842,6 +845,16 @@ pub enum Request {
         id: JobId,
         bytes_per_sec: u64,
     },
+    /// Caps everything one queue runs, in bytes per second; zero lifts it.
+    ///
+    /// Separate from `SetQueue`, which creates a queue or renames one by
+    /// name: a limit is set on a queue that already exists, by id, and
+    /// folding it into the upsert would make every caller that only wanted
+    /// to change the concurrency state a limit as well.
+    SetQueueLimit {
+        id: i64,
+        bytes_per_sec: u64,
+    },
     /// Stops a finished torrent giving its bytes away.
     ///
     /// Separate from `Pause`, which refuses a job that has completed -- and
@@ -1019,7 +1032,8 @@ impl Request {
             // to reach for.
             | Request::ChooseTorrentFiles { .. }
             | Request::StopSeeding { .. }
-            | Request::SetJobLimit { .. } => Some("manage queues"),
+            | Request::SetJobLimit { .. }
+            | Request::SetQueueLimit { .. } => Some("manage queues"),
 
             Request::ListBandwidthRules
             | Request::SetBandwidthRule { .. }

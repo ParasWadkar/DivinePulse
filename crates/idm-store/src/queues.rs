@@ -10,6 +10,9 @@ pub struct Queue {
     pub name: String,
     pub max_concurrent: u32,
     pub enabled: bool,
+    /// Bytes per second shared by everything this queue is running; zero
+    /// means the queue adds no limit of its own.
+    pub speed_limit: u64,
     pub created_at_ms: u64,
 }
 
@@ -43,7 +46,7 @@ impl Store {
     pub fn queues(&self) -> Result<Vec<Queue>> {
         let conn = self.conn();
         let mut statement = conn.prepare_cached(
-            "SELECT id, name, max_concurrent, enabled, created_at_ms FROM queues ORDER BY name",
+            "SELECT id, name, max_concurrent, enabled, created_at_ms, speed_limit              FROM queues ORDER BY name",
         )?;
         let rows = statement
             .query_map([], |row| {
@@ -53,10 +56,26 @@ impl Store {
                     max_concurrent: row.get::<_, i64>(2)? as u32,
                     enabled: row.get::<_, i64>(3)? != 0,
                     created_at_ms: row.get::<_, i64>(4)? as u64,
+                    speed_limit: row.get::<_, i64>(5)?.max(0) as u64,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Caps everything one queue runs. Zero lifts the cap.
+    ///
+    /// Stored rather than held in the engine, so a queue that was told to
+    /// stay under a megabyte a second is still under it after a restart --
+    /// which is the point of putting the limit on the queue rather than on
+    /// the downloads that happen to be in it today.
+    pub fn set_queue_limit(&self, id: i64, bytes_per_sec: i64) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE queues SET speed_limit = ?2 WHERE id = ?1",
+            params![id, bytes_per_sec.max(0)],
+        )?;
+        Ok(())
     }
 
     pub fn set_queue_enabled(&self, id: i64, enabled: bool) -> Result<()> {
@@ -164,6 +183,23 @@ mod tests {
         assert_eq!(queues[0].id, id);
         assert_eq!(queues[0].max_concurrent, 2);
         assert!(queues[0].enabled);
+        assert_eq!(queues[0].speed_limit, 0, "a new queue holds nothing back");
+    }
+
+    #[test]
+    fn a_queue_limit_round_trips_and_renaming_leaves_it_alone() {
+        let store = Store::in_memory().unwrap();
+        let id = store.upsert_queue("overnight", 2).unwrap();
+        store.set_queue_limit(id, 1 << 20).unwrap();
+        assert_eq!(store.queues().unwrap()[0].speed_limit, 1 << 20);
+
+        // The upsert is how the window changes a queue's concurrency, and it
+        // must not quietly take the limit off while it is there.
+        store.upsert_queue("overnight", 5).unwrap();
+        assert_eq!(store.queues().unwrap()[0].speed_limit, 1 << 20);
+
+        store.set_queue_limit(id, 0).unwrap();
+        assert_eq!(store.queues().unwrap()[0].speed_limit, 0, "zero lifts it");
     }
 
     #[test]

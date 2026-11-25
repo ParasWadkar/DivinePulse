@@ -2293,6 +2293,21 @@ button.icon svg {
   white-space: nowrap;
 }
 
+/* The limit dropdown, dressed as the number field beside it so the two read
+   as one pair of settings rather than as a field and a menu. Wider, because
+   "no limit" and "512 KB/s" are longer than two digits. */
+.queue-at-once select {
+  width: 7rem;
+  padding: 8px 10px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font: inherit;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
 .queue-at-once input {
   width: 4.5rem;
   padding: 8px 10px;
@@ -2313,6 +2328,12 @@ button.icon svg {
 
 .queue {
   display: flex;
+  /* The controls drop to a line of their own before anything is squeezed.
+     Without this the card stayed one row and paid for it by breaking the
+     queue's name down the middle and stacking "1 running - 4 waiting" four
+     words high -- a narrower window made the card taller and harder to read
+     rather than simply rearranged. */
+  flex-wrap: wrap;
   align-items: center;
   gap: 16px;
   padding: 14px 16px;
@@ -2339,13 +2360,19 @@ button.icon svg {
   color: var(--muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+  /* Five short words that mean nothing broken across four lines. */
+  white-space: nowrap;
 }
 
 .queue-controls {
   display: flex;
   align-items: center;
   gap: 10px;
+  /* Never split: these four belong together, and the card wrapping them
+     onto a line of their own is the graceful answer. The auto margin keeps
+     them at the right-hand end on whichever line they end up. */
   flex: none;
+  margin-left: auto;
 }
 
 button.queue-remove:hover {

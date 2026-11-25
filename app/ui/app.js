@@ -725,10 +725,21 @@ function jobCard(job) {
   return card;
 }
 
-/** The caps one download can be held to, mirroring Settings' own list. */
+/** The caps a download or a queue can be held to, as Settings lists them. */
 const LIMIT_STEPS = [
   0, 131072, 524288, 1048576, 2097152, 5242880, 10485760, 26214400, 52428800,
 ];
+
+/**
+ * The listed caps, with one they do not list folded in where it belongs.
+ *
+ * A cap set from somewhere this list does not offer -- the aria2 interface,
+ * or a list this window has since shortened -- is shown rather than rounded
+ * to the nearest listed one, which would quietly change it on the next
+ * click.
+ */
+const amountSteps = (current) =>
+  LIMIT_STEPS.includes(current) ? LIMIT_STEPS : [...LIMIT_STEPS, current].sort((a, b) => a - b);
 
 /**
  * A cap for one download, nested inside the app-wide one.
@@ -746,14 +757,7 @@ function limitPicker(job) {
   pick.title = "Hold this one download to a speed. The app-wide limit still applies.";
 
   const current = job.speed_limit ?? 0;
-  // A cap set from somewhere this list does not offer -- the aria2 interface,
-  // or a list this window has since shortened -- is shown rather than
-  // rounded to the nearest option, which would quietly change it.
-  const steps = LIMIT_STEPS.includes(current)
-    ? LIMIT_STEPS
-    : [...LIMIT_STEPS, current].sort((a, b) => a - b);
-
-  for (const step of steps) {
+  for (const step of amountSteps(current)) {
     const option = document.createElement("option");
     option.value = String(step);
     option.textContent = step === 0 ? "No cap" : rate(step);
@@ -1415,8 +1419,15 @@ function renderQueues() {
   // A field, not the whole panel. A button keeps focus after it is clicked,
   // so guarding on the panel meant pressing Add queue froze the very list
   // the press had just added to.
+  // A select as well as a number field: replacing one closes its popup, so
+  // without this an open limit dropdown would shut again twice a second.
   const editing = document.activeElement;
-  if (editing?.tagName === "INPUT" && editing.closest("#panel-queues")) return;
+  if (
+    (editing?.tagName === "INPUT" || editing?.tagName === "SELECT") &&
+    editing.closest("#panel-queues")
+  ) {
+    return;
+  }
   list.replaceChildren();
 
   if (queues.length === 0) {
@@ -1490,9 +1501,30 @@ function renderQueues() {
       if (sure) await queueAction("remove_queue", { id: queue.id });
     };
 
+    // Shared by everything the queue runs, not given to each of them: two
+    // downloads out of a queue held to 1 MB/s come to 1 MB/s between them.
+    const limit = document.createElement("label");
+    limit.className = "queue-at-once";
+    const limitText = document.createElement("span");
+    limitText.textContent = "at most";
+    const limitPick = document.createElement("select");
+    limitPick.title =
+      "Everything this queue runs, together, stays under this. The app-wide limit still applies.";
+    const limitNow = queue.speed_limit ?? 0;
+    for (const step of amountSteps(limitNow)) {
+      const option = document.createElement("option");
+      option.value = String(step);
+      option.textContent = step === 0 ? "no limit" : rate(step);
+      limitPick.append(option);
+    }
+    limitPick.value = String(limitNow);
+    limitPick.onchange = () =>
+      queueAction("set_queue_limit", { id: queue.id, bytesPerSec: Number(limitPick.value) });
+    limit.append(limitText, limitPick);
+
     const controls = document.createElement("div");
     controls.className = "queue-controls";
-    controls.append(atOnce, toggle, remove);
+    controls.append(atOnce, limit, toggle, remove);
 
     card.append(name, counts, controls);
     list.append(card);
