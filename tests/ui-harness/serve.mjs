@@ -79,6 +79,7 @@ window.__REPLIES__ = {
     paired: [],
     pending: [],
   },
+  app_version: "0.0.0-harness",
   opened_files: [],
   history: [],
   queues: [],

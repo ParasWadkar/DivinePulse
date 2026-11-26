@@ -413,6 +413,15 @@ function stateLabel(job) {
   // belongs in the enum the store and the aria2 facade also read.
   if (job.torrent?.choosing) return "Waiting to be told which files";
   if (job.torrent?.seeding) return "Seeding";
+  // A third: every byte is already here and nothing has said so yet. What
+  // is left is to open the files and check them, which after a restart is
+  // the whole of what a restored torrent has to do. "Queued" is true about
+  // the slot it is waiting for and wrong about everything somebody reads it
+  // for, sitting as it does under a bar at one hundred per cent.
+  if (hasEveryByte(job)) {
+    if (job.state === "queued") return "Waiting to be checked";
+    if (job.state === "running") return "Checking";
+  }
   if (job.state === "reconnecting") {
     return typeof job.retry_in_secs === "number"
       ? `Reconnecting in ${job.retry_in_secs}s`
@@ -452,6 +461,18 @@ function swarmLabel(torrent) {
  * row did, a limit somebody has since changed -- asks for it by id.
  */
 const jobNow = (id) => (latest?.jobs ?? []).find((job) => job.id === id);
+
+/**
+ * Whether a download already holds every byte it was after.
+ *
+ * Worked out from the two numbers the bar is drawn from, rather than read
+ * off a word from the engine, because the engine has no word for it:
+ * `restore_interrupted` sets a restored job's state from `resume_on_start`
+ * alone and never looks at what is on disk, so a torrent that wants for
+ * nothing comes back indistinguishable from one that has not started.
+ */
+const hasEveryByte = (job) =>
+  typeof job.total === "number" && job.total > 0 && job.downloaded >= job.total;
 
 /** Whether a download has stopped for good, one way or the other. */
 const settled = (job) =>
@@ -553,9 +574,11 @@ function jobCard(job) {
     if (typeof torrent.seed_stops_in_secs === "number") {
       foot.append(fact("clock", `stops in ${duration(torrent.seed_stops_in_secs)}`));
     }
-  } else if (choosing) {
-    // Running, in the engine's sense, and fetching nothing: a speed of zero
-    // and a bar at nought would read as a download that had stalled.
+  } else if (choosing || (job.state === "running" && hasEveryByte(job))) {
+    // Running in the engine's sense and fetching nothing -- held on a
+    // question, or checking bytes it already has. Either way the three
+    // moving figures are not moving, and "0 B/s" with no time remaining
+    // reads as a download that has stalled.
     foot.append(stateWord("running"));
   } else if (job.state === "running") {
     foot.append(fact("speed", rate(job.bytes_per_sec)));
@@ -4323,6 +4346,14 @@ collectOpenedFiles();
   renderInstructionPaths();
   // The rows offer an Open folder button only once this is known.
   renderBrowsers();
+})();
+
+// Asked once, like the browser-setup paths above: the version cannot change
+// while this copy of the app is running. Left blank if the ask fails, which
+// is better than a number that might be the wrong one.
+(async () => {
+  const version = await invoke("app_version").catch(() => null);
+  if (version) $("brand-version").textContent = version;
 })();
 
 requestNotificationPermission();

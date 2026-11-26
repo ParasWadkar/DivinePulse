@@ -499,6 +499,16 @@ async fn remove_queue(state: State<'_, AppState>, id: i64) -> Result<serde_json:
     queue_reply(state.request(Request::RemoveQueue { id }).await)
 }
 
+/// Which build this is, for the window to show.
+///
+/// From `package_info`, which Tauri fills from the same `version` field the
+/// installer and the update check read -- so there is one number and no way
+/// for the window to disagree with the file somebody installed.
+#[tauri::command]
+fn app_version(app: tauri::AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
 /// Reads an amount somebody typed — `5M`, `500K`, `1048576` — as bytes.
 ///
 /// The engine's own parser rather than a second one written in JavaScript.
@@ -1027,6 +1037,7 @@ fn main() {
             set_job_limit,
             set_queue_limit,
             parse_amount,
+            app_version,
             quit,
         ])
         .setup(|app| {

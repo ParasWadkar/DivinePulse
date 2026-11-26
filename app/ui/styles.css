@@ -142,6 +142,19 @@ body {
   color: var(--accent);
 }
 
+/* Beside the name and well below it in weight: the answer to a question
+   asked about twice a year, which should be findable without ever being
+   the second thing the eye lands on. */
+.brand-version {
+  align-self: flex-end;
+  margin-left: -4px;
+  padding-bottom: 3px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
 .nav {
   display: flex;
   flex-direction: column;
