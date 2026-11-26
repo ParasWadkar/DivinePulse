@@ -483,13 +483,31 @@ const settled = (job) =>
  * below it.
  *
  * Not the same question as `settled`, which asks whether the download is
- * over. A seeding torrent's download is over -- its outcome is Finished and
+ * over. Two states answer the two questions differently.
+ *
+ * A seeding torrent's download is over -- its outcome is Finished and
  * History is right to hold it -- and it is still giving bytes away, with a
  * speed to show and something to stop. Filed as finished it would sit in a
  * collapsed list as a tick and a size, with no way to stop it and no sign it
  * was doing anything at all.
+ *
+ * A failed download's transfer is over too, and it is the one row left with
+ * something to decide. Dropping it the instant it failed took the answer off
+ * the screen along with the question: the card is where the error is printed
+ * and where New link lives, and an address that went stale needs both. The
+ * reason given for dropping it was that a stopped progress bar looks alive,
+ * which the foot already answers -- it says the state word rather than three
+ * figures frozen at their last value. What the dropping cost shows up as
+ * three separate apologies elsewhere in this app: a "New link…" entry bolted
+ * into History's menu because the button could not be reached, a toast fired
+ * whether notifications were allowed or not because the panel went empty in
+ * silence, and the comment explaining that. All three say the same thing.
+ *
+ * So it stays, and leaves on its own terms: tried again, cancelled, or
+ * dismissed by hand.
  */
-const working = (job) => !settled(job) || job.torrent?.seeding === true;
+const working = (job) =>
+  !settled(job) || job.state === "failed" || job.torrent?.seeding === true;
 
 /** How many of the ones that landed are worth repeating outside History. */
 const RECENT_DONE = 5;
@@ -497,6 +515,35 @@ const RECENT_DONE = 5;
 /** What the list is filtered and ordered by. A view, so the window owns it. */
 let listFilter = "";
 let listOrder = "recent";
+
+/**
+ * Failed rows that have been read and waved away.
+ *
+ * View state, like the filter and the sort above it. The download really did
+ * fail and History holds that fact; this is only whether the row is still
+ * worth the space, which is a question about this window rather than about
+ * the download -- so the engine is never told, and it does not outlive the
+ * window. Nothing is lost by that: the list is rebuilt on a restart from
+ * unfinished work alone, and a failed job is deliberately not in it.
+ *
+ * Deliberately not routed through Cancel, which is the nearest button that
+ * already exists. Cancel deletes the partial file and records the download
+ * as cancelled, which would turn "I have read this" into a different
+ * outcome and throw away why it failed.
+ */
+const dismissed = new Set();
+
+/**
+ * The failures that a different address would fix.
+ *
+ * The same list as `Kind::wants_new_url` in crates/idm-engine/src/failure.rs,
+ * and matched on the code rather than on the message for the reason that
+ * field exists: the codes are the stable half, so rewording an error
+ * sentence cannot quietly remove a button. The two copies are held to each
+ * other by tests/e2e/failed-card.mjs, which fails if either side grows a
+ * kind the other does not have.
+ */
+const NEEDS_NEW_LINK = new Set(["url.expired", "http.not_found", "http.forbidden"]);
 
 const matchesFilter = (job) => !listFilter || job.filename.toLowerCase().includes(listFilter);
 
@@ -523,6 +570,8 @@ function jobCard(job) {
   name.textContent = job.filename;
   name.title = job.url;
 
+  const failed = job.state === "failed";
+
   // An unknown total means the server never told us; a moving indeterminate
   // bar is honest where a percentage would be invented.
   const known = typeof job.total === "number" && job.total > 0;
@@ -535,8 +584,12 @@ function jobCard(job) {
   size.className = "job-size";
   size.textContent = known ? `${bytes(job.downloaded)} / ${bytes(job.total)}` : bytes(job.downloaded);
 
+  // Nothing is moving once it has failed, so nor is the bar. A sweep on a
+  // stopped download is the one thing that could make a row which now stays
+  // put look like a row still trying -- which was the whole objection to
+  // keeping it.
   const bar = document.createElement("div");
-  bar.className = known ? "bar" : "bar indeterminate";
+  bar.className = known || failed ? "bar" : "bar indeterminate";
   const fill = document.createElement("span");
   fill.style.width = `${(fraction * 100).toFixed(1)}%`;
   bar.append(fill);
@@ -659,12 +712,38 @@ function jobCard(job) {
     foot.append(stop);
   }
 
+  // A site asking for a password wants one, not a fresh address. Ahead of
+  // New link when that is the reason, and matched on the kind for the same
+  // reason New link is matched on it.
+  if (failed && job.error_kind === "auth.required") {
+    const signIn = document.createElement("button");
+    signIn.className = "job-act is-wanted";
+    signIn.textContent = "Sign in";
+    signIn.title = "Save a password for this site, then try again";
+    signIn.onclick = () => signInFor(jobNow(job.id) ?? job);
+    foot.append(signIn);
+  }
+
   // For a link that expired while the download sat waiting. The bytes are
   // still good; only the way back to the rest of them is stale, so this
   // changes the address and keeps the file.
-  if (!going && !seeding) {
+  //
+  // Offered on anything stopped, because an address can go stale while a
+  // download sits paused and nothing about the pause says whether it has.
+  // A failure does say: `wants_new_url` in failure.rs picks out the kinds a
+  // new address fixes, and gives the reason for picking at all -- offering
+  // one on a full disk is an invitation to waste time. A failure with no
+  // kind, or one nothing matched, still gets it: not knowing is not the
+  // same as knowing it would not help.
+  const vague = !job.error_kind || job.error_kind === "unknown.unclassified";
+  if (!going && !seeding && (!failed || vague || NEEDS_NEW_LINK.has(job.error_kind))) {
     const refresh = document.createElement("button");
-    refresh.className = "ghost";
+    refresh.className = "job-act";
+    // On a failure a fresh address is known to fix, this is the answer
+    // rather than one of several things worth trying -- so it is the one
+    // thing in a row of grey that is not grey. On a paused download it is
+    // an offer, and stays grey.
+    if (failed && NEEDS_NEW_LINK.has(job.error_kind)) refresh.classList.add("is-wanted");
     refresh.textContent = "New link";
     refresh.title = "Paste a fresh address and carry on from here";
     refresh.onclick = async () => {
@@ -693,6 +772,22 @@ function jobCard(job) {
       }
     };
     foot.append(refresh);
+  }
+
+  // How a failed row leaves without anything being claimed about it. Cancel,
+  // one icon to the right, deletes the partial file and writes the download
+  // down as cancelled; this writes nothing, because nothing happened to the
+  // download. It was read.
+  if (failed) {
+    const hide = document.createElement("button");
+    hide.className = "job-act";
+    hide.textContent = "Dismiss";
+    hide.title = "Take this off the list. It stays in History, bytes and all.";
+    hide.onclick = () => {
+      dismissed.add(job.id);
+      renderJobs(latest?.jobs ?? []);
+    };
+    foot.append(hide);
   }
 
   main.append(name, progress, foot);
@@ -739,7 +834,12 @@ function jobCard(job) {
   // the engine refuses both Pause and Resume for a finished job -- a button
   // whose only outcome is a refusal is worse than no button.
   if (!seeding) {
-    const toggle = iconButton(going ? "pause" : "play", going ? "Pause" : "Resume");
+    // Resume is the right word for a download that stopped half way and the
+    // wrong one for a download that broke: there is nothing to resume, and
+    // the honest promise is another attempt that may fail the same way.
+    // History has called it Try again for as long as it has had a menu.
+    const word = going ? "Pause" : failed ? "Try again" : "Resume";
+    const toggle = iconButton(going ? "pause" : "play", word);
     toggle.onclick = () => act(going ? "pause_job" : "resume_job", { id: job.id });
     controls.append(toggle);
   }
@@ -834,10 +934,23 @@ function renderJobs(jobs) {
   const open = document.activeElement;
   if (open?.tagName === "SELECT" && $("jobs").contains(open)) return;
 
-  // A cancelled or failed download has nothing left to show moving: showing
-  // it here any longer is how a stale progress bar is left looking alive.
-  // It belongs in History now, with the Resume and Remove it offers there.
-  const live = ordered(jobs.filter(working).filter(matchesFilter));
+  // A row waved away comes back if the same download fails again, and an id
+  // the engine has stopped mentioning should not sit in here for the life of
+  // the window. Both fall out of one pass: anything in the set that is not
+  // failed in this snapshot has no business being in it.
+  if (dismissed.size) {
+    const failing = new Set(jobs.filter((job) => job.state === "failed").map((job) => job.id));
+    for (const id of dismissed) {
+      if (!failing.has(id)) dismissed.delete(id);
+    }
+  }
+
+  // A cancelled download is a decision somebody made and is done being
+  // looked at, so it goes to History where Resume and Remove are. A failed
+  // one stays -- see `working` -- until it is tried again or waved away.
+  const live = ordered(
+    jobs.filter((job) => working(job) && !dismissed.has(job.id)).filter(matchesFilter),
+  );
   const landed = jobs
     .filter((job) => job.state === "completed" && !working(job))
     .filter(matchesFilter);
@@ -1291,12 +1404,13 @@ function notifyOnStateChange(jobs) {
     const fresh = was === undefined;
     if (was === job.state) continue;
 
-    // A failed download is dropped from the list above the moment it fails,
-    // because a stopped progress bar is worse than no bar. That left the
-    // panel the person was watching with nothing on it and nothing said --
-    // a pasted link that failed looked like a link that was never taken.
-    // So the toast is not conditional on desktop notifications being
-    // allowed: it is the only word they get in the window itself.
+    // Not conditional on desktop notifications being allowed. It used to be
+    // the only word the window gave at all -- a failed download was dropped
+    // from the list above the instant it failed, so a pasted link that was
+    // refused looked like a link that had never been taken. The row stays
+    // now, which means the toast is no longer carrying that alone; it is
+    // kept unconditional anyway, because the person may be on History or in
+    // Settings when it happens and the row would go unseen.
     //
     // A job seen for the first time already failed counts. A link that is
     // refused outright fails well inside the half second between snapshots,
@@ -2048,9 +2162,12 @@ function historyMenuItems(job, outcome) {
     }
     // The reason most big downloads fail is that their address stopped
     // working, and Try again on its own fails the same way for the same
-    // reason. New link exists for exactly this and could not be reached
-    // from here: the button that offers it lives on a download's card, and
-    // a failed download is taken off that list the moment it fails.
+    // reason. These two were put here because a failed download used to be
+    // taken off the Downloads list the moment it failed, which left the card
+    // that offers them unreachable. It is not taken off any more -- but a
+    // failure from a previous run of the app is in History and nowhere else,
+    // since the list is rebuilt from unfinished work alone, so this is still
+    // the only way to reach one of those.
     if (outcome === "failed") {
       // A site that wants a password needs one, not a fresh address, so
       // this comes first when that is the reason. Matched on the kind

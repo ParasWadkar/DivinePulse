@@ -90,6 +90,16 @@ window.__REPLIES__ = {
   browser_setup: null,
 };
 
+// The window does not poll -- the engine pushes a "snapshot" event and the
+// page renders that. A listen() that threw the handler away meant the page
+// drew the opening snapshot and then nothing ever again, so anything that
+// only appears once a download changes state could not be looked at here at
+// all. Handlers are kept, and __EMIT__ is the engine's side of the wire.
+window.__LISTENERS__ = {};
+window.__EMIT__ = (name, payload) => {
+  for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
+};
+
 window.__TAURI__ = {
   core: {
     invoke: async (name, args) => {
@@ -99,7 +109,14 @@ window.__TAURI__ = {
       return name in window.__REPLIES__ ? window.__REPLIES__[name] : null;
     },
   },
-  event: { listen: async () => () => {} },
+  event: {
+    listen: async (name, handler) => {
+      (window.__LISTENERS__[name] ??= []).push(handler);
+      return () => {
+        window.__LISTENERS__[name] = window.__LISTENERS__[name].filter((h) => h !== handler);
+      };
+    },
+  },
 };
 `;
 

@@ -2402,11 +2402,13 @@ button.queue-remove:hover {
 /* On the job's own row, among the figures, because which queue holds a
    download is a fact about it like its speed. Small and quiet: it is there
    to be found when wanted, not to compete with the name. */
-/* The two things that can only be done from the row itself: telling a
-   torrent which files to fetch, and telling one to stop seeding. Sized to
-   the 12px foot they sit in, where an ordinary button stands taller than the
-   row it is on. They never share a row with "New link", which is why that
-   one is left at its own size. */
+/* Everything that can only be done from the row itself: telling a torrent
+   which files to fetch, telling one to stop seeding, giving a download a new
+   address, signing in, and waving a failed one away. Sized to the 12px foot
+   they sit in, where an ordinary button stands taller than the row it is on.
+   New link was the exception until a failed download started staying on the
+   list, where it shares the foot with Sign in and Dismiss -- and one
+   full-height button between two short ones reads as a mistake. */
 .job-foot .job-act {
   flex: none;
   padding: 3px 10px;
