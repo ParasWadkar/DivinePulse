@@ -23,7 +23,14 @@
 
 use std::time::{Duration, Instant};
 
-use idm_torrent::{Phase, Source, Torrents};
+use idm_torrent::{Connectivity, Phase, Source, Torrents};
+
+/// What a real run uses, minus the tracker list, which is a user's choice
+/// rather than part of the wiring. Port zero so two copies of this test do
+/// not fight over 51413, and so a developer's own client can keep it.
+fn like_the_app() -> Connectivity {
+    Connectivity { port: 0, forward_port: true, utp: true, ..Default::default() }
+}
 
 /// Long enough for a tracker announce and a DHT lookup on a slow link; short
 /// enough that a magnet nobody is seeding fails rather than hangs.
@@ -38,9 +45,15 @@ async fn a_magnet_resolves_its_own_name_and_size_from_the_swarm() {
     let source = Source::parse(&magnet).expect("that is not a torrent address");
 
     let dir = tempfile::tempdir().unwrap();
-    let session = Torrents::start(dir.path(), dir.path().join("files"), 0)
+    let session = Torrents::start(dir.path(), dir.path().join("files"), &like_the_app())
         .await
         .expect("the session should start");
+
+    // The one thing a unit test cannot check, and the thing that was wrong
+    // until 0.4.0: whether anybody can reach us. A session with no port is
+    // a strict leecher that announces a door it does not have.
+    let port = session.listening_on().expect("the session should be listening on a port");
+    println!("listening on port {port}");
 
     let torrent = session.add(&source, &dir.path().join("files")).await.expect("should be added");
 

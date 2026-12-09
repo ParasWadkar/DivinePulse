@@ -177,6 +177,69 @@ fn vet_selection(listing: &Listing, chosen: &[usize]) -> Result<Vec<usize>> {
     Ok(picked)
 }
 
+/// How the session meets the rest of the internet.
+///
+/// Gathered into one argument rather than five, because every one of these is
+/// read at exactly the same moment -- when the session is built -- and a
+/// function taking five scalars in a row is a function whose arguments get
+/// swapped eventually.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Connectivity {
+    /// The port to accept peers on. Zero asks the operating system.
+    pub port: u16,
+    /// Whether to ask the router to forward that port over UPnP.
+    pub forward_port: bool,
+    /// Whether to speak uTP as well as TCP.
+    pub utp: bool,
+    /// Trackers to add to every public torrent. Already vetted; see
+    /// [`vet_trackers`].
+    pub trackers: Vec<String>,
+    /// A ceiling on the download rate for everything in the session.
+    pub download_limit_bps: u64,
+}
+
+/// Checks tracker addresses before they reach a session.
+///
+/// Returned trimmed, in order, with blanks dropped, so that a box somebody
+/// typed into with a stray empty line does not become a refusal. Anything
+/// that is not a tracker address is a refusal, with the offending line in
+/// the message: silently dropping it would leave somebody watching a torrent
+/// find no peers and no reason why.
+///
+/// The three schemes are the ones trackers actually speak. `udp` is the
+/// common one and is the reason this cannot simply defer to the http vetting
+/// used elsewhere in the app.
+pub fn vet_trackers(lines: &[String]) -> std::result::Result<Vec<String>, String> {
+    let mut vetted = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parsed = url::Url::parse(line).map_err(|_| format!("{line} is not an address"))?;
+        if !matches!(parsed.scheme(), "http" | "https" | "udp") {
+            return Err(format!("{line} is not an http, https or udp tracker"));
+        }
+        if parsed.host_str().is_none() {
+            return Err(format!("{line} names no host"));
+        }
+        vetted.push(line.to_owned());
+    }
+    Ok(vetted)
+}
+
+/// This crate's version as librqbit wants it for a peer id.
+///
+/// The workspace version, so the swarm is told what is actually running
+/// rather than a number somebody has to remember to bump. Anything that does
+/// not parse becomes zero rather than a panic: an odd version string is not
+/// a reason to refuse to download.
+fn version_quad() -> (u8, u8, u8, u8) {
+    let mut parts = env!("CARGO_PKG_VERSION").split(['.', '-', '+']);
+    let mut next = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    (next(), next(), next(), next())
+}
+
 /// The app's single BitTorrent session.
 ///
 /// One per process, not one per torrent. A session owns a listening socket, a
@@ -193,7 +256,11 @@ impl Torrents {
     /// Deliberately not called until the first torrent is added: someone who
     /// never uses one should not have this app listening on a port, joining a
     /// DHT or announcing itself to anybody.
-    pub async fn start(state_dir: &Path, download_dir: PathBuf, limit_bps: u64) -> Result<Self> {
+    pub async fn start(
+        state_dir: &Path,
+        download_dir: PathBuf,
+        how: &Connectivity,
+    ) -> Result<Self> {
         let options = SessionOptions {
             // librqbit's own resume data -- which pieces are verified, which
             // torrents were running -- kept beside this app's other state
@@ -203,13 +270,58 @@ impl Torrents {
             persistence: Some(SessionPersistenceConfig::Json {
                 folder: Some(state_dir.join("torrents")),
             }),
+            // The DHT keeps a routing table of its own, and left to itself
+            // writes it to librqbit's per-OS config folder -- outside
+            // everything above, which made the sentence above false. Named
+            // here so it is not.
+            dht: Some(librqbit::DhtSessionConfig {
+                persistence: Some(librqbit::dht::DhtPersistenceConfig {
+                    config_filename: Some(state_dir.join("dht.json")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            // Accept peers, which until 0.4.0 this app did not do at all.
+            //
+            // Without a listener a client can still download -- it dials
+            // out to everyone -- but it can never be dialled, and the other
+            // peer in any pair that cannot dial out either is lost to it.
+            // Worse than the lost connections was what the silence said: no
+            // socket means no port to advertise, so every DHT and local
+            // announce went out with no port on it, and trackers were given
+            // librqbit's hard-coded fallback of 4240, which nothing was
+            // behind. The swarm was being told where to find a door that
+            // did not exist.
+            listen: Some(librqbit::ListenerOptions {
+                mode: if how.utp {
+                    librqbit::ListenerMode::TcpAndUtp
+                } else {
+                    librqbit::ListenerMode::TcpOnly
+                },
+                listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, how.port).into(),
+                // A door on this machine is not a door on the internet when
+                // there is a router in between, which domestically there
+                // always is.
+                enable_upnp_port_forwarding: how.forward_port,
+                ..Default::default()
+            }),
+            // Appended to every torrent that is not private; librqbit checks
+            // the private flag itself and leaves such a torrent's trackers
+            // alone, which is the whole reason this is safe to offer.
+            trackers: how.trackers.iter().filter_map(|line| url::Url::parse(line).ok()).collect(),
+            // Say who we are. Left alone this announces itself as `rqbit`
+            // with a matching peer id, which is true of the engine and not
+            // of the program -- and a tracker that counts clients, or
+            // refuses ones it cannot place, is counting the wrong thing.
+            peer_id: Some(librqbit::generate_azereus_style(*b"DP", version_quad())),
+            client_name_and_version: Some(format!("DivinePulse {}", env!("CARGO_PKG_VERSION"))),
             // Resume without re-hashing every piece already on disk. A full
             // verify of a large torrent is minutes of disk for an answer
             // librqbit wrote down when it stopped.
             fastresume: true,
             // Unlimited upward at the start, because starting is downloading.
             // `set_upload_limit` is what changes that once seeding begins.
-            ratelimits: limits(limit_bps, 0),
+            ratelimits: limits(how.download_limit_bps, 0),
             ..Default::default()
         };
 
@@ -217,6 +329,22 @@ impl Torrents {
             .await
             .map_err(|error| TorrentError::Session(error.to_string()))?;
         Ok(Self { session })
+    }
+
+    /// The port peers can actually reach, if any.
+    ///
+    /// Worth asking rather than assuming, because every way of opening a
+    /// port can fail quietly: the port may be taken, the bind may be
+    /// refused, and UPnP may be answered by a router that says yes and
+    /// forwards nothing. A setting that claims to have opened a port is
+    /// worse than no setting, so the window shows this instead of the
+    /// number that was asked for.
+    ///
+    /// This is the announced port -- what the swarm is told -- which is the
+    /// one that matters. It is `None` on an [`offline`](Self::offline)
+    /// session, and on a real one that failed to listen.
+    pub fn listening_on(&self) -> Option<u16> {
+        self.session.announce_port()
     }
 
     /// A session that touches no network at all.
@@ -859,5 +987,75 @@ mod tests {
             "and must leave them whole, not truncated"
         );
         session.stop().await;
+    }
+
+    /// The guard on the test path itself.
+    ///
+    /// Every other test in this file builds an `offline` session, and the
+    /// reason that is safe is that it opens nothing. Now that `start` does
+    /// open a socket, joins a DHT and may ask the router to forward a port,
+    /// the difference between the two is load-bearing: a day when `offline`
+    /// quietly gained a listener is a day `cargo test` started announcing
+    /// this machine to strangers. There is no matching unit test that
+    /// `start` *does* listen, deliberately -- proving it would mean doing
+    /// the thing this forbids. `tests/swarm.rs` checks that, and is ignored
+    /// by default for the same reason.
+    #[tokio::test]
+    async fn an_offline_session_opens_no_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap();
+        assert_eq!(session.listening_on(), None, "a test must not listen for peers");
+        session.stop().await;
+    }
+
+    #[test]
+    fn a_tracker_must_be_a_tracker_address() {
+        // The three schemes trackers actually speak. `udp` is the common
+        // one, which is why this cannot defer to the http vetting the rest
+        // of the app uses for mirrors.
+        let good = vec![
+            "udp://tracker.opentrackr.org:1337/announce".to_owned(),
+            "https://tracker.example.invalid/announce".to_owned(),
+            "http://tracker.example.invalid:6969/announce".to_owned(),
+        ];
+        assert_eq!(vet_trackers(&good).unwrap(), good);
+
+        for bad in [
+            "tracker.opentrackr.org:1337",
+            "magnet:?xt=urn:btih:0000",
+            "file:///etc/passwd",
+            "ws://tracker.example.invalid",
+        ] {
+            assert!(
+                vet_trackers(&[bad.to_owned()]).is_err(),
+                "{bad} is not a tracker address and must be refused, not dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn blank_lines_in_the_tracker_box_are_not_a_refusal() {
+        // It is a textarea. Somebody will leave a trailing newline, and
+        // being told off for it would be absurd.
+        let typed = vec![
+            String::new(),
+            "  udp://tracker.example.invalid:6969/announce  ".to_owned(),
+            "   ".to_owned(),
+        ];
+        assert_eq!(vet_trackers(&typed).unwrap(), ["udp://tracker.example.invalid:6969/announce"]);
+    }
+
+    #[test]
+    fn the_peer_id_carries_this_build_s_version() {
+        // Not a fixed expectation: the point is that it tracks the
+        // workspace version rather than a number somebody must remember to
+        // bump, so the test reads the same source the code does.
+        let (major, minor, patch, _) = version_quad();
+        let expected: Vec<u8> = env!("CARGO_PKG_VERSION")
+            .split(['.', '-', '+'])
+            .take(3)
+            .map(|p| p.parse().unwrap_or(0))
+            .collect();
+        assert_eq!(vec![major, minor, patch], expected);
     }
 }

@@ -469,6 +469,53 @@ pub struct Settings {
     /// so that downloading does not take over the connection, and four
     /// downloads at a per-download 5 MB/s would be 20.
     pub speed_limit_bytes_per_sec: u64,
+    /// The port torrents listen on for incoming peers. Zero for any free one.
+    ///
+    /// Until 0.4.0 this app opened no listening socket at all, which is a
+    /// quieter failure than it sounds: a client that cannot be dialled can
+    /// still download, by calling out to everybody else. But half of any
+    /// swarm is behind the same problem, and two peers who can only dial out
+    /// never meet. Worse, with nothing listening there is no port to
+    /// advertise, so the DHT and local discovery announced none at all and
+    /// trackers were handed a hard-coded 4240 that nothing was behind.
+    ///
+    /// A fixed number rather than a fresh one each start, because a port
+    /// that moves cannot be forwarded by hand: a router rule names a port,
+    /// and a rule that pointed at last week's port is worse than none.
+    /// 51413 is what the rest of the world uses when it picks for you.
+    pub torrent_port: u16,
+    /// Whether to ask the router to forward that port (UPnP).
+    ///
+    /// The difference between a port being open on this machine and being
+    /// reachable from the internet, which on a domestic connection is
+    /// usually a NAT away. On, because the alternative is a setting that
+    /// looks like it worked and did not.
+    ///
+    /// UPnP only. librqbit speaks no NAT-PMP or PCP, so a router that offers
+    /// only those is a manual rule, which is the other reason the port above
+    /// holds still.
+    pub torrent_forward_port: bool,
+    /// Whether to accept and make uTP connections as well as TCP.
+    ///
+    /// uTP carries BitTorrent over UDP and yields to other traffic, so it is
+    /// both more peers and a gentler neighbour on a shared line. A setting
+    /// rather than a constant because librqbit's own default is TCP alone,
+    /// with a note that it means to change that once its uTP is proven --
+    /// so this is the one switch to reach for if torrents start misbehaving
+    /// in a way nothing else explains.
+    pub torrent_utp: bool,
+    /// Extra trackers to announce every public torrent to.
+    ///
+    /// Empty, and opt-in, because it is a choice about who to tell what you
+    /// are downloading rather than a tuning knob. A torrent that carries few
+    /// trackers, or dead ones, finds far fewer peers than the swarm actually
+    /// holds, and this is the usual remedy.
+    ///
+    /// Never applied to a private torrent: the torrent engine checks the
+    /// private flag itself and leaves such a torrent's tracker list alone.
+    /// That check is what makes this safe to offer -- without it, one
+    /// setting could announce a private tracker's torrent to the world.
+    pub torrent_trackers: Vec<String>,
     /// Whether a finished torrent keeps giving its bytes away.
     ///
     /// Off, and that is the considered answer rather than a cautious one.
@@ -655,6 +702,15 @@ impl Default for Settings {
             // gone anyway, so nothing goes missing because of this.
             sort_into_folders: true,
             speed_limit_bytes_per_sec: 0,
+            // The number every other client reaches for when nobody has
+            // chosen. A well-known port is no worse for privacy than a
+            // random one -- what identifies a torrent client to anyone
+            // watching is the protocol, not the port -- and it is the one
+            // somebody looking up how to forward a port will be told.
+            torrent_port: 51413,
+            torrent_forward_port: true,
+            torrent_utp: true,
+            torrent_trackers: Vec::new(),
             // Not unasked. See the field.
             seed_after_download: false,
             // A fair share back, which is what most private trackers ask

@@ -1407,6 +1407,35 @@ async fn enforce_stop(inner: &Arc<Inner>) {
     }
 }
 
+/// Whether a download has gone quiet in the way a retry can cure.
+///
+/// Bytes reaching the disk, and nothing else. The reported rate is a decaying
+/// average, so a download that stopped dead still shows tens of KB/s a minute
+/// later -- which is both why this cannot test the rate, and why the window
+/// shows a speed for a download that is not moving until the retry zeroes it.
+///
+/// Never a torrent, and that is the point of this being a function with a
+/// name. Aborting a torrent achieves nothing: `run_torrent` finds the same
+/// torrent still in `live_torrents` and resumes it on the next lap, so all
+/// the retry does is flap the job through Reconnecting, rewrite its row, and
+/// leave it looking interrupted if the app closes mid-lap. Until 0.4.0 that
+/// happened to every torrent every thirty seconds for its entire life,
+/// because `record_torrent` never touched `last_progress` the way the HTTP
+/// side does.
+///
+/// That timestamp is honest now, and the exclusion still belongs here: a
+/// torrent with no peers is not a stall in the sense this was built for.
+/// There is no dead host to stop re-dialling, librqbit keeps announcing on
+/// its own schedule, and the only cure is peers arriving. The address test
+/// is the same one `start` dispatches on, so the two cannot disagree about
+/// what a torrent is -- a magnet still waiting on metadata included, which
+/// is the case that was being killed mid-lookup.
+fn looks_stalled(job: &JobRecord) -> bool {
+    job.status.state == JobState::Running
+        && job.last_progress.elapsed() >= STALL_AFTER
+        && idm_torrent::Source::parse(&job.config.url).is_none()
+}
+
 fn start_stall_watchdog(inner: Arc<Inner>) {
     // An engine can be built outside a runtime -- the synchronous tests do
     // exactly that to check how a request is vetted, which needs no tasks at
@@ -1423,17 +1452,7 @@ fn start_stall_watchdog(inner: Arc<Inner>) {
 
             let stalled: Vec<JobId> = {
                 let jobs = inner.jobs.lock().await;
-                jobs.iter()
-                    .filter(|(_, job)| job.status.state == JobState::Running)
-                    // Bytes reaching the disk, and nothing else. The reported
-                    // rate is a decaying average, so a download that stopped
-                    // dead still shows tens of KB/s a minute later -- which
-                    // is both why this cannot test the rate, and why the
-                    // window shows a speed for a download that is not moving
-                    // until the retry zeroes it.
-                    .filter(|(_, job)| job.last_progress.elapsed() >= STALL_AFTER)
-                    .map(|(id, _)| *id)
-                    .collect()
+                jobs.iter().filter(|(_, job)| looks_stalled(job)).map(|(id, _)| *id).collect()
             };
 
             for id in stalled {
@@ -1703,13 +1722,22 @@ async fn torrent_session(
         return Ok(Arc::clone(session));
     }
 
-    // Read as the session starts: librqbit takes its rate limit when the
-    // session is built. Since an idle session is torn down, a changed
-    // limit now reaches the next torrent after an idle spell, not only
-    // the next run of the app.
-    let limit = inner.settings.lock().await.speed_limit_bytes_per_sec;
+    // Read as the session starts: librqbit takes all of this when the
+    // session is built -- the rate limit, the port, the trackers. Since an
+    // idle session is torn down, a change now reaches the next torrent
+    // after an idle spell, not only the next run of the app.
+    let how = {
+        let settings = inner.settings.lock().await;
+        idm_torrent::Connectivity {
+            port: settings.torrent_port,
+            forward_port: settings.torrent_forward_port,
+            utp: settings.torrent_utp,
+            trackers: settings.torrent_trackers.clone(),
+            download_limit_bps: settings.speed_limit_bytes_per_sec,
+        }
+    };
     let session =
-        idm_torrent::Torrents::start(&idm_ipc::state_dir(), inner.output_dir.clone(), limit)
+        idm_torrent::Torrents::start(&idm_ipc::state_dir(), inner.output_dir.clone(), &how)
             .await
             .map(Arc::new)
             .map_err(Failure::from_transport)?;
@@ -2147,6 +2175,17 @@ fn record_torrent(inner: &Inner, id: JobId, progress: &idm_torrent::Progress) {
     if let Ok(mut jobs) = inner.jobs.try_lock()
         && let Some(record) = jobs.get_mut(&id)
     {
+        // Verified bytes arriving is progress, and says so, exactly as the
+        // HTTP side does when bytes reach the disk. Until 0.4.0 this was
+        // missing and `last_progress` stayed at whatever the job was born
+        // with, so every consumer of it was reading a figure that had
+        // nothing to do with the torrent -- the stall watchdog loudest of
+        // all. The watchdog now leaves torrents alone regardless, but a
+        // timestamp called "when bytes last landed" should mean that.
+        if progress.downloaded > record.status.downloaded {
+            record.attempts = 0;
+            record.last_progress = std::time::Instant::now();
+        }
         record.status.downloaded = progress.downloaded;
         if progress.total.is_some() {
             record.status.total = progress.total;
@@ -3524,6 +3563,16 @@ impl Engine {
             Err(reason) => return Response::Rejected { reason },
         }
 
+        // Same moment, same reason. A mistyped tracker cannot be reported
+        // later: the torrent engine takes the list when it builds a session
+        // and silently ignores whatever does not parse, so a typo would show
+        // up as a torrent that finds fewer peers than it should -- with
+        // nothing anywhere to connect that to the line that was wrong.
+        match idm_torrent::vet_trackers(&settings.torrent_trackers) {
+            Ok(vetted) => settings.torrent_trackers = vetted,
+            Err(reason) => return Response::Rejected { reason },
+        }
+
         // The hidden list is plain text from the window. Capped and trimmed so
         // a settings file cannot be made to grow without bound, and
         // de-duplicated so hiding the same browser twice is the same as once.
@@ -3977,6 +4026,83 @@ mod tests {
     async fn parked_session(dir: &std::path::Path) -> Arc<idm_torrent::Torrents> {
         Arc::new(idm_torrent::Torrents::offline(dir, dir.to_path_buf()).await.unwrap())
     }
+
+    /// A record the stall watchdog would look at, quiet for `quiet_for`.
+    fn gone_quiet(url: &str, quiet_for: std::time::Duration) -> JobRecord {
+        let config = DownloadConfig::new(url, std::path::PathBuf::from("D:\\Downloads"));
+        let status = JobStatus {
+            id: JobId(1),
+            url: url.to_owned(),
+            filename: "disk.iso".to_owned(),
+            output_dir: "D:\\Downloads".to_owned(),
+            state: JobState::Running,
+            downloaded: 0,
+            total: None,
+            bytes_per_sec: 0.0,
+            connections: 0,
+            error: None,
+            retry_in_secs: None,
+            note: None,
+            error_kind: None,
+            queue: None,
+            speed_limit: 0,
+            torrent: None,
+            queue_name: None,
+        };
+        JobRecord {
+            status,
+            abort: None,
+            claimed: None,
+            config: Box::new(config),
+            waiting: false,
+            queue: None,
+            attempts: 0,
+            last_progress: std::time::Instant::now() - quiet_for,
+            picking: false,
+            torrent_files: None,
+        }
+    }
+
+    #[test]
+    fn a_torrent_is_never_declared_stalled() {
+        // The bug this exists for: every torrent was aborted and retried
+        // thirty seconds after it started, and then every thirty seconds
+        // after that for its whole life. Both halves of a torrent address
+        // are covered, because a magnet waiting on metadata is the case
+        // that was being killed mid-lookup -- it has no peers, no bytes and
+        // nothing to show for minutes at a time, which is exactly what this
+        // watchdog was built to kill.
+        let forever = STALL_AFTER * 10;
+        for address in [
+            "magnet:?xt=urn:btih:a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            "https://releases.example.invalid/disk.iso.torrent",
+            "D:\\keep\\disk.torrent",
+        ] {
+            assert!(
+                !looks_stalled(&gone_quiet(address, forever)),
+                "{address} is a torrent and retrying it does nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_download_that_has_gone_quiet_still_is() {
+        // The other half: fixing torrents must not switch the watchdog off.
+        assert!(looks_stalled(&gone_quiet(
+            "https://files.example.invalid/disk.iso",
+            STALL_AFTER * 10
+        )));
+        assert!(
+            !looks_stalled(&gone_quiet("https://files.example.invalid/disk.iso", ZERO)),
+            "one that is still moving is not stalled"
+        );
+
+        let mut paused = gone_quiet("https://files.example.invalid/disk.iso", STALL_AFTER * 10);
+        paused.status.state = JobState::Paused;
+        assert!(!looks_stalled(&paused), "a download somebody paused is not a stall");
+    }
+
+    const ZERO: std::time::Duration = std::time::Duration::ZERO;
 
     /// Enqueues one download and hands back its id.
     async fn one_job(engine: &Arc<Engine>, url: &str) -> JobId {
@@ -4804,6 +4930,10 @@ mod tests {
             start_with_windows: true,
             sort_into_folders: false,
             speed_limit_bytes_per_sec: 1_000_000,
+            torrent_port: 6881,
+            torrent_forward_port: false,
+            torrent_utp: false,
+            torrent_trackers: vec!["udp://tracker.example.invalid:6969/announce".to_owned()],
             seed_after_download: true,
             seed_ratio_percent: 250,
             seed_minutes: 45,
