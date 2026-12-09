@@ -65,9 +65,18 @@ an extension you have not approved.
 - **Torrents and magnet links.** Paste a magnet link in the same box, or
   double-click a `.torrent`. A torrent is usually a folder of files rather than
   one file, so that folder is what appears in the list, and where other
-  downloads show connections a torrent shows how many peers it has found. A
-  magnet link does not know its own name until the swarm tells it, so a new one
-  sits briefly under whatever name the link carried.
+  downloads show connections a torrent shows how much of the swarm is seeding
+  and how much is leeching. A magnet link does not know its own name until the
+  swarm tells it, so a new one sits briefly under whatever name the link
+  carried. One with more than one file asks which of them you actually want
+  before it fetches anything.
+- **Settings → Torrents** holds the things that decide how fast a torrent
+  goes. Peers need a port to knock on, so there is one, and the app asks your
+  router to forward it. **Peers can reach this PC on** reports what actually
+  happened rather than what was asked for — a router can agree to forward a
+  port and forward nothing, and a setting that claimed success either way
+  would be worse than none. Seeding is there too, and is off until you
+  switch it on.
 - **Video tools.** Settings → **Video tools** says whether `ffmpeg` is
   available and offers to fetch it. What arrives is checked against the exact
   build DivinePulse pins — when it downloads, and again every time before it
@@ -120,10 +129,17 @@ an extension you have not approved.
 
 Being straight about this so nothing surprises you:
 
-- **Seeding.** A torrent uploads while it is downloading, because that is how
-  you get peers to send to you. Once it finishes it stops. Leaving your
-  connection seeding indefinitely is not something to start doing without
-  being asked.
+- **Encrypt the BitTorrent connection.** qBittorrent and most other clients
+  can obfuscate the peer protocol, and some people need that because their
+  ISP throttles plain BitTorrent, or because a tracker insists on it. The
+  engine DivinePulse uses has no implementation of it at all, so this is a
+  real gap rather than a setting that is missing.
+- **Seed without being asked.** A torrent uploads while it is downloading,
+  because that is how you get peers to send to you. Once it finishes it
+  stops, unless you turn seeding on in Settings → Torrents and say when it
+  should stop — a share returned, a length of time, or both. Leaving
+  somebody's connection seeding indefinitely is not a thing to start doing
+  on their behalf.
 - **DRM-protected video** (Netflix, Prime Video and the like). Not a missing
   feature — it is not possible without the studio's decryption module.
 - **Video that comes as separate picture and sound tracks** needs `ffmpeg` to

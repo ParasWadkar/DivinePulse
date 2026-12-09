@@ -1535,6 +1535,21 @@ select {
   user-select: text;
 }
 
+/* A row that answers rather than asks: a fact the engine reports, where
+   the control would be. Muted, because it is not something to act on --
+   it is how you tell whether the control above it did anything. */
+.row-value {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The same row when the answer is bad news. Only ever shown once the
+   question has actually been put -- see `renderListening`. */
+.row-value.is-bad {
+  color: var(--bad);
+}
+
 /* Grows downwards only. Dragging it wider would pull the label it sits
    beside out of line with every other row in the panel. */
 .row textarea.text-input {

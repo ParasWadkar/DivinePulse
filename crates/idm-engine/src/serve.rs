@@ -3998,6 +3998,15 @@ impl Handler for Engine {
             }
             Request::CancelPostAction => self.cancel_post_action().await,
             Request::ArmedAction => self.armed_action().await,
+            Request::TorrentPort => Response::TorrentPort {
+                // The session, not the setting. It does not exist until the
+                // first torrent, and when it does exist the port it got may
+                // not be the one that was asked for.
+                port: match self.inner.torrents.lock().await.as_ref() {
+                    Some(session) => session.listening_on(),
+                    None => None,
+                },
+            },
             Request::PeekArchive { url } => self.peek_archive(url).await,
             Request::GrabLinks { url, follow } => self.grab_links(url, follow).await,
             Request::ExportList => self.export_list().await,

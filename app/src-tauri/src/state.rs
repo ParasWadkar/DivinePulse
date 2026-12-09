@@ -201,8 +201,18 @@ impl AppState {
             _ => None,
         };
 
+        // Asked for with the rest rather than once when Settings opens:
+        // the session starts on the first torrent and can be put away
+        // again when idle, so a value fetched once would be wrong for most
+        // of the time somebody is looking at it.
+        let torrent_port = match self.request(Request::TorrentPort).await {
+            Response::TorrentPort { port } => port,
+            _ => None,
+        };
+
         Ok(serde_json::json!({
             "jobs": jobs,
+            "torrent_port": torrent_port,
             "settings": settings,
             "paired": paired,
             "pending": pending,

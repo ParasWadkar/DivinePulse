@@ -324,6 +324,7 @@ function render(snapshot) {
 
   renderArmed(snapshot.armed ?? null);
   renderUpdate(snapshot.update_available ?? null);
+  renderListening(snapshot.torrent_port ?? null, snapshot.jobs ?? []);
 
   const all = snapshot.jobs ?? [];
   const running = all.filter((job) => job.state === "running");
@@ -1002,6 +1003,12 @@ function renderSettings(settings, force = false) {
   offerAmount($("min-size"), settings.min_takeover_bytes);
   offerAmount($("speed-limit"), settings.speed_limit_bytes_per_sec ?? 0);
   $("max-concurrent").value = String(settings.max_concurrent_downloads);
+  $("torrent-port").value = String(settings.torrent_port ?? 51413);
+  $("torrent-forward-port").checked = settings.torrent_forward_port ?? true;
+  $("torrent-utp").checked = settings.torrent_utp ?? true;
+  // One per line, which is how it was typed and how it is read back. The
+  // engine stores a list, so the two have to agree about the separator.
+  $("torrent-trackers").value = (settings.torrent_trackers ?? []).join("\n");
   $("seed-after").checked = settings.seed_after_download ?? false;
   $("seed-ratio").value = String(settings.seed_ratio_percent ?? 100);
   $("seed-minutes").value = String(settings.seed_minutes ?? 0);
@@ -1730,6 +1737,13 @@ async function saveSettings(overrides = {}) {
     min_takeover_bytes: Number($("min-size").value),
     max_concurrent_downloads: Number($("max-concurrent").value),
     speed_limit_bytes_per_sec: Number($("speed-limit").value),
+    torrent_port: Number($("torrent-port").value) || 0,
+    torrent_forward_port: $("torrent-forward-port").checked,
+    torrent_utp: $("torrent-utp").checked,
+    torrent_trackers: $("torrent-trackers")
+      .value.split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean),
     seed_after_download: $("seed-after").checked,
     seed_ratio_percent: Number($("seed-ratio").value),
     seed_minutes: Number($("seed-minutes").value),
@@ -3215,6 +3229,10 @@ window.addEventListener("drop", async (event) => {
 for (const id of [
   "integration",
   "max-concurrent",
+  "torrent-port",
+  "torrent-forward-port",
+  "torrent-utp",
+  "torrent-trackers",
   "seed-after",
   "seed-ratio",
   "seed-minutes",
@@ -3478,6 +3496,36 @@ async function verifyDownload(job) {
  * engine owns the clock, and a timer of our own would drift against it and
  * show a number that disagrees with what actually happens.
  */
+/**
+ * Says whether peers can actually reach this PC, and on which port.
+ *
+ * The one row in Settings that reports rather than asks, and it has to be
+ * there: every way of opening a port can fail quietly. The port may be
+ * taken, the bind may be refused, and UPnP is routinely answered by a
+ * router that says yes and forwards nothing. A port setting that simply
+ * echoed the number somebody typed would look identical in all four cases.
+ *
+ * Nothing listening is only news once the engine has had a reason to start
+ * -- it is not built until the first torrent, deliberately, so that a
+ * machine nobody torrents with never joins a swarm. Until then the honest
+ * answer is that the question has not been asked yet, which is why this
+ * reads the job list rather than the port alone.
+ */
+function renderListening(port, jobs) {
+  const where = $("torrent-listening");
+  if (port) {
+    where.textContent = `port ${port}`;
+    where.classList.remove("is-bad");
+    return;
+  }
+
+  // A torrent that has started is a torrent that built the session, so a
+  // missing port now is a real failure rather than a question not yet put.
+  const torrenting = jobs.some((job) => job.torrent || isTorrent(job.url));
+  where.textContent = torrenting ? "nothing is listening" : "not started yet";
+  where.classList.toggle("is-bad", torrenting);
+}
+
 function renderArmed(armed) {
   const banner = $("armed");
   if (!armed) {

@@ -929,6 +929,18 @@ pub enum Request {
     /// going down, and a window that opened mid-countdown has missed any
     /// event it was not there for.
     ArmedAction,
+    /// Which port, if any, torrents are actually accepting peers on.
+    ///
+    /// Asked for rather than assumed, because every way of opening a port
+    /// can fail quietly -- the port may be taken, the bind refused, and
+    /// UPnP answered by a router that says yes and forwards nothing. A
+    /// setting that claims to have opened a port is worse than no setting,
+    /// so the window reports this instead of the number somebody typed.
+    ///
+    /// `None` also means the torrent engine has not started yet, which it
+    /// does not until the first torrent. The two are told apart by the
+    /// window from whether anything torrent-shaped is running.
+    TorrentPort,
     /// Lists what is inside an archive without downloading it.
     ///
     /// Refused for browser clients. It is a fetch of this program's
@@ -1114,6 +1126,10 @@ impl Request {
             // Not a secret exactly, but it says this machine is about to be
             // unattended, which is not something to hand to the network.
             Request::ArmedAction => Some("ask what happens after downloads finish"),
+            // Nothing secret, but it is a fact about this machine's
+            // network rather than about a download, and the browser side
+            // is given downloads only.
+            Request::TorrentPort => Some("see or change settings"),
         }
     }
 }
@@ -1453,6 +1469,11 @@ pub enum Response {
     /// The answer to [`Request::ArmedAction`]; `None` when nothing is armed.
     Armed {
         armed: Option<ArmedView>,
+    },
+    /// The answer to [`Request::TorrentPort`]; `None` when nothing is
+    /// listening, which includes the engine not having started.
+    TorrentPort {
+        port: Option<u16>,
     },
     /// Recorded; a human must now approve it in the app.
     PairingPending {

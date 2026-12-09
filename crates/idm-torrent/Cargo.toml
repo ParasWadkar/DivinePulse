@@ -19,9 +19,10 @@ publish.workspace = true
 # `disable-upload` exists and is deliberately not used. BitTorrent's choking
 # algorithm is reciprocal -- peers hand bytes to whoever hands them bytes --
 # so a client that only takes gets throttled by the swarm and banned by many
-# trackers. Uploading while fetching is what makes the download fast. What
-# this does not do is keep seeding afterwards; that stops at completion,
-# because this is a download manager.
+# trackers. Uploading while fetching is what makes the download fast.
+# Seeding *after* a torrent finishes is a separate question and a separate
+# setting, off until somebody turns it on: it spends an upload nobody asked
+# for. The engine has never done it unasked and still does not.
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 bytes.workspace = true
 thiserror.workspace = true

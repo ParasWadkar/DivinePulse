@@ -581,6 +581,72 @@
 
             <h2>Torrents</h2>
 
+            <!-- Until 0.4.0 this app opened no port at all, which is a
+                 quieter failure than it sounds: a client that can only dial
+                 out still downloads, but the other peer in any pair that
+                 can only dial out too is lost to it, and in a public swarm
+                 that is most of them. Worse, with nothing listening there
+                 was no port to advertise, so the DHT announced none and
+                 trackers were handed a number nothing was behind.
+
+                 Every one of these is read when the torrent engine starts,
+                 which is the first torrent after an idle spell -- the same
+                 admission the speed limit already carries. -->
+            <label
+              class="row"
+              title="Peers need a door to knock on. A number that holds still rather than a new one each time, because a port that moves cannot be forwarded by hand."
+            >
+              <span>Listen for peers on port</span>
+              <input
+                type="number"
+                id="torrent-port"
+                class="text-input"
+                min="0"
+                max="65535"
+                step="1"
+              />
+            </label>
+
+            <!-- Shown rather than assumed. Every way of opening a port can
+                 fail quietly -- the port may be taken, and UPnP can be
+                 answered by a router that says yes and forwards nothing --
+                 so a setting that claims to have worked is worse than no
+                 setting at all. -->
+            <div class="row" id="torrent-listening-row">
+              <span>Peers can reach this PC on</span>
+              <span class="row-value" id="torrent-listening">not started yet</span>
+            </div>
+
+            <label
+              class="row switch"
+              title="A door on this PC is not a door on the internet while a router sits in between, which domestically it always does. Leave this on unless you forward the port yourself."
+            >
+              <input type="checkbox" id="torrent-forward-port" />
+              <span>Ask my router to open it (UPnP)</span>
+            </label>
+
+            <label
+              class="row switch"
+              title="uTP carries BitTorrent over UDP and gets out of the way of other traffic. More peers, and a gentler neighbour on a shared line. Turn it off if torrents misbehave in a way nothing else explains."
+            >
+              <input type="checkbox" id="torrent-utp" />
+              <span>Also connect to peers over uTP</span>
+            </label>
+
+            <label
+              class="row"
+              title="One address per line. Added to public torrents only — a private torrent's trackers are left exactly as they came, so this cannot announce one to the world."
+            >
+              <span>Extra trackers for public torrents</span>
+              <textarea
+                id="torrent-trackers"
+                class="text-input"
+                rows="3"
+                spellcheck="false"
+                placeholder="udp://tracker.example.org:6969/announce"
+              ></textarea>
+            </label>
+
             <!-- Off unless somebody switches it on. Seeding spends the
                  upload, and on a domestic connection spending the upload is
                  what makes everything else feel slow; the engine has always
