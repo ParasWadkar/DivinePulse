@@ -355,6 +355,31 @@ impl Torrents {
         self.session.announce_port()
     }
 
+    /// Which torrent an address names, without asking the swarm.
+    ///
+    /// For the startup sweep, which has to know what a download still in
+    /// flight is holding *before* that download runs -- a torrent somebody
+    /// paused last week records nothing until they resume it, and a sweep
+    /// that waited for that would never run at all.
+    ///
+    /// Both free. A magnet carries its hash in the link. A `.torrent` is the
+    /// metadata, so reading it settles the question with no network at all:
+    /// librqbit answers a list-only request from the file and returns before
+    /// it goes looking for anybody.
+    ///
+    /// `None` for an `http` address of a `.torrent`, which would mean
+    /// fetching it. Not worth a request at startup, and the cost of not
+    /// knowing is one torrent kept that could have gone.
+    pub async fn hash_of(&self, source: &Source) -> Option<String> {
+        if let Some(declared) = source.declared_hash() {
+            return Some(declared);
+        }
+        if !matches!(source, Source::File(_)) {
+            return None;
+        }
+        self.inspect(source).await.ok().map(|listing| listing.info_hash)
+    }
+
     /// Drops every torrent the engine restored that no job claims.
     ///
     /// librqbit keeps its own resume folder and re-adds everything in it the
@@ -1116,6 +1141,31 @@ mod tests {
 
         assert!(film.exists(), "forgetting a torrent must not delete its files");
         assert_eq!(std::fs::metadata(&film).unwrap().len(), 20_000);
+        session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_torrent_file_can_be_placed_without_asking_anybody() {
+        // The other half of what the startup sweep needs. A paused torrent
+        // records nothing until it is resumed, so the sweep asks the
+        // address instead -- and a `.torrent` on disk *is* the metadata, so
+        // reading it settles the question with no network at all. The
+        // session here is offline, which is the proof.
+        let dir = tempfile::tempdir().unwrap();
+        let torrent_file = torrent_of(dir.path(), "Paused.Last.Week", "film.mkv", 20_000).await;
+        let session = Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap();
+        let source = Source::parse(torrent_file.to_str().unwrap()).unwrap();
+
+        let from_file = session.hash_of(&source).await.expect("a file should place itself");
+        let from_listing = session.inspect(&source).await.unwrap().info_hash;
+        assert_eq!(from_file, from_listing, "both routes must name the same torrent");
+
+        // An http address of a `.torrent` would mean fetching it, which is
+        // not worth a request at startup. The cost of declining is one
+        // torrent kept that could have gone.
+        let remote = Source::parse("https://example.invalid/a.torrent").unwrap();
+        assert_eq!(session.hash_of(&remote).await, None);
+
         session.stop().await;
     }
 

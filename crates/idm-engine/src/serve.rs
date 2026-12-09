@@ -1755,32 +1755,46 @@ async fn torrent_session(
 /// DHT and given peer slots, on every launch, for ever. The claim is the
 /// info hash recorded on the job when its metadata arrived.
 ///
-/// Skipped entirely if any download in flight is torrent-shaped but has no
-/// hash recorded. That is what a database upgraded from before the column
-/// existed looks like, and sweeping then would forget the very torrent
-/// somebody is half way through -- costing a full re-hash of what is
-/// already on disk to tidy up a folder. One more launch of the old
-/// behaviour is much the cheaper mistake, and the hash is written the moment
-/// that download next gets its metadata.
+/// A row that has not recorded one yet is not simply skipped. Most never
+/// will on their own: the hash is written when a torrent's metadata arrives,
+/// so one somebody paused last week records nothing until they resume it,
+/// and a database upgraded from before the column has none at all. Waiting
+/// for them would mean the sweep never ran. So the address is asked
+/// instead -- a magnet carries its hash, and a `.torrent` on disk is the
+/// metadata -- which costs a file read and no network.
+///
+/// If even that fails to place a download in flight, the sweep stands down
+/// for this launch rather than guessing. Forgetting a torrent somebody is
+/// half way through costs a full re-hash of what is already on disk, and
+/// one more launch of the old behaviour is much the cheaper mistake.
 async fn sweep_old_torrents(inner: &Arc<Inner>, session: &idm_torrent::Torrents) {
     let Some(store) = inner.store.clone() else { return };
     let Ok(rows) = store.unfinished_jobs() else { return };
 
     let mut claimed = std::collections::HashSet::new();
     for row in &rows {
-        match &row.torrent_hash {
+        if let Some(hash) = &row.torrent_hash {
+            claimed.insert(hash.to_ascii_lowercase());
+            continue;
+        }
+        let Some(source) = idm_torrent::Source::parse(&row.url) else { continue };
+        match session.hash_of(&source).await {
             Some(hash) => {
                 claimed.insert(hash.to_ascii_lowercase());
+                // Worth keeping: the next sweep then costs nothing for this
+                // row, and the window has it too.
+                if let Err(error) = store.set_torrent_hash(row.id, &hash) {
+                    tracing::warn!(%error, "could not record which torrent a job is");
+                }
             }
-            None if idm_torrent::Source::parse(&row.url).is_some() => {
+            None => {
                 tracing::info!(
                     job = row.id,
-                    "not tidying old torrents yet: a download in flight has not recorded which \
-                     torrent it is"
+                    "not tidying old torrents yet: cannot tell which torrent a download in \
+                     flight is holding"
                 );
                 return;
             }
-            None => {}
         }
     }
 

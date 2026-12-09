@@ -53,6 +53,26 @@ impl Source {
         has_torrent_extension(address).then(|| Self::File(PathBuf::from(address)))
     }
 
+    /// The info hash this address names outright, if it names one.
+    ///
+    /// Only a magnet does, and only a v1 one: the forty hex characters after
+    /// `urn:btih:` *are* the hash, so a magnet can say which torrent it is
+    /// before a single peer has been spoken to. A base32 magnet names it too
+    /// but in another alphabet, and a `btmh` v2 magnet names a different
+    /// thing entirely; neither is worth decoding here, because the caller
+    /// has a cheap second route for anything this declines to answer.
+    ///
+    /// For a `.torrent` on disk the hash is a digest of part of the file, so
+    /// it takes reading the file -- see [`Torrents::hash_of`](crate::Torrents::hash_of),
+    /// which covers both.
+    pub fn declared_hash(&self) -> Option<String> {
+        match self {
+            Self::Magnet(address) => info_hash(address)
+                .filter(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())),
+            Self::Metadata(_) | Self::File(_) => None,
+        }
+    }
+
     /// Something to show in the list before the real name is known.
     ///
     /// A magnet's `dn=` is a hint from whoever wrote the link, not a fact
@@ -272,6 +292,44 @@ mod tests {
             Source::parse("https://releases.example.org/ubuntu.iso.torrent"),
             Some(Source::Metadata("https://releases.example.org/ubuntu.iso.torrent".into()))
         );
+    }
+
+    #[test]
+    fn a_magnet_says_which_torrent_it_is_without_being_asked() {
+        // What lets the startup sweep place a torrent somebody paused last
+        // week: the hash is in the link, so neither a swarm nor a file is
+        // needed to say which torrent that job is holding.
+        assert_eq!(Source::parse(&magnet("")).unwrap().declared_hash().as_deref(), Some(HASH));
+        assert_eq!(
+            Source::parse(&magnet("&dn=Some.Release")).unwrap().declared_hash().as_deref(),
+            Some(HASH)
+        );
+        // Upper case in, lower case out: that is the spelling the torrent
+        // engine files its own records under, and the two have to match for
+        // the sweep to mean anything at all.
+        let shouted = format!("magnet:?xt=urn:btih:{}", HASH.to_uppercase());
+        assert_eq!(Source::parse(&shouted).unwrap().declared_hash().as_deref(), Some(HASH));
+    }
+
+    #[test]
+    fn only_a_v1_hex_magnet_answers_outright() {
+        // Base32 names the same torrent in another alphabet, and a `btmh`
+        // v2 magnet names a different thing entirely. Both are still
+        // torrents -- `parse` takes them -- but neither can be compared
+        // against the engine's records without work not worth doing here,
+        // because the caller has a second, cheap route for anything this
+        // declines.
+        let base32 = "magnet:?xt=urn:btih:ZSPBOY7XELZD5GFCTXWN7LRUDOMNKMCW";
+        assert!(Source::parse(base32).is_some(), "still a torrent");
+        assert_eq!(Source::parse(base32).unwrap().declared_hash(), None);
+
+        let v2 = format!("magnet:?xt=urn:btmh:1220{HASH}{HASH}");
+        assert!(Source::parse(&v2).is_some());
+        assert_eq!(Source::parse(&v2).unwrap().declared_hash(), None);
+
+        // And neither of the two that are not magnets at all.
+        assert_eq!(Source::parse("https://x/a.torrent").unwrap().declared_hash(), None);
+        assert_eq!(Source::parse(r"D:\a.torrent").unwrap().declared_hash(), None);
     }
 
     #[test]
