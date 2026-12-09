@@ -1125,6 +1125,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_sweep_clears_a_backlog_rather_than_one_at_a_time() {
+        // Written after the first live run forgot exactly one torrent out
+        // of twenty-eight it should have taken. One is what a loop that
+        // stops at the first awkward torrent looks like, so this holds the
+        // whole batch: five in, one claimed, four gone, and the count
+        // reported has to be the count actually removed.
+        let dir = tempfile::tempdir().unwrap();
+        let session = Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap();
+
+        let mut hashes = Vec::new();
+        for n in 0..5 {
+            let file = torrent_of(dir.path(), &format!("Release.{n}"), "film.mkv", 20_000).await;
+            let source = Source::parse(file.to_str().unwrap()).unwrap();
+            hashes.push(session.inspect(&source).await.unwrap().info_hash);
+            session.add(&source, dir.path()).await.unwrap();
+        }
+
+        let claimed = std::collections::HashSet::from([hashes[2].clone()]);
+        assert_eq!(session.forget_unclaimed(&claimed).await.unwrap(), 4);
+        // And the one claimed is still the only one there.
+        let nothing = std::collections::HashSet::new();
+        assert_eq!(session.forget_unclaimed(&nothing).await.unwrap(), 1);
+        session.stop().await;
+    }
+
+    #[tokio::test]
     async fn forgetting_a_torrent_leaves_its_files_alone() {
         // The same promise cancelling makes, for the same reason: these are
         // somebody's files, often sitting finished in their downloads
