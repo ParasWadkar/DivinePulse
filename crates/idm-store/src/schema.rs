@@ -180,6 +180,25 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE jobs ADD COLUMN speed_limit INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE queues ADD COLUMN speed_limit INTEGER NOT NULL DEFAULT 0;
     "#,
+    // Which torrent in the torrent engine's own records belongs to this job,
+    // as the 40-character hex info hash. NULL for everything that is not a
+    // torrent, and for a torrent whose metadata never arrived.
+    //
+    // The torrent engine keeps its own resume folder and re-adds every
+    // torrent it finds there at startup, forever -- which meant a machine
+    // that had finished thirty torrents announced and opened peer slots for
+    // all thirty on every launch, spending exactly the connectivity the
+    // download in front of you wants. Nothing could be done about it,
+    // because nothing on this side could say which of those records
+    // belonged to which job. This column is that answer.
+    //
+    // Hex rather than the raw twenty bytes: STRICT tables take BLOB
+    // perfectly well, but a hash is read by people far more often than by
+    // code -- in a bug report, in a folder listing beside the engine's own
+    // files, which are named this way too.
+    r#"
+    ALTER TABLE jobs ADD COLUMN torrent_hash TEXT;
+    "#,
 ];
 
 pub const LATEST: u32 = MIGRATIONS.len() as u32;
@@ -278,6 +297,7 @@ mod tests {
                 "mirrors",
                 "torrent_files",
                 "speed_limit",
+                "torrent_hash",
             ] {
                 conn.execute(&format!("ALTER TABLE jobs DROP COLUMN {column}"), []).unwrap();
             }
@@ -314,6 +334,14 @@ mod tests {
         // Same reasoning: absent and "no mirrors" are the same thing here,
         // and neither is one blank address.
         assert!(job.mirrors.is_empty(), "an old row has no mirrors");
+        // And the v8 column. An old row genuinely cannot say which torrent
+        // it was -- nothing recorded it at the time, and guessing would be
+        // worse than admitting it. The engine reads the absence rather than
+        // ignoring it: a download still in flight that cannot name its
+        // torrent makes the startup sweep stand down for that launch, so an
+        // upgrade never forgets a half-finished torrent and costs somebody a
+        // full re-hash.
+        assert!(job.torrent_hash.is_none(), "an old row cannot name its torrent");
     }
 
     #[test]

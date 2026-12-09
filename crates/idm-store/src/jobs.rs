@@ -157,12 +157,20 @@ pub struct StoredJob {
     pub torrent_files: Option<String>,
     /// A cap on this download alone, in bytes per second; zero for none.
     pub speed_limit: i64,
+    /// Which torrent in the torrent engine's records this job is, as the
+    /// 40-character hex info hash.
+    ///
+    /// `None` for anything that is not a torrent, and for a torrent whose
+    /// metadata has not arrived yet -- a magnet knows its hash from the
+    /// start, but this is written when the rest of the metadata lands, so
+    /// one row and one write say the whole thing.
+    pub torrent_hash: Option<String>,
 }
 
 pub(crate) const COLUMNS: &str = "id, url, filename, output_dir, state, downloaded, total, error, category, \
                        referrer, user_agent, mime, queue_id, position, created_at_ms, \
                        updated_at_ms, finished_at_ms, needs_browser_auth, error_kind, \
-                       error_summary, mirrors, torrent_files, speed_limit";
+                       error_summary, mirrors, torrent_files, speed_limit, torrent_hash";
 
 /// Splits the stored form back into addresses.
 ///
@@ -212,6 +220,7 @@ pub(crate) fn read(row: &Row<'_>) -> rusqlite::Result<StoredJob> {
         mirrors: split_mirrors(row.get::<_, Option<String>>(20)?.as_deref()),
         torrent_files: row.get(21)?,
         speed_limit: row.get(22)?,
+        torrent_hash: row.get(23)?,
     })
 }
 
@@ -297,6 +306,21 @@ impl Store {
         self.conn().execute(
             "UPDATE jobs SET torrent_files = ?1 WHERE id = ?2",
             rusqlite::params![files, id],
+        )?;
+        Ok(())
+    }
+
+    /// Records which torrent in the torrent engine's own records this is.
+    ///
+    /// Written once, when the metadata arrives and the job learns its real
+    /// name. Its only reader is the sweep at startup that forgets torrents
+    /// no unfinished download claims -- without this the engine's resume
+    /// folder grows without limit and every torrent ever finished is
+    /// re-announced on every launch.
+    pub fn set_torrent_hash(&self, id: i64, hash: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE jobs SET torrent_hash = ?1 WHERE id = ?2",
+            rusqlite::params![hash, id],
         )?;
         Ok(())
     }
@@ -454,6 +478,20 @@ mod tests {
             total: Some(1 << 20),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_torrent_hash_round_trips_and_a_job_without_one_says_so() {
+        let store = Store::in_memory().unwrap();
+        let id = store.add_job(&a_job()).unwrap();
+        // Nothing claims a torrent until something says it does. The
+        // startup sweep forgets what no row claims, so a job that silently
+        // grew a hash it never had would make it forget the wrong thing.
+        assert!(store.job(id).unwrap().unwrap().torrent_hash.is_none());
+
+        let hash = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        store.set_torrent_hash(id, hash).unwrap();
+        assert_eq!(store.job(id).unwrap().unwrap().torrent_hash.as_deref(), Some(hash));
     }
 
     #[test]

@@ -135,6 +135,13 @@ pub struct Listing {
     /// name is a folder name with no extension at all, so neither of those
     /// answers the question.
     pub principal_file: Option<String>,
+    /// Which torrent this is, as the 40-character hex info hash.
+    ///
+    /// The name the torrent engine files its own resume data under, which
+    /// is why it is carried all the way out to the database: a job that
+    /// records this can be matched against what the engine restored at
+    /// startup, and everything else can be forgotten.
+    pub info_hash: String,
     /// The `.torrent`, as the swarm or the file supplied it.
     bytes: bytes::Bytes,
     /// Peers met while looking the metadata up, so the real start is warm.
@@ -148,6 +155,7 @@ impl std::fmt::Debug for Listing {
             .field("total", &self.total)
             .field("file_count", &self.file_count)
             .field("principal_file", &self.principal_file)
+            .field("info_hash", &self.info_hash)
             .finish_non_exhaustive()
     }
 }
@@ -347,6 +355,55 @@ impl Torrents {
         self.session.announce_port()
     }
 
+    /// Drops every torrent the engine restored that no job claims.
+    ///
+    /// librqbit keeps its own resume folder and re-adds everything in it the
+    /// moment a session starts. Nothing ever took anything out: cancelling a
+    /// download did, and stopping seeding only pauses, so a machine that had
+    /// finished thirty torrents announced all thirty to trackers and the
+    /// DHT, and gave all thirty peer slots, at every single launch --
+    /// spending on torrents finished days ago exactly the connectivity the
+    /// download in front of you wants. It also meant a restored job's
+    /// `inspect` was answered with "that torrent is already running", which
+    /// is treated as a passing fault and retried forever.
+    ///
+    /// `claimed` is the hashes of downloads still in flight, in the hex form
+    /// [`Listing::info_hash`] carries. Those keep their place and so keep
+    /// their verified pieces, which is the whole reason this is selective
+    /// rather than a wipe: forgetting a part-finished torrent would cost a
+    /// full re-hash of everything already on disk.
+    ///
+    /// Files are never touched -- `remove(false)` -- because a torrent in
+    /// that folder may well be seeding, or sitting complete in somebody's
+    /// downloads. This forgets bookkeeping, nothing else.
+    ///
+    /// Returns how many were forgotten, for the log.
+    pub async fn forget_unclaimed(
+        &self,
+        claimed: &std::collections::HashSet<String>,
+    ) -> Result<usize> {
+        // Collected before anything is removed: `with_torrents` holds a read
+        // lock on the very table `delete` writes to.
+        let strangers: Vec<_> = self.session.with_torrents(|torrents| {
+            torrents
+                .filter(|(_, torrent)| !claimed.contains(&torrent.info_hash().as_string()))
+                .map(|(id, _)| id)
+                .collect()
+        });
+
+        let mut forgotten = 0;
+        for id in strangers {
+            match self.session.delete(id.into(), false).await {
+                Ok(()) => forgotten += 1,
+                // One that will not go is not worth failing a download
+                // over. It costs what it has always cost, and the next
+                // start tries again.
+                Err(error) => tracing::warn!(%error, %id, "could not forget an old torrent"),
+            }
+        }
+        Ok(forgotten)
+    }
+
     /// A session that touches no network at all.
     ///
     /// For tests — here of `inspect`, in the engine of putting an idle
@@ -390,9 +447,14 @@ impl Torrents {
             .map_err(|error| TorrentError::Refused(error.to_string()))?;
 
         let AddTorrentResponse::ListOnly(listed) = response else {
-            // `list_only` was asked for, so anything else means librqbit
-            // already had this torrent and handed back the running one.
-            return Err(TorrentError::Refused("that torrent is already running".into()));
+            // Defensive, and nothing more. librqbit answers `list_only`
+            // from the metadata and returns before it ever looks at what
+            // the session is already holding, so a torrent it has open
+            // still lists here rather than being refused -- which is why
+            // this says what happened instead of guessing why. It used to
+            // claim the torrent was already running, which sounded
+            // plausible and was not reachable.
+            return Err(TorrentError::Refused("that torrent could not be read".into()));
         };
 
         // Numbered before anything is hidden, because the number is what
@@ -431,6 +493,7 @@ impl Torrents {
             total: listed.info.lengths().total_length(),
             file_count: files.len(),
             principal_file: principal,
+            info_hash: listed.info_hash.as_string(),
             files,
             bytes: listed.torrent_bytes,
             peers: listed.seen_peers,
@@ -954,7 +1017,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let path = dir.join("made.torrent");
+        // Named after its content, not a fixed "made.torrent": two calls in
+        // one directory used to overwrite each other, which quietly turned a
+        // test about two torrents into a test about one.
+        let path = dir.join(format!("{name}.torrent"));
         std::fs::write(&path, made.as_bytes().unwrap()).unwrap();
         path
     }
@@ -986,6 +1052,87 @@ mod tests {
             40_000,
             "and must leave them whole, not truncated"
         );
+        session.stop().await;
+    }
+
+    /// The sweep that stops the engine's resume folder growing without end.
+    ///
+    /// Two torrents in one session, one claimed and one not. The claimed one
+    /// has to survive: it stands for a download still in flight, and
+    /// forgetting it would throw away the verified pieces and cost a full
+    /// re-hash of what is already on disk. The other has to go, because
+    /// otherwise it is announced and given peer slots on every launch for
+    /// the rest of the machine's life.
+    #[tokio::test]
+    async fn only_torrents_nothing_claims_are_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep_file = torrent_of(dir.path(), "Keep.This", "film.mkv", 20_000).await;
+        let drop_file = torrent_of(dir.path(), "Finished.Long.Ago", "old.mkv", 20_000).await;
+
+        let session = Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap();
+        let keep = Source::parse(keep_file.to_str().unwrap()).unwrap();
+        let gone = Source::parse(drop_file.to_str().unwrap()).unwrap();
+
+        let kept_hash = session.inspect(&keep).await.unwrap().info_hash;
+        session.add(&keep, dir.path()).await.unwrap();
+        session.add(&gone, dir.path()).await.unwrap();
+
+        let claimed = std::collections::HashSet::from([kept_hash.clone()]);
+        assert_eq!(
+            session.forget_unclaimed(&claimed).await.unwrap(),
+            1,
+            "exactly the one nothing claims should go"
+        );
+
+        // That the *right* one survived, said by the only thing that can
+        // see inside the session: sweep again claiming nothing. If the
+        // claimed torrent is still held there is exactly one left to
+        // forget, and afterwards none.
+        let nothing = std::collections::HashSet::new();
+        assert_eq!(
+            session.forget_unclaimed(&nothing).await.unwrap(),
+            1,
+            "the claimed torrent should have been kept, and is now the only one left"
+        );
+        assert_eq!(session.forget_unclaimed(&nothing).await.unwrap(), 0);
+
+        session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_torrent_leaves_its_files_alone() {
+        // The same promise cancelling makes, for the same reason: these are
+        // somebody's files, often sitting finished in their downloads
+        // folder. This forgets bookkeeping and nothing else.
+        let dir = tempfile::tempdir().unwrap();
+        let torrent_file = torrent_of(dir.path(), "Finished.Long.Ago", "old.mkv", 20_000).await;
+        let film = dir.path().join("Finished.Long.Ago").join("old.mkv");
+
+        let session = Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap();
+        let source = Source::parse(torrent_file.to_str().unwrap()).unwrap();
+        session.add(&source, dir.path()).await.unwrap();
+
+        session.forget_unclaimed(&std::collections::HashSet::new()).await.unwrap();
+
+        assert!(film.exists(), "forgetting a torrent must not delete its files");
+        assert_eq!(std::fs::metadata(&film).unwrap().len(), 20_000);
+        session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_listing_says_which_torrent_it_is() {
+        // The hash is what ties a job in the database to a torrent in the
+        // engine's own records, so it has to be the same spelling on both
+        // sides: forty lowercase hex characters, as the engine names its
+        // own files.
+        let dir = tempfile::tempdir().unwrap();
+        let torrent_file = torrent_of(dir.path(), "Some.Release", "film.mkv", 20_000).await;
+        let session = Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap();
+        let source = Source::parse(torrent_file.to_str().unwrap()).unwrap();
+
+        let hash = session.inspect(&source).await.unwrap().info_hash;
+        assert_eq!(hash.len(), 40, "an info hash is twenty bytes in hex");
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         session.stop().await;
     }
 

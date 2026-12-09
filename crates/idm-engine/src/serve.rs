@@ -1741,8 +1741,54 @@ async fn torrent_session(
             .await
             .map(Arc::new)
             .map_err(Failure::from_transport)?;
+
+    sweep_old_torrents(inner, &session).await;
+
     *slot = Some(Arc::clone(&session));
     Ok(session)
+}
+
+/// Forgets torrents in the engine's resume folder that no download claims.
+///
+/// Starting a session re-adds everything librqbit ever wrote down, so
+/// without this every torrent ever finished is announced to trackers and the
+/// DHT and given peer slots, on every launch, for ever. The claim is the
+/// info hash recorded on the job when its metadata arrived.
+///
+/// Skipped entirely if any download in flight is torrent-shaped but has no
+/// hash recorded. That is what a database upgraded from before the column
+/// existed looks like, and sweeping then would forget the very torrent
+/// somebody is half way through -- costing a full re-hash of what is
+/// already on disk to tidy up a folder. One more launch of the old
+/// behaviour is much the cheaper mistake, and the hash is written the moment
+/// that download next gets its metadata.
+async fn sweep_old_torrents(inner: &Arc<Inner>, session: &idm_torrent::Torrents) {
+    let Some(store) = inner.store.clone() else { return };
+    let Ok(rows) = store.unfinished_jobs() else { return };
+
+    let mut claimed = std::collections::HashSet::new();
+    for row in &rows {
+        match &row.torrent_hash {
+            Some(hash) => {
+                claimed.insert(hash.to_ascii_lowercase());
+            }
+            None if idm_torrent::Source::parse(&row.url).is_some() => {
+                tracing::info!(
+                    job = row.id,
+                    "not tidying old torrents yet: a download in flight has not recorded which \
+                     torrent it is"
+                );
+                return;
+            }
+            None => {}
+        }
+    }
+
+    match session.forget_unclaimed(&claimed).await {
+        Ok(0) => {}
+        Ok(forgotten) => tracing::info!(forgotten, "forgot torrents no download claims"),
+        Err(error) => tracing::warn!(%error, "could not tidy the old torrents"),
+    }
 }
 
 /// How long an idle BitTorrent session lingers before it is put away.
@@ -1852,7 +1898,7 @@ async fn run_torrent(
                     .await
                     .map_err(Failure::from_transport)?,
             );
-            adopt_torrent_destination(inner, id, &listing.name, &output_dir).await;
+            adopt_torrent_destination(inner, id, &listing, &output_dir).await;
             inner.live_torrents.lock().await.insert(id, Arc::clone(&torrent));
             torrent
         }
@@ -2154,8 +2200,13 @@ fn base_of(dir: &Path) -> PathBuf {
 /// In the list and in the stored row. Without this the history would keep the
 /// placeholder -- an info hash -- for good, and Open folder would point at
 /// the folder the job was queued with rather than the one it was placed in.
-async fn adopt_torrent_destination(inner: &Arc<Inner>, id: JobId, name: &str, dir: &Path) {
-    let Some(name) = sanitise_filename(name) else { return };
+async fn adopt_torrent_destination(
+    inner: &Arc<Inner>,
+    id: JobId,
+    listing: &idm_torrent::Listing,
+    dir: &Path,
+) {
+    let Some(name) = sanitise_filename(&listing.name) else { return };
     let dir = dir.display().to_string();
 
     if let Some(record) = inner.jobs.lock().await.get_mut(&id) {
@@ -2163,10 +2214,19 @@ async fn adopt_torrent_destination(inner: &Arc<Inner>, id: JobId, name: &str, di
         record.status.output_dir = dir.clone();
     }
 
-    if let Some((store, row)) = row_of(inner, id).await
-        && let Err(error) = store.set_job_destination(row, &name, &dir)
-    {
-        tracing::warn!(%error, "could not record where a torrent went");
+    if let Some((store, row)) = row_of(inner, id).await {
+        if let Err(error) = store.set_job_destination(row, &name, &dir) {
+            tracing::warn!(%error, "could not record where a torrent went");
+        }
+        // Written in the same breath as the name, because this is the same
+        // moment: the metadata has arrived, so both are known at once and
+        // neither is known before. It is what lets the startup sweep tell
+        // the torrents still wanted from the ones nothing points at any
+        // more; a job that never records one simply claims nothing, and
+        // the worst that costs is one torrent re-added.
+        if let Err(error) = store.set_torrent_hash(row, &listing.info_hash) {
+            tracing::warn!(%error, "could not record which torrent a job is");
+        }
     }
 }
 
