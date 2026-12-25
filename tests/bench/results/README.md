@@ -490,3 +490,37 @@ the all-tools tables, five for the us-against-curl re-check.
   roughly halved. The rest of the distance is the price of crash-safe
   resume -- a journal, three syncs and per-block checksums -- which curl
   does not buy, and the three it costs now are each load-bearing.
+
+## Torrents, against qBittorrent 5.2.3 (2026-12-25)
+
+The official Debian 13.8.0 netinst image (794.8 MB), from the same magnet link,
+into empty folders, 90 seconds at a time, taking turns at going first. Both on
+their default settings. The line itself measured 1.16-1.21 MB/s between rounds,
+over HTTPS, so there was very little room above either of them.
+
+| 90 s, MB on disk | round 1 | round 2 | round 3 | median |
+|---|---|---|---|---|
+| DivinePulse 0.6.2 | 71.3 | 80.2 | 77.6 | **77.6** |
+| qBittorrent 5.2.3 | 90.0 | 74.7 | 91.0 | **90.0** |
+
+- **qBittorrent is ahead by about 16%**, winning two rounds of three. First
+  bytes came at 4-6 s for both.
+- **The difference is bytes thrown away, not bytes fetched.** Both used the line
+  nearly fully (93-102 MB received here, 94-109 there), but less of ours was
+  kept. When a peer is slow, librqbit gives its piece to a faster one and asks
+  for all of it again; on a line that is already full, that is paid for twice.
+  The rest is pieces still incomplete when the clock stopped.
+- **Asking for less at a time did not clearly help.** Request windows of 128 (the
+  default), 32 and 8, three 75 s runs each: medians 63.2, 71.6 and 70.8 MB, but
+  single runs of 32 went from 55.6 to 74.7. The spread is as large as the
+  effect, and a small window would cap each peer on a fast line, so the default
+  stays.
+- Three rounds on one slow line is a small sample. It says nothing about a fast
+  one.
+
+The same magnet left to finish took 22.5 minutes on that line, was killed at
+279 MB and carried on from 276, and matched Debian's published SHA-256. The
+whole machine received 1,230 MB in that time for the 795 kept. Some of that was
+other programs, but over one quiet minute 1.11 MB/s came in and 0.92 was kept,
+so roughly a sixth goes to waste even at the best of times. That is where the
+gap is, and where to look next.

@@ -4,8 +4,8 @@ A download manager for Windows. It splits a file across many connections at
 once, keeps a journal so an interrupted download carries on rather than
 starting over, and hands downloads over from your browser.
 
-It is a personal project, shared with friends. There is no telemetry, no
-account, and nothing phones home.
+It is a personal project, shared with friends. There is no telemetry and no
+account. The one thing it asks for by itself is GitHub's list of new versions.
 
 ---
 
@@ -18,6 +18,14 @@ account, and nothing phones home.
 3. When it finishes, DivinePulse starts and sits in the system tray.
 
 To uninstall, use Add or Remove Programs like anything else.
+
+**Updating.** From 0.7.0 on, DivinePulse asks GitHub once a day whether a newer
+version has been published, downloads it, and checks it is exactly the file
+GitHub lists. When it is ready a bar at the top of the window says so, and
+**Update now** closes the app, updates it and opens it again. Nothing is
+installed until you press that. **Settings → Updates** has a button to look
+straight away, and a switch to be told about new versions without having them
+downloaded.
 
 ## Setting up the browser extension
 
