@@ -197,9 +197,11 @@ Live questions, not finished work. None has been withdrawn.
   parallelise — and the diagnostic questions were never answered. 1.1 MB/s is about
   9 Mbps, so the gap is real and unexplained. The benchmark harness built later
   (`tests/bench/`) can shape a server deliberately and would settle it.
-- **The GitHub repo is private**, so the manual's download link does not work for
-  anyone else. Three options were offered — invite collaborators, make it public,
-  host the installer elsewhere — and none was chosen.
+- ~~The GitHub repo is private, so the manual's download link does not work for
+  anyone else.~~ **Settled.** The repository is public, and renamed to
+  `DivinePulse`. What replaced that problem is a smaller one: the public repository
+  is a long way behind this checkout, and the only release on it is the original
+  `v0.1.0`, so the manual's download link hands somebody a build from October.
 - **The extensions do not stay installed.** Chrome disables unpacked extensions
   with a bubble on every start; Firefox removes temporary add-ons on every close.
   The fixes are the Chrome Web Store (**one-off $5**, published Unlisted, covers
@@ -214,7 +216,7 @@ Live questions, not finished work. None has been withdrawn.
 
 | | |
 |---|---|
-| Repository | `https://github.com/ParasWadkar/Divine-IDM` (private) |
+| Repository | `https://github.com/ParasWadkar/DivinePulse` — **public**. Renamed from `Divine-IDM`, which still redirects; a clone from the old URL keeps working but should be repointed. |
 | Manual | `https://claude.ai/artifact/A8vsf8rmRWQmWJbssEK3jB` — private; sharing is from the page's own menu |
 | Benchmarks | `tests/bench/results/README.md`, with the exact commands that produced each number |
 | App state | `%LOCALAPPDATA%\DivineIDM` — `state.sqlite3`, `settings.json`, `endpoint.json`, `torrents/`, `dht.json` |
