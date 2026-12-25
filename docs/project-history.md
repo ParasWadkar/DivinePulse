@@ -60,7 +60,7 @@ were finished together.
 
 ### What 0.4.0 got wrong
 
-Recorded because both were published.
+Recorded because all of it was published.
 
 - **A port that was already taken stopped every torrent.** 0.4.0 moved from any
   free port to 51413 and had nothing to fall back on, so with another BitTorrent
@@ -70,6 +70,9 @@ Recorded because both were published.
   opened, which says nothing about whether a router lets anyone in. It was in the
   window, the README and the release notes. The window now says *listening*, and
   says peers are getting through only once one from outside the network has.
+- **It carried old helpers.** The installer was made with `cargo tauri build`
+  rather than `make-installer.ps1`, so the command line tool inside it was 0.2.2
+  and the browser connector was from Nov 3. The bundler now builds both itself.
 
 ---
 
@@ -227,7 +230,7 @@ Live questions, not finished work. None has been withdrawn.
   9 Mbps, so the gap is real and unexplained. The benchmark harness built later
   (`tests/bench/`) can shape a server deliberately and would settle it.
 - **0.6.0 is not published.** The newest release on GitHub is `v0.4.0`, with its
-  installer, and it carries both of the faults described under *What 0.4.0 got
+  installer, and it carries the faults described under *What 0.4.0 got
   wrong*. Releasing is a decision, not a gap to close quietly.
 - **Whether 0.4.0 made real torrents faster was never measured.** The plan asked
   for a run against qBittorrent on the same torrent, and `tests/bench/` only

@@ -4,11 +4,13 @@
 # script rather than a line in the README. `cargo tauri build` bundles
 # whatever is sitting in target/release at the moment it runs: it builds the
 # app binary itself, but the CLI, the native messaging host and the built
-# extension are resources it only copies. Run it on its own and it will
-# happily ship last week's idm.exe, or fail on a target/release that was
-# never populated -- and a stale native messaging host is the kind of bug
-# that surfaces as "downloads sometimes go to the browser instead", weeks
-# later, on someone else's PC.
+# extension are resources it only copies. A stale native messaging host is
+# the kind of bug that surfaces as "downloads sometimes go to the browser
+# instead", weeks later, on someone else's PC.
+#
+# It happened anyway. 0.4.0 was bundled without this script and shipped
+# idm.exe from 0.2.2, so tauri.conf.json now builds those two itself however
+# the bundler is started. The extension is still only built here.
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot

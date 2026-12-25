@@ -4,7 +4,8 @@
   "version": "0.6.0",
   "identifier": "local.divine.pulse",
   "build": {
-    "frontendDist": "../ui"
+    "frontendDist": "../ui",
+    "beforeBuildCommand": "cargo build --release -p idm-cli -p idm-host"
   },
   "app": {
     "windows": [
