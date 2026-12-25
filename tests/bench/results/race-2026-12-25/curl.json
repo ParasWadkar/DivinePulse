@@ -1,0 +1,224 @@
+{
+ "measuredAt": "2026-12-25T14:03:32.806Z",
+ "sizeBytes": 67108864,
+ "rounds": 1,
+ "scenes": {
+  "capped": {
+   "about": "each connection held to 4 MB/s, 30 ms away",
+   "shaping": {
+    "bps": 4000000,
+    "rtt": 30
+   },
+   "tools": {
+    "curl": {
+     "name": "One connection (curl, like a browser)",
+     "asked": [
+      16.8615193
+     ],
+     "seconds": [
+      16.838
+     ],
+     "requests": [
+      1
+     ],
+     "peak": [
+      1
+     ],
+     "refused": [
+      0
+     ],
+     "sent": [
+      1
+     ],
+     "trouble": []
+    }
+   }
+  },
+  "shared": {
+   "about": "16 MB/s for all connections together, 30 ms away",
+   "shaping": {
+    "total": 16000000,
+    "rtt": 30
+   },
+   "tools": {
+    "curl": {
+     "name": "One connection (curl, like a browser)",
+     "asked": [
+      4.1985131
+     ],
+     "seconds": [
+      4.175
+     ],
+     "requests": [
+      1
+     ],
+     "peak": [
+      1
+     ],
+     "refused": [
+      0
+     ],
+     "sent": [
+      1
+     ],
+     "trouble": []
+    }
+   }
+  },
+  "far": {
+   "about": "each connection held to 4 MB/s, 250 ms away",
+   "shaping": {
+    "bps": 4000000,
+    "rtt": 250
+   },
+   "tools": {
+    "curl": {
+     "name": "One connection (curl, like a browser)",
+     "asked": [
+      17.065849999999998
+     ],
+     "seconds": [
+      17.05
+     ],
+     "requests": [
+      1
+     ],
+     "peak": [
+      1
+     ],
+     "refused": [
+      0
+     ],
+     "sent": [
+      1
+     ],
+     "trouble": []
+    }
+   }
+  },
+  "uneven": {
+   "about": "one connection in four runs at a tenth of the speed",
+   "shaping": {
+    "bps": 4000000,
+    "rtt": 30,
+    "trouble": "uneven"
+   },
+   "tools": {
+    "curl": {
+     "name": "One connection (curl, like a browser)",
+     "asked": [
+      16.855853000000003
+     ],
+     "seconds": [
+      16.834
+     ],
+     "requests": [
+      1
+     ],
+     "peak": [
+      1
+     ],
+     "refused": [
+      0
+     ],
+     "sent": [
+      1
+     ],
+     "trouble": []
+    }
+   }
+  },
+  "stall": {
+   "about": "one connection in four goes silent after a second",
+   "shaping": {
+    "bps": 4000000,
+    "rtt": 30,
+    "trouble": "stall"
+   },
+   "tools": {
+    "curl": {
+     "name": "One connection (curl, like a browser)",
+     "asked": [
+      16.852823000000004
+     ],
+     "seconds": [
+      16.83
+     ],
+     "requests": [
+      1
+     ],
+     "peak": [
+      1
+     ],
+     "refused": [
+      0
+     ],
+     "sent": [
+      1
+     ],
+     "trouble": []
+    }
+   }
+  },
+  "limit": {
+   "about": "the server refuses more than 4 connections",
+   "shaping": {
+    "bps": 4000000,
+    "rtt": 30,
+    "limit": 4
+   },
+   "tools": {
+    "curl": {
+     "name": "One connection (curl, like a browser)",
+     "asked": [
+      16.856906699999993
+     ],
+     "seconds": [
+      16.839
+     ],
+     "requests": [
+      1
+     ],
+     "peak": [
+      1
+     ],
+     "refused": [
+      0
+     ],
+     "sent": [
+      1
+     ],
+     "trouble": []
+    }
+   }
+  },
+  "open": {
+   "about": "no limits, same machine",
+   "shaping": {},
+   "tools": {
+    "curl": {
+     "name": "One connection (curl, like a browser)",
+     "asked": [
+      0.109869200000001
+     ],
+     "seconds": [
+      0.094
+     ],
+     "requests": [
+      1
+     ],
+     "peak": [
+      1
+     ],
+     "refused": [
+      0
+     ],
+     "sent": [
+      1
+     ],
+     "trouble": []
+    }
+   }
+  }
+ }
+}

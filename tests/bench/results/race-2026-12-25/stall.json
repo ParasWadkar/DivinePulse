@@ -1,0 +1,264 @@
+{
+ "measuredAt": "2026-12-25T14:02:01.499Z",
+ "sizeBytes": 67108864,
+ "rounds": 2,
+ "scenes": {
+  "stall": {
+   "about": "one connection in four goes silent after a second",
+   "shaping": {
+    "bps": 4000000,
+    "rtt": 30,
+    "trouble": "stall"
+   },
+   "tools": {
+    "divine": {
+     "name": "DivinePulse (command line)",
+     "asked": [],
+     "seconds": [],
+     "requests": [],
+     "peak": [],
+     "refused": [],
+     "sent": [],
+     "trouble": [
+      "TIMEOUT",
+      "TIMEOUT"
+     ]
+    },
+    "divine-app": {
+     "name": "DivinePulse (app engine)",
+     "asked": [
+      35.9315177,
+      38.48501649999997
+     ],
+     "seconds": [
+      35.901,
+      38.469
+     ],
+     "requests": [
+      26,
+      26
+     ],
+     "peak": [
+      16,
+      16
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1.0023674070835114,
+      1.0053523629903793
+     ],
+     "trouble": []
+    },
+    "surge": {
+     "name": "Surge",
+     "asked": [
+      6.834751399999994,
+      6.842242000000027
+     ],
+     "seconds": [
+      6.804,
+      6.819
+     ],
+     "requests": [
+      14,
+      14
+     ],
+     "peak": [
+      8,
+      8
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1.0000000298023224,
+      1.0000000298023224
+     ],
+     "trouble": []
+    },
+    "gopeed": {
+     "name": "Gopeed",
+     "asked": [
+      17.32678,
+      17.311442299999996
+     ],
+     "seconds": [
+      17.315,
+      17.297
+     ],
+     "requests": [
+      21,
+      21
+     ],
+     "peak": [
+      16,
+      16
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1.0051532983779907,
+      1.0069742500782013
+     ],
+     "trouble": []
+    },
+    "abdm": {
+     "name": "AB Download Manager",
+     "asked": [
+      13.24788470000001,
+      13.247469900000025
+     ],
+     "seconds": [
+      12.339,
+      12.327
+     ],
+     "requests": [
+      18,
+      17
+     ],
+     "peak": [
+      8,
+      8
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1.005839228630066,
+      1.0000038146972656
+     ],
+     "trouble": []
+    },
+    "fdm": {
+     "name": "Free Download Manager",
+     "asked": [],
+     "seconds": [],
+     "requests": [],
+     "peak": [],
+     "refused": [],
+     "sent": [],
+     "trouble": [
+      "TIMEOUT",
+      "TIMEOUT"
+     ]
+    },
+    "neat": {
+     "name": "Neat Download Manager",
+     "asked": [],
+     "seconds": [
+      20.075,
+      20.107
+     ],
+     "requests": [
+      27,
+      29
+     ],
+     "peak": [
+      8,
+      8
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1.0105378776788712,
+      1.012991651892662
+     ],
+     "trouble": []
+    },
+    "ghost": {
+     "name": "Ghost Downloader",
+     "asked": [
+      36.63433860000002,
+      36.63342180000001
+     ],
+     "seconds": [
+      36.433,
+      36.436
+     ],
+     "requests": [
+      23,
+      23
+     ],
+     "peak": [
+      8,
+      8
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1.007748305797577,
+      1.0094660371541977
+     ],
+     "trouble": []
+    },
+    "aria2": {
+     "name": "aria2",
+     "asked": [
+      17.810145799999997,
+      17.753120299999953
+     ],
+     "seconds": [
+      16.833,
+      16.845
+     ],
+     "requests": [
+      1,
+      1
+     ],
+     "peak": [
+      1,
+      1
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1,
+      1
+     ],
+     "trouble": []
+    },
+    "aria2-16": {
+     "name": "aria2 (tuned: -x16 -s16 -k1M)",
+     "asked": [
+      41.960175399999976,
+      42.276618199999966
+     ],
+     "seconds": [
+      41.055,
+      41.038
+     ],
+     "requests": [
+      21,
+      21
+     ],
+     "peak": [
+      17,
+      17
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1.004217118024826,
+      1.0040825754404068
+     ],
+     "trouble": []
+    }
+   }
+  }
+ }
+}

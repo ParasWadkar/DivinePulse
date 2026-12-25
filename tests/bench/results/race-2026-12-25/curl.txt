@@ -1,0 +1,21 @@
+
+capped: each connection held to 4 MB/s, 30 ms away
+  One connection (curl, like a browser)  16.84 s     4.0 MB/s  (16.84-16.84)  asked 16.86  1 requests, 1 at once, sent 100%
+
+shared: 16 MB/s for all connections together, 30 ms away
+  One connection (curl, like a browser)   4.17 s    16.1 MB/s  (4.17-4.17)  asked 4.20  1 requests, 1 at once, sent 100%
+
+far: each connection held to 4 MB/s, 250 ms away
+  One connection (curl, like a browser)  17.05 s     3.9 MB/s  (17.05-17.05)  asked 17.07  1 requests, 1 at once, sent 100%
+
+uneven: one connection in four runs at a tenth of the speed
+  One connection (curl, like a browser)  16.83 s     4.0 MB/s  (16.83-16.83)  asked 16.86  1 requests, 1 at once, sent 100%
+
+stall: one connection in four goes silent after a second
+  One connection (curl, like a browser)  16.83 s     4.0 MB/s  (16.83-16.83)  asked 16.85  1 requests, 1 at once, sent 100%
+
+limit: the server refuses more than 4 connections
+  One connection (curl, like a browser)  16.84 s     4.0 MB/s  (16.84-16.84)  asked 16.86  1 requests, 1 at once, sent 100%
+
+open: no limits, same machine
+  One connection (curl, like a browser)   0.09 s   713.9 MB/s  (0.09-0.09)  asked 0.11  1 requests, 1 at once, sent 100%

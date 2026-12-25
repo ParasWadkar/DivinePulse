@@ -1,0 +1,125 @@
+# Why some download managers beat us, and what to change
+
+Companion to [speed-report.md](speed-report.md). The rivals' behaviour comes from
+reading their published source, except for FDM and Neat, which are closed: for
+those there are only the measurements. Line numbers are for 0.7.0.
+
+## What to change, in order
+
+| # | Change | Before | Trial | Size |
+|---|---|---|---|---|
+| 1 | Give up on a silent connection after 3 s | 38.5 s, or never | 4.2 s | small |
+| 2 | Keep the connections a server allows when it refuses more | 21.2 s | 4.7 s | small |
+| 3 | Take work from slow connections, by their speed and not by fixed sizes | 10.6 s | 3.2 s | medium |
+| 4 | Use the first request to fetch data | not tried | about one round trip per download | medium |
+| 5 | Settle on fewer connections sooner when they share one limit | not tried | at most about 5% | medium |
+| 6 | Waste less on slow torrent peers | not tried | up to about 16% | large |
+
+The first three are where the big losses are. Their trial code is saved as
+[`trial-fixes.patch`](../tests/bench/results/race-2026-12-25/trial-fixes.patch).
+It is for measuring only: no tests, and switches that must not ship.
+
+## 1. Silent connections
+
+**What we do.** Nothing in the read loop (`crates/idm-net/src/fetch.rs`) limits
+how long we wait for the next bytes. The app is rescued by a watchdog,
+`STALL_AFTER` (`crates/idm-engine/src/serve.rs:1542`), but it waits 30 s and acts
+only when the *whole* download is quiet. The command line has no watchdog and
+hangs. Even with every byte in hand, we wait for the stragglers
+(`crates/idm-net/src/download.rs:1593`).
+
+**What the others do.**
+
+- Surge, the fastest here, checks every second and reassigns work after 3 s of
+  silence.
+- AB DM gives up after 5 s, Gopeed after 15 s, Ghost after 30 s, aria2 after 60 s.
+  The finishing order follows those numbers closely.
+- Users report this in the wild: IDM has [a help page on
+  it](https://idm.internetdownloadmanager.com/register/new_faq/problems4.html),
+  and [axel](https://github.com/axel-download-accelerator/axel/issues/391) and
+  [SABnzbd](https://forums.sabnzbd.org/viewtopic.php?p=114173) have the same
+  complaint.
+
+**Change.** Time out after 3 s without data, hand the rest of that piece to
+another connection, and drop stragglers once the file is complete. The real
+version must also cover waiting for the reply headers, which the trial does not,
+and must not punish a line that is slow or paused as a whole.
+
+## 2. Servers that refuse extra connections
+
+**What we do.** Each refusal pauses the whole scheduler for half a second
+(`crates/idm-net/src/download.rs:1442`) and lowers the connection limit again
+(`ConnController::observe`, `crates/idm-core/src/sched/conn.rs`). Opening 16
+connections to a server that allows 4 brings 12 refusals at once. We treat them
+as 12 separate warnings and fall to a single connection for 30 s.
+
+**What the others do.**
+
+- Surge backs off once per burst and obeys the server's `Retry-After`.
+- XDM treats a refusal as "one connection too many": that piece waits, the rest
+  carry on.
+- Gopeed retries each refused connection by itself, waiting longer each time.
+
+**This is common.** Real servers have refused at [more than five
+connections](https://learn.microsoft.com/en-us/answers/questions/608792/how-detect-the-server-supported-connection-count.html)
+and at [the fourth](https://trac.osgeo.org/osgeo/ticket/216). nginx has a
+[connection limit](https://docs.nginx.com/nginx/admin-guide/security-controls/controlling-access-proxied-http/)
+built in, and the server can say when to come back with
+[Retry-After](https://developer.mozilla.org/docs/Web/HTTP/Headers/Retry-After).
+
+**Change.** Treat one burst as one event, keep the number of connections the
+server accepted, honour `Retry-After`, and never pause the scheduler. The trial
+is still 8% behind Neat and made 44 requests to Neat's 13, so it asks again too
+often. Honouring `Retry-After` should help with that.
+
+## 3. Slow connections
+
+**What we do.** We can already move work from a slow connection to a fast one,
+but the limits are fixed sizes (`crates/idm-core/src/sched/steal.rs:137`): at
+least 8 or 16 MiB must be left, halves of at least 4 MiB, a gain of at least 2 s.
+Pieces of a 64 MiB file are 4 MiB, so it could never happen, and in every run it
+happened zero times.
+
+**What the others do.**
+
+- IDM describes the classic method: a new connection [takes half of the largest
+  piece left](https://www.internetdownloadmanager.com/support/segmentation.html).
+- AB DM does this down to about 1 MiB, Gopeed to 512 KiB, XDM to 256 KiB.
+- Ghost splits whichever piece would finish last, and takes a whole piece from a
+  connection four times slower than the rest.
+- XDM races a small last piece on two connections and keeps the winner. Google
+  describes the same idea for slow servers in [The Tail at
+  Scale](https://research.google/pubs/pub40801/), for [only a few per cent more
+  load](https://blog.acolyer.org/2015/01/15/the-tail-at-scale/).
+
+**What the trial taught us.** Copying that directly makes us *worse* elsewhere.
+On a shared limit the first version sent 134% of the file and took 5.7 s instead
+of 4.4 s: there, a connection is slow only because the others are fast. Five
+attempts to spot that case failed. The rule that worked: **help only when the
+total speed has dropped.** With it, the shared limit is unharmed and the slow
+connection scene falls to 3.2 s for 6% extra data.
+
+**Change.** Judge a connection against its neighbours and the round-trip time,
+act only when total speed falls, and race the last small piece.
+
+## 4. Smaller gains
+
+- **The first request.** We ask for one byte to learn about the file
+  (`PROBE_BYTES`, `crates/idm-net/src/download.rs:69`), then start. Ghost and
+  Gopeed use that reply as their first piece. It saves about one round trip,
+  which matters most for small files far away.
+- **Number of connections.** More is not always faster: published studies find [a
+  best number for each
+  path](https://arxiv.org/pdf/1707.05730), and tune it [while the transfer
+  runs](https://arxiv.org/pdf/1708.03053). We find it too, but late, and cut
+  connections on the way cost up to 5% extra data on a shared limit.
+- **Torrents.** The gap to qBittorrent is data fetched twice when a peer is slow.
+  That lives inside librqbit, so it is a separate and larger piece of work.
+
+## Before calling it the fastest
+
+1. Build changes 1 to 3 properly, with a test for each, and run this race again.
+2. Add larger files (256 MiB and up) and many small ones.
+3. Run against real servers on a fast line.
+4. Test IDM itself, if a copy may be installed. Until then we can claim to beat
+   the programs in the report, not every download manager.

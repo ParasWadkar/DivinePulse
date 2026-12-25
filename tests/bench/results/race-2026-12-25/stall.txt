@@ -1,0 +1,12 @@
+
+stall: one connection in four goes silent after a second
+  Surge                                   6.82 s     9.8 MB/s  (6.80-6.82)  asked 6.84  14 requests, 8 at once, sent 100%
+  AB Download Manager                    12.34 s     5.4 MB/s  (12.33-12.34)  asked 13.25  18 requests, 8 at once, sent 101%
+  aria2                                  16.84 s     4.0 MB/s  (16.83-16.84)  asked 17.81  1 requests, 1 at once, sent 100%
+  Gopeed                                 17.32 s     3.9 MB/s  (17.30-17.32)  asked 17.33  21 requests, 16 at once, sent 101%
+  Neat Download Manager                  20.11 s     3.3 MB/s  (20.07-20.11)  asked    -  29 requests, 8 at once, sent 101%
+  Ghost Downloader                       36.44 s     1.8 MB/s  (36.43-36.44)  asked 36.63  23 requests, 8 at once, sent 101%
+  DivinePulse (app engine)               38.47 s     1.7 MB/s  (35.90-38.47)  asked 38.49  26 requests, 16 at once, sent 101%
+  aria2 (tuned: -x16 -s16 -k1M)          41.05 s     1.6 MB/s  (41.04-41.05)  asked 42.28  21 requests, 17 at once, sent 100%
+  DivinePulse (command line)               never finished  FAILED 2: TIMEOUT
+  Free Download Manager                    never finished  FAILED 2: TIMEOUT

@@ -1,0 +1,72 @@
+
+capped: each connection held to 4 MB/s, 30 ms away
+  DivinePulse (app engine)                1.21 s    55.5 MB/s  (1.20-1.38)  asked 1.21  17 requests, 16 at once, sent 100%
+  DivinePulse (command line)              1.24 s    54.3 MB/s  (1.21-1.37)  asked 1.26  17 requests, 16 at once, sent 100%
+  Gopeed                                  1.27 s    52.8 MB/s  (1.27-1.29)  asked 1.29  17 requests, 16 at once, sent 101%
+  aria2 (tuned: -x16 -s16 -k1M)           1.27 s    52.8 MB/s  (1.26-1.28)  asked 2.26  16 requests, 16 at once, sent 100%
+  Free Download Manager                   2.07 s    32.5 MB/s  (2.06-2.08)  asked    -  25 requests, 15 at once, sent 113%
+  AB Download Manager                     2.21 s    30.4 MB/s  (2.21-2.21)  asked 3.13  9 requests, 8 at once, sent 100%
+  Neat Download Manager                   2.28 s    29.5 MB/s  (2.27-2.30)  asked    -  11 requests, 8 at once, sent 100%
+  Ghost Downloader                        2.33 s    28.9 MB/s  (2.31-2.34)  asked 2.55  9 requests, 8 at once, sent 100%
+  Surge                                   2.56 s    26.2 MB/s  (2.30-2.56)  asked 2.59  10 requests, 8 at once, sent 100%
+  aria2                                  16.89 s     4.0 MB/s  (16.88-16.90)  asked 17.85  1 requests, 1 at once, sent 100%
+
+shared: 16 MB/s for all connections together, 30 ms away
+  aria2                                   4.20 s    16.0 MB/s  (4.19-4.20)  asked 5.15  1 requests, 1 at once, sent 100%
+  aria2 (tuned: -x16 -s16 -k1M)           4.37 s    15.3 MB/s  (4.37-4.41)  asked 5.28  42 requests, 16 at once, sent 104%
+  Neat Download Manager                   4.40 s    15.3 MB/s  (4.38-4.44)  asked    -  52 requests, 8 at once, sent 106%
+  Ghost Downloader                        4.41 s    15.2 MB/s  (4.39-4.43)  asked 4.61  22 requests, 8 at once, sent 103%
+  DivinePulse (app engine)                4.42 s    15.2 MB/s  (4.40-4.43)  asked 4.43  19 requests, 16 at once, sent 105%
+  DivinePulse (command line)              4.43 s    15.1 MB/s  (4.42-4.44)  asked 4.45  19 requests, 16 at once, sent 105%
+  Gopeed                                  4.46 s    15.0 MB/s  (4.42-4.50)  asked 4.47  46 requests, 17 at once, sent 106%
+  Surge                                   4.56 s    14.7 MB/s  (4.55-4.57)  asked 4.59  19 requests, 8 at once, sent 102%
+  Free Download Manager                   4.62 s    14.5 MB/s  (4.43-4.62)  asked    -  60 requests, 15 at once, sent 111%
+  AB Download Manager                     4.70 s    14.3 MB/s  (4.66-4.72)  asked 5.63  23 requests, 9 at once, sent 112%
+
+far: each connection held to 4 MB/s, 250 ms away
+  DivinePulse (command line)              1.63 s    41.1 MB/s  (1.63-1.66)  asked 1.65  17 requests, 16 at once, sent 100%
+  DivinePulse (app engine)                1.63 s    41.1 MB/s  (1.63-1.64)  asked 1.63  17 requests, 16 at once, sent 100%
+  aria2 (tuned: -x16 -s16 -k1M)           1.71 s    39.3 MB/s  (1.71-1.73)  asked 2.65  17 requests, 16 at once, sent 100%
+  Gopeed                                  2.37 s    28.3 MB/s  (2.37-2.41)  asked 2.39  17 requests, 16 at once, sent 102%
+  AB Download Manager                     2.64 s    25.4 MB/s  (2.64-2.64)  asked 3.58  9 requests, 8 at once, sent 100%
+  Neat Download Manager                   2.92 s    23.0 MB/s  (2.92-3.17)  asked    -  23 requests, 8 at once, sent 100%
+  Ghost Downloader                        2.98 s    22.5 MB/s  (2.97-3.03)  asked 3.19  10 requests, 8 at once, sent 100%
+  Surge                                   3.02 s    22.2 MB/s  (3.02-3.03)  asked 3.05  10 requests, 8 at once, sent 100%
+  Free Download Manager                   3.71 s    18.1 MB/s  (3.65-3.87)  asked    -  13 requests, 10 at once, sent 102%
+  aria2                                  17.12 s     3.9 MB/s  (17.09-17.15)  asked 18.08  1 requests, 1 at once, sent 100%
+
+uneven: one connection in four runs at a tenth of the speed
+  Free Download Manager                   2.97 s    22.6 MB/s  (2.97-3.30)  asked    -  45 requests, 15 at once, sent 107%
+  aria2 (tuned: -x16 -s16 -k1M)           3.95 s    17.0 MB/s  (3.94-3.95)  asked 4.88  28 requests, 16 at once, sent 100%
+  Neat Download Manager                   4.06 s    16.5 MB/s  (4.05-4.06)  asked    -  59 requests, 8 at once, sent 101%
+  Ghost Downloader                        4.08 s    16.5 MB/s  (4.07-4.13)  asked 4.28  22 requests, 8 at once, sent 101%
+  Gopeed                                  6.14 s    10.9 MB/s  (6.13-6.15)  asked 6.16  26 requests, 17 at once, sent 101%
+  AB Download Manager                     6.93 s     9.7 MB/s  (6.84-7.43)  asked 7.84  17 requests, 8 at once, sent 101%
+  DivinePulse (command line)             10.62 s     6.3 MB/s  (10.62-10.62)  asked 10.64  17 requests, 16 at once, sent 100%
+  DivinePulse (app engine)               10.63 s     6.3 MB/s  (10.62-10.63)  asked 10.63  17 requests, 16 at once, sent 100%
+  Surge                                  12.32 s     5.4 MB/s  (12.32-12.32)  asked 12.35  13 requests, 8 at once, sent 100%
+  aria2                                  16.88 s     4.0 MB/s  (16.88-16.89)  asked 17.83  1 requests, 1 at once, sent 100%
+
+limit: the server refuses more than 4 connections
+  Neat Download Manager                   4.37 s    15.4 MB/s  (4.36-4.37)  asked    -  13 requests, 4 at once, sent 100%
+  aria2 (tuned: -x16 -s16 -k1M)           4.45 s    15.1 MB/s  (4.45-4.47)  asked 5.36  19 requests, 4 at once, sent 100%
+  Ghost Downloader                        4.47 s    15.0 MB/s  (4.45-4.48)  asked 4.68  13 requests, 4 at once, sent 100%
+  Free Download Manager                   4.58 s    14.7 MB/s  (4.53-4.59)  asked    -  11 requests, 4 at once, sent 103%
+  Surge                                   4.80 s    14.0 MB/s  (4.80-4.82)  asked 4.83  18 requests, 4 at once, sent 100%
+  AB Download Manager                     5.49 s    12.2 MB/s  (5.25-5.51)  asked 6.39  45 requests, 4 at once, sent 101%
+  Gopeed                                  9.73 s     6.9 MB/s  (7.30-9.76)  asked 9.74  38 requests, 4 at once, sent 101%
+  aria2                                  16.88 s     4.0 MB/s  (16.88-16.88)  asked 17.85  1 requests, 1 at once, sent 100%
+  DivinePulse (app engine)               21.22 s     3.2 MB/s  (21.22-21.33)  asked 21.23  70 requests, 4 at once, sent 100%
+  DivinePulse (command line)             21.30 s     3.2 MB/s  (21.18-21.47)  asked 21.33  71 requests, 4 at once, sent 100%
+
+open: no limits, same machine
+  Gopeed                                  0.13 s   536.9 MB/s  (0.12-0.13)  asked 0.14  28 requests, 9 at once, sent 251%
+  AB Download Manager                     0.13 s   528.4 MB/s  (0.03-0.13)  asked 1.04  10 requests, 6 at once, sent 101%
+  DivinePulse (app engine)                0.14 s   486.3 MB/s  (0.12-0.14)  asked 0.14  17 requests, 16 at once, sent 100%
+  DivinePulse (command line)              0.15 s   456.5 MB/s  (0.13-0.15)  asked 0.17  17 requests, 16 at once, sent 100%
+  Free Download Manager                   0.17 s   399.5 MB/s  (0.14-0.17)  asked    -  4 requests, 1 at once, sent 225%
+  Neat Download Manager                   0.20 s   333.9 MB/s  (0.20-0.21)  asked    -  21 requests, 3 at once, sent 911%
+  aria2 (tuned: -x16 -s16 -k1M)           0.21 s   316.6 MB/s  (0.21-0.22)  asked 1.15  26 requests, 10 at once, sent 211%
+  Ghost Downloader                        0.27 s   251.3 MB/s  (0.26-0.27)  asked 0.47  9 requests, 7 at once, sent 263%
+  aria2                                   0.27 s   251.3 MB/s  (0.25-0.27)  asked 1.21  1 requests, 1 at once, sent 100%
+  Surge                                   0.27 s   249.5 MB/s  (0.27-0.27)  asked 0.29  10 requests, 7 at once, sent 100%

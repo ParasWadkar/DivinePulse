@@ -524,3 +524,12 @@ whole machine received 1,230 MB in that time for the 795 kept. Some of that was
 other programs, but over one quiet minute 1.11 MB/s came in and 0.92 was kept,
 so roughly a sixth goes to waste even at the best of times. That is where the
 gap is, and where to look next.
+
+## Against the other download managers (2026-12-25)
+
+Eight programs, seven kinds of server, one 64 MiB file: see
+[the speed report](../../../docs/speed-report.md) and
+[the reasons behind it](../../../docs/speed-research.md). Raw numbers are in
+`race-2026-12-25`: `main` and `stall` are DivinePulse 0.7.0 and the rivals, `curl`
+is one plain connection. In `trial`, the row called DivinePulse is **not** a
+release but a build with `trial-fixes.patch` applied and all three fixes on.

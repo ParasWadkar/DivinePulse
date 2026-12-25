@@ -1,0 +1,268 @@
+diff --git a/crates/idm-core/src/sched/conn.rs b/crates/idm-core/src/sched/conn.rs
+index 2854085..7246a41 100644
+--- a/crates/idm-core/src/sched/conn.rs
++++ b/crates/idm-core/src/sched/conn.rs
+@@ -350,6 +350,19 @@ impl ConnController {
+         self.next_decision_ms = now_ms;
+     }
+ 
++    /// The server took `count` and refused the rest: that is the answer, so
++    /// stay there rather than searching below it.
++    pub fn limit_to(&mut self, count: u32, now_ms: u64) {
++        self.current = count.max(1);
++        self.ceiling = self.current;
++        self.descending = false;
++        self.ever_throttled = true;
++        self.weak_gains = 0;
++        self.quiet_until_ms = now_ms + self.policy.throttle_quiet.as_millis() as u64;
++        self.next_decision_ms = self.quiet_until_ms;
++        self.baseline_bps = 0.0;
++    }
++
+     /// Feeds in a measurement window and returns what to do.
+     pub fn observe(
+         &mut self,
+diff --git a/crates/idm-engine/src/failure.rs b/crates/idm-engine/src/failure.rs
+index 008f518..17a823f 100644
+--- a/crates/idm-engine/src/failure.rs
++++ b/crates/idm-engine/src/failure.rs
+@@ -274,7 +274,7 @@ fn classify(error: &DownloadError) -> (Kind, String) {
+                 (Kind::DownloadInterrupted, "Connection interrupted".into())
+             }
+         }
+-        DownloadError::Fetch(FetchError::Body { .. }) => {
++        DownloadError::Fetch(FetchError::Body { .. } | idm_net::fetch::FetchError::Silent { .. }) => {
+             (Kind::DownloadInterrupted, "Connection interrupted".into())
+         }
+ 
+diff --git a/crates/idm-net/src/download.rs b/crates/idm-net/src/download.rs
+index 2a85921..3b60579 100644
+--- a/crates/idm-net/src/download.rs
++++ b/crates/idm-net/src/download.rs
+@@ -321,7 +321,7 @@ impl DownloadError {
+             }
+             // A body that failed partway is the commonest shape of "the
+             // network went out mid-download".
+-            Self::Fetch(crate::fetch::FetchError::Body { .. }) => true,
++            Self::Fetch(crate::fetch::FetchError::Body { .. } | crate::fetch::FetchError::Silent { .. }) => true,
+             Self::Fetch(crate::fetch::FetchError::Write(error)) => is_transient_io(error),
+             Self::Io(error) => is_transient_io(error),
+             // Every worker retired without finishing. On a flaky link this is
+@@ -357,7 +357,7 @@ impl DownloadError {
+             // The link, or getting onto it at all.
+             Self::Client(_) | Self::Request(_) => ErrorKind::Network,
+             Self::Fetch(crate::fetch::FetchError::Request(_)) => ErrorKind::Network,
+-            Self::Fetch(crate::fetch::FetchError::Body { .. }) => ErrorKind::Network,
++            Self::Fetch(crate::fetch::FetchError::Body { .. } | crate::fetch::FetchError::Silent { .. }) => ErrorKind::Network,
+             Self::CutShort { .. } => ErrorKind::Network,
+             Self::Io(error) if is_transient_io(error) => ErrorKind::Network,
+ 
+@@ -852,7 +852,7 @@ async fn download_whole<F: FnMut(Progress)>(
+         let sink = data.try_clone()?;
+         match pour(config, &mut whole, sink, started, &mut on_progress).await {
+             Ok(written) => break (written, data),
+-            Err(broken @ DownloadError::Fetch(crate::fetch::FetchError::Body { .. }))
++            Err(broken @ DownloadError::Fetch(crate::fetch::FetchError::Body { .. } | crate::fetch::FetchError::Silent { .. }))
+             | Err(broken @ DownloadError::Stalled { .. }) => {
+                 if attempts == WHOLE_ATTEMPTS {
+                     return Err(DownloadError::CutShort { attempts });
+@@ -1277,6 +1277,26 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
+     let mut next_claim_id = 0u32;
+     let mut hedges_used = 0u8;
+     let mut steal_tokens = 8u32;
++    let mut steal_policy = config.steal.clone();
++    let mut hedged = std::collections::HashSet::new();
++    let mut best_rate = 0f64;
++    let mut refused_before = false;
++    let mut last_total = 0f64;
++    let mut recent_mean = 0f64;
++    let mut peak_total = 0f64;
++    let mut recent_total = std::collections::VecDeque::new();
++    let mut hold_until = Instant::now();
++    if crate::fetch::trial('C') {
++        steal_policy.min_steal_cheap_cancel = 1 << 20;
++        steal_policy.min_steal_costly_cancel = 1 << 20;
++        steal_policy.min_split_half = 512 << 10;
++        steal_policy.inflight_floor = 128 << 10;
++        steal_policy.inflight_seconds = 0.2;
++        steal_policy.min_gain_secs = (target.probe_rtt.as_secs_f64() * 6.0).max(0.15);
++        steal_policy.max_splits = 32;
++        steal_policy.split_cooldown_ms = 200;
++        steal_tokens = 64;
++    }
+     let mut last_checkpoint = Instant::now();
+     let mut last_conn_tick = Instant::now();
+     let mut fetched_at_last_tick = 0u64;
+@@ -1287,7 +1307,9 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
+ 
+     while !ledger.is_complete() {
+         // Top up to the target number of in-flight fetches.
+-        while tracked.len() < target_connections as usize {
++        while tracked.len() < target_connections as usize
++            && (tracked.is_empty() || Instant::now() >= hold_until)
++        {
+             let now_ms = started.elapsed().as_millis() as u64;
+             let snapshots: Vec<ClaimSnapshot> =
+                 tracked.values().map(|t| t.snapshot(now_ms)).collect();
+@@ -1313,7 +1335,40 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
+             let free = ledger.next_claim(claim_basis, write_mode.claim_window());
+ 
+             let median_rate = median_rate(&snapshots);
+-            let action = next_action(
++            // Only a connection far behind the rest is worth taking from, and
++            // only once it has had time to show its speed.
++            let settle = (target.probe_rtt.as_millis() as u64 * 4).max(300);
++            let slow: Vec<ClaimSnapshot> = snapshots
++                .iter()
++                .filter(|c| {
++                    tracked.get(&c.id).is_some_and(|t| {
++                        let age = t.issued.elapsed();
++                        let own = (c.cursor - t.reserved.start()) as f64 / age.as_secs_f64().max(0.001);
++                        age.as_millis() as u64 >= settle
++                            && own < 0.25 * best_rate.max(median_rate)
++                            && c.remaining() as f64 / own.max(1.0) > 0.5
++                    })
++                })
++                .copied()
++                .collect();
++            // Finished connections only matter if the line went quiet without
++            // them. On one shared allowance the total stays where it was, and
++            // moving work about just throws bytes away.
++            let trial_c = crate::fetch::trial('C')
++                && (recent_mean < 0.7 * peak_total || last_total < 0.35 * peak_total);
++            let action = if trial_c && free.is_none() {
++                let split = idm_core::sched::steal::plan_split(&slow, median_rate.max(best_rate * 0.8), steal_tokens, &steal_policy);
++                match split {
++                    Ok(action) => action,
++                    Err(_) => match slow.iter().find(|c| c.remaining() > 0 && c.remaining() <= 2 << 20 && !hedged.contains(&c.id)) {
++                        Some(c) => {
++                            hedged.insert(c.id);
++                            Action::Hedge { donor: c.id, range: ByteRange::new(c.cursor, c.range.end()) }
++                        }
++                        None => break,
++                    },
++                }
++            } else { next_action(
+                 free,
+                 &snapshots,
+                 median_rate,
+@@ -1322,7 +1377,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
+                 hedges_used,
+                 steal_tokens,
+                 &config.steal,
+-            );
++            ) };
+ 
+             let (range, kind) = match action {
+                 Action::TakeGap(range) => (range, "gap"),
+@@ -1410,7 +1465,11 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
+                 let (id, outcome) = joined.expect("fetch task panicked");
+                 let finished = tracked.remove(&id);
+                 if let Some(entry) = &finished {
+-                    retired_bytes += entry.claim.cursor().saturating_sub(entry.claim.start());
++                    let got = entry.claim.cursor().saturating_sub(entry.claim.start());
++                    if got >= 1 << 20 {
++                        best_rate = best_rate.max(got as f64 / entry.issued.elapsed().as_secs_f64().max(0.001));
++                    }
++                    retired_bytes += got;
+                 }
+                 match outcome {
+                     Ok(FetchOutcome::Fetched(fetched)) => {
+@@ -1422,7 +1481,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
+                             }
+                         }
+                         if fetched.stop == FetchStop::StolenFrom {
+-                            steal_tokens = steal_tokens.saturating_add(1).min(8);
++                            steal_tokens = steal_tokens.saturating_add(1).min(64);
+                         }
+                     }
+                     Ok(FetchOutcome::Refused { outcome, .. }) => {
+@@ -1431,6 +1490,16 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
+                             ledger.release(entry.reserved);
+                         }
+                         match outcome {
++                            ProbeOutcome::Throttled if crate::fetch::trial('B') && !tracked.is_empty() => {
++                                stats.retries += 1;
++                                if !refused_before || started.elapsed() < Duration::from_millis(500) {
++                                    refused_before = true;
++                                    target_connections = target_connections.min(tracked.len() as u32);
++                                    controller.limit_to(target_connections, started.elapsed().as_millis() as u64);
++                                } else {
++                                    hold_until = Instant::now() + Duration::from_millis(250);
++                                }
++                            }
+                             ProbeOutcome::Throttled => {
+                                 stats.retries += 1;
+                                 let observation = throttled_observation(target_connections);
+@@ -1500,6 +1569,16 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
+                 interarrival_p95_ratio: 1.0,
+                 rtt: target.probe_rtt,
+             };
++            last_total = observation.aggregate_bps;
++            recent_total.push_back(last_total);
++            if recent_total.len() > 3 {
++                recent_total.pop_front();
++            }
++            let mean = recent_total.iter().sum::<f64>() / recent_total.len() as f64;
++            recent_mean = mean;
++            if recent_total.len() == 3 {
++                peak_total = peak_total.max(mean);
++            }
+             let decision = controller.observe(now_ms, &observation, 0);
+             match decision {
+                 ConnDecision::Add { to } => target_connections = to,
+@@ -1590,6 +1669,9 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
+ 
+     // Drain anything still running before finalising.
+     phase("transfer done");
++    if crate::fetch::trial('A') {
++        tasks.abort_all();
++    }
+     while tasks.join_next().await.is_some() {}
+ 
+     // The finish line costs one data sync and the two the journal's
+diff --git a/crates/idm-net/src/fetch.rs b/crates/idm-net/src/fetch.rs
+index 7201138..6d54b65 100644
+--- a/crates/idm-net/src/fetch.rs
++++ b/crates/idm-net/src/fetch.rs
+@@ -129,6 +129,8 @@ pub enum FetchError {
+         #[source]
+         source: reqwest::Error,
+     },
++    #[error("the connection went silent after {written} bytes")]
++    Silent { written: u64 },
+     #[error("handing bytes to the writer failed: {0}")]
+     Write(#[source] std::io::Error),
+     #[error("range arithmetic failed: {0}")]
+@@ -197,7 +199,17 @@ pub async fn fetch_claim(
+     let mut last_flush = Instant::now();
+ 
+     loop {
+-        match stream.next().await {
++        let next = if trial('A') {
++            tokio::time::timeout(Duration::from_secs(3), stream.next()).await
++        } else {
++            Ok(stream.next().await)
++        };
++        let Ok(next) = next else {
++            let written = offset.saturating_sub(delivered.start());
++            let _ = flush(&mut pending, offset, request, claim, writer, budget).await;
++            return Err(FetchError::Silent { written });
++        };
++        match next {
+             Some(Ok(bytes)) => {
+                 if bytes.is_empty() {
+                     continue;
+@@ -253,6 +265,12 @@ pub async fn fetch_claim(
+     })))
+ }
+ 
++/// Which trial changes are on, from IDM_TRIAL. Not for shipping.
++pub fn trial(which: char) -> bool {
++    static ON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++    ON.get_or_init(|| std::env::var("IDM_TRIAL").unwrap_or_default()).contains(which)
++}
++
+ /// Hands the accumulated bytes to the writer, taking a budget permit first.
+ async fn flush(
+     pending: &mut BytesMut,
