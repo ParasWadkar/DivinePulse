@@ -4,16 +4,29 @@
 //! this nothing ever tells them a newer one exists: the window in front of
 //! them is the only place that news can arrive.
 //!
-//! What it then does is deliberately small. It says so, and offers to fetch
-//! the installer as an ordinary download -- the same engine, the same list,
-//! the same resume. Running it is left to the user, because replacing a
-//! program while somebody is using it is not a thing to do behind their
-//! back, and because an updater that can replace the binary by itself is a
-//! far larger piece of trust than a download manager needs to ask for.
+//! It fetches the installer too, unless told not to, so that by the time the
+//! window mentions a new version there is nothing left to wait for. Running it
+//! is still one click of the user's: that closes the app, and replacing a
+//! program while somebody is using it is not a thing to do behind their back.
+//!
+//! # What is trusted
+//!
+//! The installer is not signed, so there is no signature to check. What there
+//! is: GitHub states the SHA-256 of every file it hosts, in the same answer
+//! that names the file. That answer is only ever fetched over https from one
+//! address, the file has to come from this repository's own releases, and it
+//! has to match the hash -- when it arrives, and again when it is about to be
+//! run, since it may have sat on the disk for a week in between. A release
+//! with no hash is mentioned and never fetched. So this trusts GitHub and the
+//! account that publishes there, which is exactly what downloading it by hand
+//! from the same page would trust.
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use idm_engine::proxy::ProxyMode;
+use sha2::{Digest, Sha256};
 
 /// Where the releases are published.
 ///
@@ -42,6 +55,13 @@ pub const FIRST_LOOK: Duration = Duration::from_secs(20);
 /// How often to look after that.
 pub const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How soon to look again when a new version was found and would not come.
+pub const AFTER_A_FAILURE: Duration = Duration::from_secs(60 * 60);
+
+/// The largest installer worth believing in. They are around twelve megabytes;
+/// this is only so that a wrong answer cannot fill the disk.
+const LARGEST: u64 = 200 * 1024 * 1024;
+
 /// GitHub refuses a request that sends no agent. This one names the program
 /// and stops there: who is running it is nobody else's business.
 const AGENT: &str = "DivinePulse";
@@ -51,6 +71,44 @@ const AGENT: &str = "DivinePulse";
 pub struct Available {
     pub version: String,
     pub download_url: String,
+    /// What GitHub says the file's SHA-256 is, in lower case. Without one it
+    /// is never fetched by the app itself.
+    pub sha256: Option<String>,
+}
+
+/// How far along a new version is.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum Stage {
+    /// Published, and not fetched: that is switched off, or cannot be done.
+    Found {
+        reason: Option<String>,
+    },
+    Downloading {
+        percent: u8,
+    },
+    /// Here, and what GitHub says it should be.
+    Ready,
+}
+
+/// A newer version and where it has got to, as the window is told it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Update {
+    #[serde(flatten)]
+    pub available: Available,
+    #[serde(flatten)]
+    pub stage: Stage,
+}
+
+/// What a check came to.
+///
+/// Told apart because somebody who pressed a button wants to know which of
+/// the two silences they got. The daily check treats the last two alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Newer(Available),
+    Latest,
+    Unknown,
 }
 
 /// Asks GitHub what the newest release is.
@@ -61,22 +119,147 @@ pub struct Available {
 /// download manager that nags about its own update check has the balance
 /// wrong, and a check that cannot fail quietly becomes a check people turn
 /// off.
-pub async fn look(running: &str, proxy: &ProxyMode) -> Option<Available> {
-    let client = client(proxy)?;
-    let response = client
-        .get(RELEASES_URL)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+pub async fn look(running: &str, proxy: &ProxyMode) -> Answer {
+    let asked = async {
+        let response = client(proxy)?
+            .get(RELEASES_URL)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        // `text` and then `serde_json`, rather than reqwest's own `json`: the
+        // workspace builds reqwest without that feature, and this is not a
+        // reason to turn it on for every crate that shares the binary.
+        serde_json::from_str::<serde_json::Value>(&response.text().await.ok()?).ok()
+    };
+    match asked.await {
+        None => Answer::Unknown,
+        Some(body) => match read(running, &body) {
+            Some(found) => Answer::Newer(found),
+            None if body.get("tag_name").is_some() => Answer::Latest,
+            None => Answer::Unknown,
+        },
+    }
+}
+
+/// Where installers are kept: with everything else that belongs to the app.
+pub fn folder() -> PathBuf {
+    idm_ipc::state_dir().join("updates")
+}
+
+/// Where a version's installer is kept once it is here.
+///
+/// `version` has been through [`parse`], so it is digits and dots and cannot
+/// name anywhere else.
+fn resting_place(folder: &Path, version: &str) -> PathBuf {
+    folder.join(format!("DivinePulse_{version}_x64-setup.exe"))
+}
+
+/// Fetches an installer and gives back where it is, checked.
+///
+/// One already here from an earlier run is used if it still matches. Nothing
+/// carries on from a partial file: this is twelve megabytes, and it is the
+/// one download where half a file of uncertain origin is worth nothing.
+pub async fn fetch(
+    found: &Available,
+    folder: &Path,
+    proxy: &ProxyMode,
+    progress: impl Fn(u8),
+) -> Result<PathBuf, String> {
+    let Some(expected) = &found.sha256 else {
+        return Err("GitHub did not say what this file should be".into());
+    };
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    let ready = resting_place(folder, &found.version);
+    if matches(&ready, expected) {
+        return Ok(ready);
+    }
+
+    let mut response = client(proxy)
+        .ok_or("the proxy address is not one this can use")?
+        .get(&found.download_url)
         .send()
         .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| error.without_url().to_string())?;
+    let total = response.content_length();
+    progress(0);
+
+    let part = ready.with_extension("part");
+    let fetched = async {
+        let mut file = std::fs::File::create(&part).map_err(|error| error.to_string())?;
+        let mut hash = Sha256::new();
+        let mut got: u64 = 0;
+        while let Some(chunk) =
+            response.chunk().await.map_err(|error| error.without_url().to_string())?
+        {
+            got += chunk.len() as u64;
+            if got > LARGEST {
+                return Err("the file is far larger than an installer".to_owned());
+            }
+            hash.update(&chunk);
+            file.write_all(&chunk).map_err(|error| error.to_string())?;
+            if let Some(total) = total.filter(|total| *total > 0) {
+                progress((got * 100 / total).min(100) as u8);
+            }
+        }
+        file.sync_all().map_err(|error| error.to_string())?;
+        if format!("{:x}", hash.finalize()) != *expected {
+            return Err("what arrived is not the file GitHub published".to_owned());
+        }
+        drop(file);
+        std::fs::rename(&part, &ready).map_err(|error| error.to_string())
+    };
+    let result = fetched.await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
     }
-    // `text` and then `serde_json`, rather than reqwest's own `json`: the
-    // workspace builds reqwest without that feature, and this is not a
-    // reason to turn it on for every crate that shares the binary.
-    let body = response.text().await.ok()?;
-    read(running, &serde_json::from_str(&body).ok()?)
+    result.map(|()| ready)
+}
+
+/// Whether the file there is the one that hash belongs to.
+fn matches(path: &Path, expected: &str) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).is_ok() && format!("{:x}", hash.finalize()) == expected
+}
+
+/// Clears out installers that have done their job.
+///
+/// Everything but the one named, including the one this very version arrived
+/// in: it could not be deleted while it was the thing running.
+pub fn tidy(folder: &Path, keep: Option<&str>) {
+    let keep = keep.map(|version| resting_place(folder, version));
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for path in entries.filter_map(|entry| Some(entry.ok()?.path())) {
+        if Some(&path) != keep.as_ref() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Starts the installer over the running app, which should close at once.
+///
+/// `/P` shows a progress window and asks nothing, `/UPDATE` leaves the
+/// shortcuts and associations as they are, and `/R` opens the new version
+/// when it is done. The hash is checked again here, against what GitHub said:
+/// the file has been lying in a folder any program of this user's can write.
+pub fn install(found: &Available, folder: &Path) -> Result<(), String> {
+    let installer = resting_place(folder, &found.version);
+    let expected = found.sha256.as_deref().unwrap_or_default();
+    if !matches(&installer, expected) {
+        let _ = std::fs::remove_file(&installer);
+        return Err("the downloaded update has changed since it arrived, so it was removed".into());
+    }
+    std::process::Command::new(&installer)
+        .args(["/P", "/UPDATE", "/R"])
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("the installer would not start: {error}"))
 }
 
 /// Picks the release out of GitHub's answer, if there is one worth naming.
@@ -98,17 +281,27 @@ fn read(running: &str, body: &serde_json::Value) -> Option<Available> {
 
     // The installer, not the source archives GitHub attaches to every
     // release by itself.
-    let url = body
+    let (url, asset) = body
         .get("assets")?
         .as_array()?
         .iter()
-        .filter_map(|asset| asset.get("browser_download_url")?.as_str())
-        .find(|url| url.starts_with(RELEASE_HOST) && url.to_ascii_lowercase().ends_with(".exe"))?;
+        .filter_map(|asset| Some((asset.get("browser_download_url")?.as_str()?, asset)))
+        .find(|(url, _)| {
+            url.starts_with(RELEASE_HOST) && url.to_ascii_lowercase().ends_with(".exe")
+        })?;
 
     Some(Available {
         version: tag.trim().trim_start_matches(['v', 'V']).to_owned(),
         download_url: url.to_owned(),
+        sha256: asset.get("digest").and_then(serde_json::Value::as_str).and_then(sha256_of),
     })
+}
+
+/// The hash in `sha256:76019f…`, if that is what this is.
+fn sha256_of(digest: &str) -> Option<String> {
+    let hex = digest.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
 }
 
 /// A client that goes the way the user's downloads go.
@@ -117,7 +310,15 @@ fn read(running: &str, body: &serde_json::Value) -> Option<Available> {
 /// and a check that quietly went around it would be the one request from
 /// this app that did.
 fn client(proxy: &ProxyMode) -> Option<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().user_agent(AGENT).timeout(Duration::from_secs(20));
+    // https all the way, redirects included: GitHub answers for a release file
+    // by sending the caller to another of its addresses. No limit on the whole
+    // of it, because an installer on a slow line takes as long as it takes --
+    // only on how long it may say nothing.
+    let mut builder = reqwest::Client::builder()
+        .user_agent(AGENT)
+        .https_only(!cfg!(test))
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60));
     match proxy {
         ProxyMode::System => {}
         ProxyMode::Direct => builder = builder.no_proxy(),
@@ -213,6 +414,98 @@ mod tests {
         });
         assert!(read("0.2.1", &body).is_some());
         assert!(RELEASES_URL.contains("/ParasWadkar/DivinePulse/"));
+    }
+
+    /// Serves one body to everybody, on this machine.
+    fn serving(body: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                use std::io::Read;
+                let mut socket = socket.unwrap();
+                let _ = socket.read(&mut [0u8; 4096]);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).and_then(|()| socket.write_all(body));
+            }
+        });
+        format!("http://{address}/setup.exe")
+    }
+
+    fn hash_of(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[tokio::test]
+    async fn an_installer_is_kept_only_if_it_is_the_one_github_described() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("updates");
+        let mut found = Available {
+            version: "9.9.9".into(),
+            download_url: serving(b"a new version"),
+            sha256: Some(hash_of(b"something else")),
+        };
+
+        let refused = fetch(&found, &folder, &ProxyMode::Direct, |_| {}).await;
+        assert!(refused.unwrap_err().contains("not the file GitHub published"));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "and nothing is left to run");
+
+        found.sha256 = None;
+        assert!(fetch(&found, &folder, &ProxyMode::Direct, |_| {}).await.is_err());
+
+        found.sha256 = Some(hash_of(b"a new version"));
+        let seen = std::sync::atomic::AtomicU8::new(0);
+        let note = |percent| seen.store(percent, std::sync::atomic::Ordering::Relaxed);
+        let path = fetch(&found, &folder, &ProxyMode::Direct, note).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a new version");
+        assert_eq!(seen.into_inner(), 100);
+
+        // Still there after a restart, so it is not fetched a second time:
+        // this address would give nothing.
+        found.download_url = "http://127.0.0.1:9/setup.exe".into();
+        assert_eq!(fetch(&found, &folder, &ProxyMode::Direct, |_| {}).await, Ok(path));
+    }
+
+    #[test]
+    fn an_installer_that_changed_on_the_disk_is_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let found = Available {
+            version: "9.9.9".into(),
+            download_url: String::new(),
+            sha256: Some(hash_of(b"a new version")),
+        };
+        let path = resting_place(dir.path(), "9.9.9");
+        std::fs::write(&path, b"somebody else's program").unwrap();
+        assert!(install(&found, dir.path()).unwrap_err().contains("has changed"));
+        assert!(!path.exists());
+        // No hash is not a hash that matches.
+        std::fs::write(&path, b"").unwrap();
+        assert!(install(&Available { sha256: None, ..found }, dir.path()).is_err());
+    }
+
+    #[test]
+    fn installers_that_are_done_with_are_cleared_away() {
+        let dir = tempfile::tempdir().unwrap();
+        for version in ["0.6.2", "0.7.0"] {
+            std::fs::write(resting_place(dir.path(), version), b"x").unwrap();
+        }
+        tidy(dir.path(), Some("0.7.0"));
+        assert!(!resting_place(dir.path(), "0.6.2").exists());
+        assert!(resting_place(dir.path(), "0.7.0").exists());
+        tidy(dir.path(), None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_a_whole_sha256_counts_as_one() {
+        let real = "sha256:76019F64502ca4c71e390fc964aea41d0557f28cd8e9fa16241073636f84ec28";
+        assert_eq!(sha256_of(real), Some(real[7..].to_ascii_lowercase()));
+        for odd in ["", "sha256:", "sha256:76019f", "sha512:76019f", &real[7..]] {
+            assert_eq!(sha256_of(odd), None, "{odd:?}");
+        }
     }
 
     #[test]

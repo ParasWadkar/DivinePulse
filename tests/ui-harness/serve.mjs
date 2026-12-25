@@ -68,6 +68,7 @@ window.__REPLIES__ = {
       min_takeover_bytes: 2097152,
       resume_on_start: true,
       start_with_windows: false,
+      auto_update: true,
       max_concurrent_downloads: 4,
       sort_into_folders: true,
       speed_limit_bytes_per_sec: 0,

@@ -63,7 +63,10 @@ pub struct AppState {
     /// first check can finish before anybody has the History pane open or
     /// the window in front of them, and a notice sent into nothing is lost.
     /// It rides out on every snapshot instead, like `store_error`.
-    update: std::sync::Mutex<Option<crate::update::Available>>,
+    update: std::sync::Mutex<Option<crate::update::Update>>,
+    /// Held while an installer is being fetched, so that the daily look and
+    /// somebody pressing the button do not write one file between them.
+    pub fetching_update: tokio::sync::Mutex<()>,
     /// Files the shell opened with this app, waiting for the window to ask.
     ///
     /// Kept rather than only announced, because a double-click can launch the
@@ -88,14 +91,28 @@ impl AppState {
             store_error,
             client: ClientInfo { name: "desktop".to_owned(), client_id: None },
             update: std::sync::Mutex::new(None),
+            fetching_update: tokio::sync::Mutex::new(()),
             opened: std::sync::Mutex::new(Vec::new()),
         }
     }
 
-    /// Records a newer release for the window to mention.
-    pub fn note_update(&self, found: crate::update::Available) {
+    /// Records a newer release, and how far along it is, for the window.
+    pub fn note_update(&self, found: &crate::update::Available, stage: crate::update::Stage) {
         if let Ok(mut update) = self.update.lock() {
-            *update = Some(found);
+            *update = Some(crate::update::Update { available: found.clone(), stage });
+        }
+    }
+
+    /// The newer release last heard of, if there is one.
+    pub fn update(&self) -> Option<crate::update::Update> {
+        self.update.lock().ok().and_then(|found| found.clone())
+    }
+
+    /// Whether new versions should be fetched without being asked for.
+    pub async fn fetches_updates(&self) -> bool {
+        match self.request(Request::GetSettings).await {
+            Response::Settings(settings) => settings.auto_update,
+            _ => false,
         }
     }
 
@@ -233,7 +250,7 @@ impl AppState {
             "queues": queues,
             "armed": armed,
             "store_error": self.store_error,
-            "update_available": self.update.lock().ok().and_then(|found| found.clone()),
+            "update_available": self.update(),
         }))
     }
 
@@ -344,6 +361,7 @@ mod tests {
             store_error: Some("a database from the future".into()),
             client: ClientInfo { name: "test".to_owned(), client_id: None },
             update: std::sync::Mutex::new(None),
+            fetching_update: tokio::sync::Mutex::new(()),
             opened: std::sync::Mutex::new(Vec::new()),
         };
 

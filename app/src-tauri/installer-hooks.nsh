@@ -19,10 +19,29 @@
 ; ship an installer that registers an id no browser will ever present.
 !define IDM_EXTENSION_ID "epjaomgmiimpmbipmfbnloinhaehdaie"
 
+; A browser with the extension keeps idm-host.exe running for as long as it is
+; open, and Windows will not write over a program that is running. It will
+; rename one, so the old copy is moved out of the way and the browser goes on
+; using it until it next starts. Without this an update stops halfway to ask
+; about a file nobody has heard of. idm.exe the same, for anybody with it open
+; in a terminal.
+!macro IDM_SET_ASIDE NAME
+  Delete "$INSTDIR\${NAME}.old"
+  Rename "$INSTDIR\${NAME}" "$INSTDIR\${NAME}.old"
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
+  !insertmacro IDM_SET_ASIDE "idm-host.exe"
+  !insertmacro IDM_SET_ASIDE "idm.exe"
+  ClearErrors
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; Whatever is still running stays until the next install clears it.
+  Delete "$INSTDIR\idm-host.exe.old"
+  Delete "$INSTDIR\idm.exe.old"
+  ClearErrors
+
   DetailPrint "Registering the browser connector..."
 
   ; --all-browsers writes the key for every browser in the table, not only
@@ -51,6 +70,8 @@
   DetailPrint "Removing the browser connector..."
   nsExec::ExecToLog '"$INSTDIR\idm.exe" --uninstall-host'
   Pop $0
+  Delete "$INSTDIR\idm-host.exe.old"
+  Delete "$INSTDIR\idm.exe.old"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

@@ -91,9 +91,13 @@ never done it unasked; the Settings section is the asking.
 **Peers are shown as counts, never a table.** Seeders and leechers, upload rate,
 total given back. A per-peer list was considered and left for later.
 
-**The update check notifies and fetches, nothing more.** It downloads the installer
-as an ordinary DivinePulse download — the app dogfoods its own downloader — and the
-person runs it. No Tauri updater plugin, no signing keys.
+**Updates fetch themselves and install on one press.** Until 0.7.0 the app only said a
+newer version existed. Now it downloads the installer from this repository's GitHub
+releases, checks it against the SHA-256 GitHub publishes for the file, and offers
+Update now, which closes the app, updates it and opens it again. Nothing installs
+without that press. No Tauri updater plugin and no signing keys, so what is trusted
+is GitHub and the account that publishes there. A release needs nothing special:
+publish the installer as the `.exe` asset, as before.
 
 **The window owns the view, the engine owns the work.** Filters, sort order and
 "which rows have been read" live in the window and are never sent to the engine,

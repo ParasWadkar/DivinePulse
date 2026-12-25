@@ -1118,6 +1118,9 @@ fn main() {
             set_queue_limit,
             parse_amount,
             app_version,
+            check_for_update,
+            fetch_update,
+            install_update,
             quit,
         ])
         .setup(|app| {
@@ -1198,18 +1201,118 @@ fn restore_downloads(app: AppHandle) {
 /// looking at the window.
 fn start_update_checks(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let running = app.package_info().version.to_string();
         tokio::time::sleep(update::FIRST_LOOK).await;
         loop {
-            let state = app.state::<AppState>();
-            let proxy = state.proxy(update::RELEASES_URL).await;
-            if let Some(found) = update::look(&running, &proxy).await {
-                tracing::info!(version = %found.version, "a newer release is published");
-                state.note_update(found);
-            }
-            tokio::time::sleep(update::EVERY).await;
+            // A laptop is often not on its network yet twenty seconds after
+            // somebody signs in, and a day is a long time to hold that
+            // against it.
+            let settled = match look_for_update(&app).await {
+                update::Answer::Unknown => false,
+                update::Answer::Latest => true,
+                update::Answer::Newer(found) => {
+                    !app.state::<AppState>().fetches_updates().await
+                        || bring_update(&app, &found).await
+                }
+            };
+            let wait = if settled { update::EVERY } else { update::AFTER_A_FAILURE };
+            tokio::time::sleep(wait).await;
         }
     });
+}
+
+/// Asks once, and records what it hears.
+async fn look_for_update(app: &AppHandle) -> update::Answer {
+    let state = app.state::<AppState>();
+    let proxy = state.proxy(update::RELEASES_URL).await;
+    let answer = update::look(&app.package_info().version.to_string(), &proxy).await;
+    match &answer {
+        update::Answer::Newer(found) => {
+            tracing::info!(version = %found.version, "a newer release is published");
+            // One already being fetched, or already here, stays as it is.
+            if state.update().is_none_or(|known| known.available != *found) {
+                state.note_update(found, update::Stage::Found { reason: None });
+            }
+        }
+        // What this version arrived in has done its job.
+        update::Answer::Latest => {
+            if state.update().is_none() {
+                update::tidy(&update::folder(), None);
+            }
+        }
+        update::Answer::Unknown => {}
+    }
+    answer
+}
+
+/// Fetches a new version, saying how it is going. True once it is here.
+async fn bring_update(app: &AppHandle, found: &update::Available) -> bool {
+    let state = app.state::<AppState>();
+    let _one_at_a_time = state.fetching_update.lock().await;
+    let proxy = state.proxy(&found.download_url).await;
+    let folder = update::folder();
+    let note = |percent| state.note_update(found, update::Stage::Downloading { percent });
+    match update::fetch(found, &folder, &proxy, note).await {
+        Ok(_) => {
+            update::tidy(&folder, Some(&found.version));
+            state.note_update(found, update::Stage::Ready);
+            true
+        }
+        Err(reason) => {
+            tracing::warn!(version = %found.version, %reason, "the new version was not fetched");
+            state.note_update(found, update::Stage::Found { reason: Some(reason) });
+            false
+        }
+    }
+}
+
+/// Somebody pressed Check for updates.
+///
+/// Answers as soon as GitHub has, and leaves the fetching to go on behind it:
+/// the notice in the window follows that from one snapshot to the next.
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Result<Option<String>, String> {
+    match look_for_update(&app).await {
+        update::Answer::Unknown => Err("Could not reach GitHub to check. Try again later.".into()),
+        update::Answer::Latest => Ok(None),
+        update::Answer::Newer(found) => {
+            let version = found.version.clone();
+            if app.state::<AppState>().fetches_updates().await {
+                tauri::async_runtime::spawn(async move { bring_update(&app, &found).await });
+            }
+            Ok(Some(version))
+        }
+    }
+}
+
+/// Fetches the version the notice is about, when that is not automatic or did
+/// not work the first time.
+#[tauri::command]
+async fn fetch_update(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let found = state.update().ok_or("There is no new version to fetch.")?;
+    // Before the reply, so that the window has something to show for the press.
+    state.note_update(&found.available, update::Stage::Downloading { percent: 0 });
+    tauri::async_runtime::spawn(async move { bring_update(&app, &found.available).await });
+    Ok(())
+}
+
+/// Closes the app and puts the new version in its place.
+///
+/// The installer is started first and the app leaves at once, by the same way
+/// out as Quit, so the database is closed properly before its files are
+/// touched. The installer waits for that, and opens the new version after.
+#[tauri::command]
+async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let found = match state.update() {
+        Some(update::Update { available, stage: update::Stage::Ready }) => available,
+        _ => return Err("The new version has not finished downloading.".into()),
+    };
+    if let Err(reason) = update::install(&found, &update::folder()) {
+        state.note_update(&found, update::Stage::Found { reason: Some(reason.clone()) });
+        return Err(reason);
+    }
+    app.exit(0);
+    Ok(())
 }
 
 /// Serves the local endpoint the browser extension talks to.

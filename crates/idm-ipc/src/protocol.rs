@@ -456,6 +456,11 @@ pub struct Settings {
     pub resume_on_start: bool,
     /// Start DivinePulse when this user signs in.
     pub start_with_windows: bool,
+    /// Fetch a new version of DivinePulse as soon as one is published.
+    ///
+    /// Fetching only. Putting it in place closes the app, so that is always
+    /// asked for.
+    pub auto_update: bool,
     /// Sort finished downloads into Video, Audio, Documents and so on.
     ///
     /// The folder names are a fixed list in the engine, never taken from a
@@ -693,6 +698,9 @@ impl Default for Settings {
             // Never without being asked: adding yourself to someone's
             // startup is theirs to decide.
             start_with_windows: false,
+            // On, because a fix nobody has is not a fix, and a dozen megabytes
+            // every few weeks is nothing to a download manager.
+            auto_update: true,
             // Enough that a handful of files from a browser all start, few
             // enough that dropping a hundred-link batch in does not open a
             // hundred fans of connections at once.

@@ -1809,6 +1809,7 @@ function renderSettings(settings, force = false) {
   // the only separator that cannot appear inside one.
   $("hook-arguments").value = (settings.hook_arguments ?? []).join("\n");
   $("start-with-windows").checked = settings.start_with_windows;
+  $("auto-update").checked = settings.auto_update ?? true;
   $("resume-on-start").checked = settings.resume_on_start;
   $("post-action").value = settings.post_action;
   $("countdown").value = String(settings.post_action_countdown_secs);
@@ -2120,57 +2121,140 @@ function updateActivity(jobs) {
 
 // ------------------------------------------------------------ a new release
 
-// Which version has already been mentioned. The snapshot carries the finding
-// on every tick, and news repeated twice a second is not news.
-let updateShown = null;
+// The notice on screen, and what it was last drawn for. The snapshot carries
+// the finding on every tick: redrawing it each time would take the button out
+// from under the pointer, and bring back a notice that had been closed.
+let updateNote = null;
+let updateDrawn = null;
+// Closed by hand, for one version at one stage: "not now" to a download
+// should not also hide that it has arrived.
+let updateClosed = null;
 
-// Offered rather than applied. The installer comes down as an ordinary
-// download -- same engine, same list, same resume -- and running it stays
-// the user's to do: swapping out a program while somebody is using it is not
-// a thing to do behind their back.
+function closeUpdate() {
+  updateNote?.remove();
+  updateNote = null;
+  $("notices").hidden = $("notices").childElementCount === 0;
+}
+
+// A new version is fetched by the app itself and put in place with one press.
+// That press stays the user's, because it closes the program they are using.
 function renderUpdate(found) {
-  if (!found || updateShown === found.version) return;
-  updateShown = found.version;
-
-  const box = $("notices");
-  const note = document.createElement("div");
-  note.className = "notice good";
+  if (!found) return;
+  const about = `${found.version} ${found.stage}`;
+  if (updateClosed === about) return;
+  const drawn = `${about} ${found.percent ?? ""} ${found.reason ?? ""}`;
+  if (updateDrawn === drawn) return;
+  updateDrawn = drawn;
 
   const text = document.createElement("p");
   const strong = document.createElement("strong");
-  // textContent: this came off the network, and a version is a string
-  // somebody else chose.
+  // textContent throughout: this came off the network, and a version is a
+  // string somebody else chose.
   strong.textContent = `DivinePulse ${found.version}`;
-  text.append(strong, " has been published.");
+  text.append(strong);
 
-  const get = document.createElement("button");
-  get.className = "primary";
-  get.textContent = "Download it";
-  get.onclick = async () => {
-    get.disabled = true;
-    try {
+  // Only the words change while it comes down, so that "Not now" keeps the
+  // focus and the pointer that are on it.
+  if (updateNote?.dataset.about === about && found.stage === "downloading") {
+    text.append(` is downloading: ${found.percent}%`);
+    updateNote.querySelector("p").replaceWith(text);
+    return;
+  }
+
+  const note = document.createElement("div");
+  note.className = "notice good";
+  note.dataset.about = about;
+  note.append(text);
+
+  const act = document.createElement("button");
+  act.className = "primary";
+  const doing = (label, run) => {
+    act.textContent = label;
+    act.onclick = async () => {
+      act.disabled = true;
+      try {
+        await run();
+      } catch (error) {
+        act.disabled = false;
+        toast(String(error), true);
+      }
+    };
+    note.append(act);
+  };
+
+  if (found.stage === "ready") {
+    text.append(" is ready. The app closes, updates and opens again, and downloads carry on.");
+    doing("Update now", () => invoke("install_update"));
+  } else if (found.stage === "downloading") {
+    text.append(` is downloading: ${found.percent}%`);
+  } else if (!found.sha256) {
+    // Nothing to check the file against, so the app will not run it. It can
+    // still be had the ordinary way, for somebody to look at and run.
+    text.append(" has been published.");
+    doing("Download it", async () => {
       await invoke("add_download", { url: found.download_url, filename: null });
-      note.remove();
-      box.hidden = box.childElementCount === 0;
+      updateClosed = about;
+      closeUpdate();
       toast("The installer is downloading. Run it once it finishes.");
       refresh();
-    } catch (error) {
-      get.disabled = false;
-      toast(String(error), true);
-    }
-  };
+    });
+  } else {
+    text.append(
+      found.reason
+        ? ` could not be downloaded: ${found.reason}.`
+        : " has been published.",
+    );
+    doing(found.reason ? "Try again" : "Download it", async () => {
+      await invoke("fetch_update");
+      await refresh();
+      // It can fail again before the next tick, which then brings the very
+      // snapshot that was last drawn, and would be passed over as no news.
+      lastSnapshotText = "";
+    });
+  }
 
   const dismiss = document.createElement("button");
   dismiss.className = "ghost";
   dismiss.textContent = "Not now";
   dismiss.onclick = () => {
-    note.remove();
-    box.hidden = box.childElementCount === 0;
+    updateClosed = about;
+    closeUpdate();
   };
+  note.append(dismiss);
 
-  note.append(text, get, dismiss);
-  box.append(note);
-  box.hidden = false;
+  updateNote?.remove();
+  updateNote = note;
+  $("notices").append(note);
+  $("notices").hidden = false;
+}
+
+$("check-update").onclick = async () => {
+  const button = $("check-update");
+  const status = $("update-status");
+  button.disabled = true;
+  status.textContent = "Checking\u2026";
+  // Asked for by hand, so a notice closed earlier is wanted again.
+  updateClosed = null;
+  updateDrawn = null;
+  try {
+    const version = await invoke("check_for_update");
+    status.textContent = version
+      ? `Version ${version} is available`
+      : `This is the newest version (${$("brand-version").textContent})`;
+    refresh();
+  } catch (error) {
+    status.textContent = String(error);
+  } finally {
+    button.disabled = false;
+  }
+};
+
+// The first start of a new version says so once. Otherwise an update that
+// worked looks exactly like the app having closed by itself.
+function sayIfUpdated(version) {
+  const before = localStorage.getItem("lastVersion");
+  if (before && before !== version) toast(`DivinePulse is now version ${version}.`);
+  localStorage.setItem("lastVersion", version);
 }
 
 // ---------------------------------------------------------------------------
@@ -2555,6 +2639,7 @@ async function saveSettings(overrides = {}) {
     hook_program: $("hook-program").value.trim(),
     hook_arguments: hookArguments($("hook-arguments").value),
     start_with_windows: $("start-with-windows").checked,
+    auto_update: $("auto-update").checked,
     resume_on_start: $("resume-on-start").checked,
     post_action: $("post-action").value,
     post_action_countdown_secs: Number($("countdown").value),
@@ -4140,6 +4225,7 @@ for (const id of [
   "hook-program",
   "hook-arguments",
   "start-with-windows",
+  "auto-update",
   "resume-on-start",
   "post-action",
   "countdown",
@@ -5547,7 +5633,11 @@ collectOpenedFiles();
 // is better than a number that might be the wrong one.
 (async () => {
   const version = await invoke("app_version").catch(() => null);
-  if (version) $("brand-version").textContent = version;
+  if (version) {
+    $("brand-version").textContent = version;
+    $("update-status").textContent = `This is version ${version}`;
+    sayIfUpdated(version);
+  }
 })();
 
 requestNotificationPermission();

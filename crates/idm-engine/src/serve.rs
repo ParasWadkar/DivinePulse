@@ -6187,6 +6187,7 @@ mod tests {
             min_takeover_bytes: 4321,
             resume_on_start: false,
             start_with_windows: true,
+            auto_update: false,
             sort_into_folders: false,
             speed_limit_bytes_per_sec: 1_000_000,
             torrent_port: 6881,

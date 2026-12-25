@@ -893,6 +893,19 @@
               <span>Pick up interrupted downloads</span>
             </label>
 
+            <h2>Updates</h2>
+            <label
+              class="row switch"
+              data-help="Looks on GitHub once a day, downloads a new version and checks it is the published file. Installing it waits for you, because that closes the app."
+            >
+              <input type="checkbox" id="auto-update" />
+              <span>Download new versions automatically</span>
+            </label>
+            <div class="row">
+              <span id="update-status" role="status"></span>
+              <button type="button" class="ghost" id="check-update">Check for updates</button>
+            </div>
+
             <h2>When the queue finishes</h2>
             <label class="row">
               <span>Then</span>
