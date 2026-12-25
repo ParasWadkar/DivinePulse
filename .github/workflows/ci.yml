@@ -23,9 +23,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # One version, not whatever is newest today. Each release of rustfmt may
+      # lay code out differently and each clippy brings new lints, so with
+      # `stable` a commit that passes everything on the machine it was written
+      # on can fail here for nothing it did -- and formatting is the first
+      # step, so when that happened no test ran at all, for every push, until
+      # somebody read the log. Raise it together with the compiler in use.
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.99.1"
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
