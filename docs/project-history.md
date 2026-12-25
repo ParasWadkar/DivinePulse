@@ -200,8 +200,10 @@ Live questions, not finished work. None has been withdrawn.
 - ~~The GitHub repo is private, so the manual's download link does not work for
   anyone else.~~ **Settled.** The repository is public, and renamed to
   `DivinePulse`. What replaced that problem is a smaller one: the public repository
-  is a long way behind this checkout, and the only release on it is the original
-  `v0.1.0`, so the manual's download link hands somebody a build from October.
+  is 34 commits behind this checkout, and its newest release is **v0.2.1** from
+  2026-11-16 (after v0.1.0, v0.1.1 and v0.1.2), while the installed app is 0.4.0.
+  So anyone following the manual's download link gets a build two minor versions
+  old — without the torrent connectivity work, or the failed-download fix.
 - **The extensions do not stay installed.** Chrome disables unpacked extensions
   with a bubble on every start; Firefox removes temporary add-ons on every close.
   The fixes are the Chrome Web Store (**one-off $5**, published Unlisted, covers
