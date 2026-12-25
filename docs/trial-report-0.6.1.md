@@ -3,7 +3,7 @@
 Tested 25 December 2026 on the installed, published 0.6.1, with an empty data
 folder so nobody's real downloads were involved.
 
-**Items 1 to 3 have been fixed since**, in the code but not yet in a release.
+**Items 1 to 3 have been fixed since**, in 0.6.2.
 Each says what changed. Items 4 to 15 stand, except where noted.
 
 ## Broken: fixed first
