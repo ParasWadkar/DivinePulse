@@ -87,6 +87,52 @@ priorities beyond include/exclude; DRM video; deleting a file Defender objected 
 
 ---
 
+## The rules the window is built to
+
+Supplied on 2026-10-27 with the instruction *"use these rules … and redesign the
+idms ui"*. They are why the window looks the way it does, and they are the standard
+any future UI work is held to — so they are written down here rather than left in a
+chat nobody can open any more.
+
+**Nielsen's ten usability heuristics**, from the Nielsen Norman Group, quoted as
+they were given:
+
+1. **Visibility of system status** — keep users informed through appropriate, timely feedback.
+2. **Match between system and the real world** — familiar language and conventions, in a natural order.
+3. **User control and freedom** — clearly marked ways to leave an unwanted state and undo mistakes.
+4. **Consistency and standards** — the same word or action must not mean two things.
+5. **Error prevention** — stop the problem happening rather than explaining it afterwards.
+6. **Recognition rather than recall** — make options visible; do not make people remember.
+7. **Flexibility and efficiency of use** — accelerators for the experienced, still usable for the new.
+8. **Aesthetic and minimalist design** — every irrelevant thing competes with a relevant one.
+9. **Recognize, diagnose, and recover from errors** — plain language, the precise problem, a way out.
+10. **Help and documentation** — when needed, searchable, concise, about the task.
+
+And the rest of what was given with them:
+
+- **Progressive disclosure** — show what the current task needs; reveal the rest on request.
+- **Accessibility (WCAG)** — perceivable, operable, understandable, robust.
+- **Never an icon alone** — pair an icon with a visible text label, and never use one
+  icon for two meanings.
+- **Never colour alone** — anything colour says must also be said another way.
+- **Clear visual hierarchy and consistent labelling.**
+- **The smallest number of statuses necessary.**
+- **No automatic progress indicators.**
+- **Keyboard focus must be visible** on everything a keyboard can land on.
+
+What they produced, and what must not be quietly undone: the `iconButton` helper, so
+no button can ship as a bare icon; the Finished/Incomplete badges, so History never
+depends on red against green; the global `:focus-visible` ring; the ARIA tabs with
+arrow-key navigation; and the toast as a live region that interrupts for a problem
+and waits its turn for a confirmation.
+
+Two things were deliberately *not* done, because the same list forbids them: no
+confirmation dialog for removing a single history row (friction on a reversible,
+low-stakes action, against heuristics 7 and 8), and no invented help UI when the
+tooltips already satisfy heuristic 10.
+
+---
+
 ## The environment, and what keeps biting
 
 Every one of these cost at least an hour the first time.
@@ -130,6 +176,15 @@ the copy.
 
 **After any schema bump, rebuild and reinstall.** The installed app refuses a
 database newer than itself and History silently empties. This cost a week once.
+
+**A cloud session cannot build this app.** The container is Linux with no GTK or
+gdk dev packages, so `idm-app` fails at `pkg-config` on `gdk-3.0`; only the non-GUI
+crates compile, via `cargo build --workspace --exclude idm-app` (the package is
+`idm-app`, not `app`). Six `idm-core` and `idm-net` tests also fail there — they are
+Windows filesystem and volume-quota tests and fail on a clean checkout too, so they
+are environmental, not a regression. A cloud session can therefore change this code
+and prove the engine still passes, but it cannot see the window. Anything it touches
+in `app/ui/` needs a look on Windows before it is trusted.
 
 ---
 
@@ -180,5 +235,13 @@ Four chat transcripts, about 326 MB:
   Nothing in it that was not in `9915fe9e`.
 - `453c70a6…` (0.9 MB, Oct 26) — one line about a different repository (`IOTSTUDY`),
   moved to a cloud session. Nothing to do with this project.
-- `2a572d79…` (222 MB, Nov 16 – Dec 25) — the 0.2.x–0.4.0 sessions. Its work is in
-  the commits; this file holds what was not.
+- `2a572d79…` (222 MB, Oct 21 – Dec 25) — the session the other two were forked
+  from, and the one still running. Its work is in the commits; this file holds what
+  was not.
+
+And one cloud session, *Personal Internet Download Manager (fork)*, which ran on
+2026-10-27 and produced the two commits `21a74dd` (the stuck cancelled-download bar,
+and the Downloads/History round-out) and `874a333` (the heuristics pass above) on
+branch `main-6bp5q6`. Both are merged into `main` and nothing on that branch is
+unmerged, so the branch is stale and safe to delete. The rules section above is what
+only that session knew.
