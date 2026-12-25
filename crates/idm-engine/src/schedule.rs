@@ -186,6 +186,22 @@ pub fn next_change(now: LocalTime, rules: &[Rule]) -> Option<u16> {
         .map(|minutes| minutes.min(u32::from(u16::MAX)) as u16)
 }
 
+/// The longest the engine sleeps before looking at the clock again, in
+/// seconds. Long enough not to be a poll, short enough that a clock which
+/// jumped is noticed before anybody would.
+const LONGEST_SLEEP: u64 = 10 * 60;
+
+/// How many seconds to sleep before looking at the rules again.
+///
+/// `second` is how far into its minute `now` already is. Counting whole
+/// minutes from the middle of one lands in the middle of another, and a rule
+/// for half past was put into force up to a minute after it.
+pub fn seconds_to_sleep(now: LocalTime, second: u8, rules: &[Rule]) -> u64 {
+    next_change(now, rules)
+        .map_or(LONGEST_SLEEP, |minutes| u64::from(minutes) * 60 - u64::from(second.min(59)))
+        .min(LONGEST_SLEEP)
+}
+
 /// The most days a rule may name, and the widest window it may cover.
 ///
 /// Checked here as well as in the store, worded the same way, so whichever
@@ -228,6 +244,11 @@ pub fn clock(minute: u16) -> String {
 /// [`LocalTime`] as an argument, so the rules are testable without a clock
 /// and without waiting for a boundary to come round.
 pub fn now() -> LocalTime {
+    platform::now().0
+}
+
+/// The same reading, with how many seconds into the minute it was taken.
+pub fn now_to_the_second() -> (LocalTime, u8) {
     platform::now()
 }
 
@@ -235,11 +256,11 @@ pub fn now() -> LocalTime {
 mod platform {
     use super::LocalTime;
 
-    pub(super) fn now() -> LocalTime {
+    pub(super) fn now() -> (LocalTime, u8) {
         // SAFETY: no arguments and no failure mode; it fills and returns a
         // SYSTEMTIME by value.
         let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        LocalTime::new(
+        let minute = LocalTime::new(
             // Windows counts from Sunday and the rules count from Monday,
             // because a rule somebody writes is nearly always about a
             // working week. Getting this backwards would move every rule
@@ -247,7 +268,8 @@ mod platform {
             // feature simply not working.
             ((time.wDayOfWeek + 6) % 7) as u8,
             time.wHour * 60 + time.wMinute,
-        )
+        );
+        (minute, time.wSecond as u8)
     }
 }
 
@@ -255,10 +277,10 @@ mod platform {
 mod platform {
     use super::LocalTime;
 
-    pub(super) fn now() -> LocalTime {
+    pub(super) fn now() -> (LocalTime, u8) {
         // Monday midnight: no rule written for a working week will fire,
         // which is the quiet direction for a platform this does not ship on.
-        LocalTime::new(0, 0)
+        (LocalTime::new(0, 0), 0)
     }
 }
 
@@ -428,6 +450,19 @@ mod tests {
         let weekdays = rule(MON | TUE, at(9, 0), at(17, 0), Action::Limit(1));
         // Monday 17:00 is an end; the next is Tuesday 09:00.
         assert_eq!(next_change(LocalTime::new(0, at(17, 0)), &[weekdays]), Some(16 * 60));
+    }
+
+    #[test]
+    fn the_engine_wakes_on_the_minute_and_not_somewhere_inside_it() {
+        let work = rule(MON, at(9, 0), at(17, 0), Action::Stop);
+        // 08:58:20 is a hundred seconds from nine o'clock, not a hundred and
+        // twenty, which is what being two minutes away used to come to.
+        assert_eq!(seconds_to_sleep(LocalTime::new(0, at(8, 58)), 20, &[work]), 100);
+        assert_eq!(seconds_to_sleep(LocalTime::new(0, at(8, 59)), 59, &[work]), 1);
+        // A leap second is Windows' to report, and must not make it zero.
+        assert_eq!(seconds_to_sleep(LocalTime::new(0, at(8, 59)), 60, &[work]), 1);
+        assert_eq!(seconds_to_sleep(LocalTime::new(0, at(9, 0)), 0, &[work]), LONGEST_SLEEP);
+        assert_eq!(seconds_to_sleep(LocalTime::new(0, at(9, 0)), 0, &[]), LONGEST_SLEEP);
     }
 
     #[test]

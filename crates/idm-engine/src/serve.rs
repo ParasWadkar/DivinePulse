@@ -233,6 +233,9 @@ struct Inner {
     /// while holding the job registry, and reaching SQLite under that lock
     /// would put the disk on the path of every handover between downloads.
     rules: Mutex<Vec<crate::schedule::Rule>>,
+    /// Wakes the schedule's task when the rules are not what it went to sleep
+    /// on.
+    rules_changed: tokio::sync::Notify,
     /// What the schedule last decided.
     ///
     /// Kept rather than recomputed because `pump` consults it on every
@@ -384,6 +387,7 @@ impl Engine {
                 readers: Mutex::new(HashMap::new()),
                 queues: Mutex::new(queues),
                 rules: Mutex::new(rules),
+                rules_changed: tokio::sync::Notify::new(),
                 // Whatever the settings say until the schedule task has
                 // had its first look, which is the behaviour from before
                 // schedules existed.
@@ -1607,11 +1611,11 @@ fn start_bandwidth_schedule(inner: Arc<Inner>) {
     }
 
     tokio::spawn(async move {
-        /// Long enough not to be a poll, short enough that a clock which
-        /// jumped is noticed before anybody would.
-        const LONGEST_SLEEP: u64 = 10 * 60;
-
         loop {
+            // Read before the rules are applied rather than after. A boundary
+            // passing in between is then a second away at most, where it
+            // would otherwise be taken as dealt with and slept through.
+            let read_at = crate::schedule::now_to_the_second();
             let changed = apply_schedule(&inner).await;
             if changed {
                 // Only on a change, so a download is not torn down and put
@@ -1620,12 +1624,22 @@ fn start_bandwidth_schedule(inner: Arc<Inner>) {
                 pump(Arc::clone(&inner)).await;
             }
 
-            let rules = inner.rules.lock().await.clone();
-            let ahead = crate::schedule::next_change(crate::schedule::now(), &rules)
-                .map_or(LONGEST_SLEEP, |minutes| u64::from(minutes) * 60);
-            tokio::time::sleep(std::time::Duration::from_secs(ahead.min(LONGEST_SLEEP))).await;
+            until_the_next_look(&inner, read_at).await;
         }
     });
+}
+
+/// Sleeps until the schedule could have something new to say.
+///
+/// Which is at the next boundary, or as soon as the rules change. Without
+/// the second, a rule added for two minutes from now waited on a sleep that
+/// was measured before it existed, and came into force up to ten late.
+async fn until_the_next_look(inner: &Inner, (now, second): (crate::schedule::LocalTime, u8)) {
+    let seconds = crate::schedule::seconds_to_sleep(now, second, &inner.rules.lock().await);
+    tokio::select! {
+        () = tokio::time::sleep(std::time::Duration::from_secs(seconds)) => {}
+        () = inner.rules_changed.notified() => {}
+    }
 }
 
 /// Takes running downloads off the road when a stop window begins.
@@ -4163,6 +4177,8 @@ impl Engine {
         if let Some(store) = &self.inner.store {
             *self.inner.rules.lock().await = read_rules(store.as_ref());
         }
+        // The task went to sleep on the old ones.
+        self.inner.rules_changed.notify_one();
         // At once, rather than at the next boundary. Somebody who has just
         // written a rule covering this minute expects it to bite now, and
         // the task may be asleep for another ten.
@@ -6744,6 +6760,33 @@ mod tests {
             500_000,
             "the rule should have taken effect without waiting for a boundary",
         );
+    }
+
+    #[tokio::test]
+    async fn adding_a_rule_wakes_the_schedule() {
+        // It was asleep for ten minutes on having no rules at all, so a stop
+        // written for two minutes from now was ignored until it woke.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+        let engine = engine_with_store(dir.path(), store);
+        // Let the engine's own task go to sleep first, then wait as it does.
+        let waited = {
+            let inner = Arc::clone(&engine.inner);
+            tokio::spawn(async move {
+                let read_at = crate::schedule::now_to_the_second();
+                until_the_next_look(&inner, read_at).await;
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waited.is_finished());
+
+        // Twice, because the engine's own task takes one of them.
+        for start in [60, 120] {
+            engine.set_bandwidth_rule(None, 1, start, start + 1, 1, false).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let woken = tokio::time::timeout(std::time::Duration::from_secs(5), waited).await;
+        assert!(woken.is_ok(), "it slept through the change");
     }
 
     #[tokio::test]
