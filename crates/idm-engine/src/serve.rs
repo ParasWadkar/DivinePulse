@@ -2761,11 +2761,19 @@ fn record_torrent(inner: &Inner, id: JobId, progress: &idm_torrent::Progress) {
         // nothing to do with the torrent -- the stall watchdog loudest of
         // all. The watchdog now leaves torrents alone regardless, but a
         // timestamp called "when bytes last landed" should mean that.
-        if progress.downloaded > record.status.downloaded {
-            record.attempts = 0;
-            record.last_progress = std::time::Instant::now();
+        //
+        // While it is checking the disk, though, the figure is how far the
+        // check has read, not what it found there. A magnet that had fetched
+        // nothing said 100% the moment its name arrived, because an empty file
+        // is quick to read to the end. What was known before it began stands
+        // until there is an answer.
+        if progress.phase != idm_torrent::Phase::Preparing {
+            if progress.downloaded > record.status.downloaded {
+                record.attempts = 0;
+                record.last_progress = std::time::Instant::now();
+            }
+            record.status.downloaded = progress.downloaded;
         }
-        record.status.downloaded = progress.downloaded;
         if progress.total.is_some() {
             record.status.total = progress.total;
         }
@@ -4980,6 +4988,30 @@ mod tests {
             eta: Some(std::time::Duration::from_secs(90)),
             file_progress: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn checking_the_disk_is_not_downloading() {
+        let (_dir, engine) = engine();
+        let id = JobId(1);
+        let mut job =
+            gone_quiet("magnet:?xt=urn:btih:a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", ZERO);
+        job.status.downloaded = 5 << 20;
+        engine.inner.jobs.lock().await.insert(id, job);
+
+        // Read to the end of the file, and nothing yet said about what is in it.
+        let mut checking = torrent_progress(1 << 30);
+        checking.phase = idm_torrent::Phase::Preparing;
+        record_torrent(&engine.inner, id, &checking);
+        {
+            let jobs = engine.inner.jobs.lock().await;
+            assert_eq!(jobs[&id].status.downloaded, 5 << 20, "an earlier run's figure stands");
+            assert_eq!(jobs[&id].status.total, Some(1 << 30));
+        }
+
+        // And the answer is taken as it comes, down as well as up.
+        record_torrent(&engine.inner, id, &torrent_progress(3 << 20));
+        assert_eq!(engine.inner.jobs.lock().await[&id].status.downloaded, 3 << 20);
     }
 
     #[tokio::test]
