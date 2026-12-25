@@ -469,6 +469,20 @@ mod tests {
         assert_eq!(fetch(&found, &folder, &ProxyMode::Direct, |_| {}).await, Ok(path));
     }
 
+    /// The one that notices GitHub changing its answer, or the repository
+    /// being renamed again. Run by hand: `cargo test -p idm-app -- --ignored`.
+    #[tokio::test]
+    #[ignore = "asks GitHub, and downloads a real installer"]
+    async fn the_real_release_can_be_fetched() {
+        let Answer::Newer(found) = look("0.0.1", &ProxyMode::System).await else {
+            panic!("GitHub names no release this can use");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = fetch(&found, dir.path(), &ProxyMode::System, |_| {}).await.unwrap();
+        assert!(std::fs::read(path).unwrap().starts_with(b"MZ"));
+        assert_eq!(look("9999.0.0", &ProxyMode::System).await, Answer::Latest);
+    }
+
     #[test]
     fn an_installer_that_changed_on_the_disk_is_not_run() {
         let dir = tempfile::tempdir().unwrap();
