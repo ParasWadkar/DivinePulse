@@ -882,13 +882,23 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue: Option<i64>,
     },
-    /// Which files of a waiting torrent to fetch, by their index in
-    /// [`TorrentView::files`].
+    /// Puts downloads in this order, first to start first.
+    ///
+    /// The whole order somebody is looking at rather than one move within
+    /// it. A move would only make sense against the engine's own order, and
+    /// the list being dragged may be sorted by name; sent whole, what was on
+    /// screen is what results. It cannot race a download being added either:
+    /// anything not named keeps its place after everything that is.
+    ReorderJobs {
+        order: Vec<JobId>,
+    },
+    /// Which files of a torrent to fetch, by their index in its file list.
     ///
     /// A torrent whose metadata names more than one real file stops and
-    /// waits for this instead of guessing, so the answer is what lets it
-    /// start. Indices, not names: a torrent may hold two files of the same
-    /// name in different folders, and padding keeps its number.
+    /// waits for this instead of guessing, so the first answer is what lets
+    /// it start. Sent again while it runs, it changes the answer. Indices,
+    /// not names: a torrent may hold two files of the same name in different
+    /// folders, and padding keeps its number.
     ChooseTorrentFiles {
         id: JobId,
         files: Vec<usize>,
@@ -920,6 +930,22 @@ pub enum Request {
     StopSeeding {
         id: JobId,
     },
+    /// A torrent's files, peers and trackers.
+    ///
+    /// Asked for while somebody is looking rather than carried on every
+    /// status: a torrent may hold thousands of files, and all of them have a
+    /// figure that moves.
+    TorrentDetails {
+        id: JobId,
+    },
+    /// Fetches one file of a torrent from the front, so it can be opened
+    /// before the rest arrives. `None` goes back to the torrent choosing its
+    /// own order, which is the faster way to get all of it.
+    FetchInOrder {
+        id: JobId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<usize>,
+    },
     /// Cancels an armed post-download action during its countdown.
     CancelPostAction,
     /// What the machine is about to do, if anything, and how long is left.
@@ -929,13 +955,14 @@ pub enum Request {
     /// going down, and a window that opened mid-countdown has missed any
     /// event it was not there for.
     ArmedAction,
-    /// Which port, if any, torrents are actually accepting peers on.
+    /// Which port, if any, torrents are listening on, and whether anybody
+    /// has been seen to reach it.
     ///
-    /// Asked for rather than assumed, because every way of opening a port
-    /// can fail quietly -- the port may be taken, the bind refused, and
-    /// UPnP answered by a router that says yes and forwards nothing. A
-    /// setting that claims to have opened a port is worse than no setting,
-    /// so the window reports this instead of the number somebody typed.
+    /// Asked for rather than read off the setting, because the two can
+    /// differ: a port something else already holds is swapped for a free
+    /// one. Listening is not the same as being reachable, so the second half
+    /// of the answer is kept apart from the first -- see `reached` in the
+    /// reply.
     ///
     /// `None` also means the torrent engine has not started yet, which it
     /// does not until the first torrent. The two are told apart by the
@@ -1094,11 +1121,16 @@ impl Request {
             | Request::EnableQueue { .. }
             | Request::RemoveQueue { .. }
             | Request::AssignQueue { .. }
+            | Request::ReorderJobs { .. }
             // Which files are worth fetching is the same kind of decision
             // as how a queue is arranged -- it decides what the engine
             // spends a connection on -- and not one a paired browser gets
             // to reach for.
             | Request::ChooseTorrentFiles { .. }
+            | Request::FetchInOrder { .. }
+            // Read-only, and still not for a browser: it is a list of
+            // strangers' addresses.
+            | Request::TorrentDetails { .. }
             | Request::StopSeeding { .. }
             | Request::SetJobLimit { .. }
             | Request::SetQueueLimit { .. } => Some("manage queues"),
@@ -1212,6 +1244,13 @@ pub struct JobStatus {
     /// ever slow this download further.
     #[serde(default)]
     pub speed_limit: u64,
+    /// Its place in the order downloads are started in, lowest first.
+    ///
+    /// One order across every queue, though a queue only ever compares its
+    /// own: that way the list on screen and the order things start in are
+    /// the same list.
+    #[serde(default)]
+    pub position: i64,
     /// What a torrent is doing that an ordinary download never does.
     ///
     /// Absent for everything else, which is most things, hence the `Option`
@@ -1243,11 +1282,59 @@ pub struct TorrentView {
     pub seed_stops_in_secs: Option<u64>,
     /// Waiting to be told which files to fetch.
     pub choosing: bool,
+    /// Seconds left to answer before the download gives up, while `choosing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choose_within_secs: Option<u64>,
+    /// Distinct peers heard of so far, connected or not.
+    #[serde(default)]
+    pub known: u32,
+    /// Peers being dialled right now.
+    #[serde(default)]
+    pub connecting: u32,
+    /// Seconds left by the torrent engine's own estimate, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
+    /// How many files it holds, padding aside. Zero until that is known.
+    #[serde(default)]
+    pub file_count: usize,
     /// Every file the torrent holds, once its metadata has arrived.
     ///
-    /// Empty until then, which for a magnet is a swarm lookup away.
+    /// Sent in a status only while `choosing`, when the window needs it to
+    /// ask the question. The rest of the time it is behind
+    /// [`Request::TorrentDetails`], so that a torrent of thousands of files
+    /// is not repeated in full twice a second to nobody.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<TorrentFile>,
+}
+
+/// The parts of a torrent worth a pane of their own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TorrentDetails {
+    pub files: Vec<TorrentFile>,
+    /// Whether `files` carries progress. Not while the files on disk are
+    /// being checked, when the honest figure is "unknown" and not zero.
+    pub files_measured: bool,
+    /// The file being fetched from the front, if one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_order: Option<usize>,
+    pub peers: Vec<TorrentPeer>,
+    /// Scheme, host and port. Never the path, which on a private tracker is
+    /// the account's passkey.
+    pub trackers: Vec<String>,
+}
+
+/// One peer a torrent is connected to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TorrentPeer {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    pub fetched: u64,
+    pub uploaded: u64,
+    /// Whether it dialled this machine rather than being dialled.
+    pub incoming: bool,
 }
 
 /// One file inside a torrent, as the window needs to list it.
@@ -1266,6 +1353,9 @@ pub struct TorrentFile {
     pub padding: bool,
     /// Whether this file is being fetched.
     pub chosen: bool,
+    /// Verified bytes of it on disk.
+    #[serde(default)]
+    pub downloaded: u64,
 }
 
 /// A post-download action counting down, as the window needs to show it.
@@ -1474,6 +1564,13 @@ pub enum Response {
     /// listening, which includes the engine not having started.
     TorrentPort {
         port: Option<u16>,
+        /// A peer from outside this network has dialled in, which proves the
+        /// port is reachable. `false` proves nothing either way.
+        reached: bool,
+    },
+    /// The answer to [`Request::TorrentDetails`].
+    TorrentDetails {
+        details: TorrentDetails,
     },
     /// Recorded; a human must now approve it in the app.
     PairingPending {

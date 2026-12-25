@@ -601,6 +601,7 @@ mod tests {
             queue: None,
             queue_name: None,
             speed_limit: 0,
+            position: 0,
             torrent: None,
         }
     }

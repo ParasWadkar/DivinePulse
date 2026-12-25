@@ -68,6 +68,8 @@ struct JobRecord {
     /// learn a word it has no other use for. It is a job that is running in
     /// every sense except that it is waiting on a person.
     picking: bool,
+    /// When that wait runs out, so the window can count down to it.
+    pick_by: Option<std::time::Instant>,
     /// Which files of a torrent were chosen, by index.
     ///
     /// `None` means nobody was ever asked, which is what makes the whole
@@ -75,6 +77,38 @@ struct JobRecord {
     /// asked and chose nothing, which is refused rather than stored.
     torrent_files: Option<Vec<usize>>,
 }
+
+/// Takes back a question that nobody is waiting for the answer to.
+fn stop_asking(job: &mut JobRecord) {
+    job.picking = false;
+    job.pick_by = None;
+    if let Some(view) = job.status.torrent.as_mut() {
+        view.choosing = false;
+    }
+}
+
+/// One file of a torrent being fetched from the front.
+///
+/// Stops with its owner: dropping this is how it is called off, so taking it
+/// out of the map is the whole of what any caller has to remember.
+struct InOrder {
+    file: usize,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for InOrder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// How many torrents may fetch a file from the front at once.
+///
+/// Each one holds a place in the small pool librqbit checks and writes
+/// pieces with, for as long as it runs. Filling that pool with readers
+/// waiting for pieces would leave nothing to write the pieces they are
+/// waiting for.
+const MAX_IN_ORDER: usize = 3;
 
 /// Shared engine state.
 ///
@@ -189,6 +223,8 @@ struct Inner {
     /// Not `JobRecord::abort`, which `finish` clears the moment a download
     /// completes -- and completing is exactly when seeding starts.
     seeders: Mutex<HashMap<JobId, tokio::task::AbortHandle>>,
+    /// Torrents fetching one file from the front, and the task doing it.
+    readers: Mutex<HashMap<JobId, InOrder>>,
 }
 
 /// Runs downloads on behalf of IPC clients.
@@ -287,6 +323,7 @@ impl Engine {
                 live_torrents: Mutex::new(HashMap::new()),
                 pickers: Mutex::new(HashMap::new()),
                 seeders: Mutex::new(HashMap::new()),
+                readers: Mutex::new(HashMap::new()),
                 queues: Mutex::new(queues),
                 rules: Mutex::new(rules),
                 // Whatever the settings say until the schedule task has
@@ -298,6 +335,7 @@ impl Engine {
             }),
         });
         start_stall_watchdog(Arc::clone(&engine.inner));
+        start_progress_writer(Arc::clone(&engine.inner));
         start_bandwidth_schedule(Arc::clone(&engine.inner));
         engine
     }
@@ -670,6 +708,8 @@ impl Engine {
             error_kind: None,
             queue,
             speed_limit: 0,
+            // Settled as it joins the list; see `next_position`.
+            position: 0,
             // Nothing torrent-shaped is known at this point; `record_torrent`
             // fills it in once the swarm says something.
             torrent: None,
@@ -678,7 +718,7 @@ impl Engine {
             queue_name: None,
         };
 
-        self.inner.jobs.lock().await.insert(
+        self.join_the_list(
             id,
             JobRecord {
                 status,
@@ -690,11 +730,68 @@ impl Engine {
                 attempts: 0,
                 last_progress: std::time::Instant::now(),
                 picking: false,
+                pick_by: None,
                 torrent_files: None,
             },
-        );
+        )
+        .await;
         pump(Arc::clone(&self.inner)).await;
         Response::Accepted { id }
+    }
+
+    /// Adds a job to the list, after everything already in it.
+    ///
+    /// The one way in, because the place in the order has to be worked out
+    /// under the same lock that adds it: two downloads arriving together
+    /// would otherwise be given the same one.
+    async fn join_the_list(&self, id: JobId, mut record: JobRecord) {
+        let position = {
+            let mut jobs = self.inner.jobs.lock().await;
+            let position =
+                jobs.values().map(|job| job.status.position).max().map_or(0, |last| last + 1);
+            record.status.position = position;
+            jobs.insert(id, record);
+            position
+        };
+        write_positions(&self.inner, &[(id, position)]).await;
+    }
+
+    /// Puts downloads in the order somebody dragged them into.
+    ///
+    /// What is already running stays running: this decides what starts next,
+    /// and stopping a transfer to start another would throw away the very
+    /// thing the drag was meant to hurry.
+    async fn reorder_jobs(&self, order: Vec<JobId>) -> Response {
+        let moved = {
+            let mut jobs = self.inner.jobs.lock().await;
+            // The rest keep the order they had, after everything named. Only
+            // those with something left to do: a finished row's place means
+            // nothing, and rewriting History's would be churn.
+            let mut rest: Vec<(i64, JobId)> = jobs
+                .iter()
+                .filter(|(id, job)| {
+                    !order.contains(id)
+                        && !matches!(job.status.state, JobState::Completed | JobState::Cancelled)
+                })
+                .map(|(id, job)| (job.status.position, *id))
+                .collect();
+            rest.sort_by_key(|(position, id)| (*position, id.0));
+
+            let mut moved = Vec::new();
+            let mut place = 0;
+            for id in order.into_iter().chain(rest.into_iter().map(|(_, id)| id)) {
+                // One that has gone since the list was drawn is not a fault.
+                let Some(job) = jobs.get_mut(&id) else { continue };
+                if job.status.position != place {
+                    job.status.position = place;
+                    moved.push((id, place));
+                }
+                place += 1;
+            }
+            moved
+        };
+        write_positions(&self.inner, &moved).await;
+        self.status(None).await
     }
 
     /// How many jobs have been handed a slot and not yet finished.
@@ -878,7 +975,10 @@ impl Engine {
             note: None,
             error_kind: None,
             queue,
-            speed_limit: 0,
+            // Shown because it is in force: the limiter above was built
+            // with it.
+            speed_limit: row.speed_limit.max(0) as u64,
+            position: 0,
             // Nothing torrent-shaped is known at this point; `record_torrent`
             // fills it in once the swarm says something.
             torrent: None,
@@ -889,7 +989,7 @@ impl Engine {
 
         self.inner.claimed.lock().await.insert(destination.clone());
         self.inner.rows.lock().await.insert(id, row.id);
-        self.inner.jobs.lock().await.insert(
+        self.join_the_list(
             id,
             JobRecord {
                 status,
@@ -901,9 +1001,13 @@ impl Engine {
                 attempts: 0,
                 last_progress: std::time::Instant::now(),
                 picking: false,
-                torrent_files: None,
+                pick_by: None,
+                // Whatever was chosen the first time. Asking again would be
+                // the better of the two mistakes, but the answer is known.
+                torrent_files: chosen_files(row.torrent_files.as_deref()),
             },
-        );
+        )
+        .await;
 
         write_state(&self.inner, id, JobState::Queued, None).await;
         pump(Arc::clone(&self.inner)).await;
@@ -987,6 +1091,7 @@ impl Engine {
                 queue_name: None,
                 // Whatever cap it was under before the restart.
                 speed_limit: row.speed_limit.max(0) as u64,
+                position: 0,
                 // A restored torrent says nothing about its swarm until it
                 // is running again and `record_torrent` hears from it.
                 torrent: None,
@@ -1000,7 +1105,7 @@ impl Engine {
                 .await
                 .insert(PathBuf::from(&row.output_dir).join(&row.filename));
             self.inner.rows.lock().await.insert(id, row.id);
-            self.inner.jobs.lock().await.insert(
+            self.join_the_list(
                 id,
                 JobRecord {
                     status,
@@ -1012,12 +1117,14 @@ impl Engine {
                     attempts: 0,
                     last_progress: std::time::Instant::now(),
                     picking: false,
+                    pick_by: None,
                     // Whatever was chosen before the restart, so a resumed
                     // torrent does not quietly start fetching the files
                     // somebody had left out.
                     torrent_files: chosen_files(row.torrent_files.as_deref()),
                 },
-            );
+            )
+            .await;
             restored += 1;
         }
 
@@ -1038,9 +1145,24 @@ impl Engine {
             Some(wanted) => jobs.get(&wanted).map(|job| job.status.clone()).into_iter().collect(),
             None => jobs.values().map(|job| job.status.clone()).collect(),
         };
+        // They come out of a map, whose order is nobody's and can change
+        // between two calls. The order they start in is the one that means
+        // something; the id settles a tie.
+        listed.sort_by_key(|job| (job.position, job.id.0));
         // Filled in here rather than stored on the job, so renaming a queue
         // shows up on everything in it without touching a single record.
         for job in &mut listed {
+            if let Some(view) = job.torrent.as_mut() {
+                // The whole list only while somebody is being asked about
+                // it. See `TorrentView::files`.
+                if !view.choosing {
+                    view.files.clear();
+                }
+                view.choose_within_secs = jobs
+                    .get(&job.id)
+                    .and_then(|record| record.pick_by)
+                    .map(|by| by.saturating_duration_since(std::time::Instant::now()).as_secs());
+            }
             job.queue_name = job
                 .queue
                 .and_then(|id| crate::queues::find(&queues, id))
@@ -1115,10 +1237,16 @@ impl Engine {
                     // waits for the user instead.
                     job.waiting = false;
                     job.attempts = 0;
+                    stop_asking(job);
                     Response::Accepted { id }
                 }
             }
         };
+        // The question goes with the task that was waiting on it. Left
+        // behind, the row would go on saying it wants an answer that nobody
+        // is listening for; resuming asks it again.
+        self.inner.pickers.lock().await.remove(&id);
+        self.inner.readers.lock().await.remove(&id);
         // Aborting the task is enough to stop every other kind of download,
         // because the task *is* the download. A torrent is not: it lives in
         // the session and would carry on talking to peers at full speed
@@ -1131,6 +1259,7 @@ impl Engine {
         }
 
         write_state(&self.inner, id, JobState::Paused, None).await;
+        write_progress(&self.inner, Some(id)).await;
         // A slot has just come free.
         pump(Arc::clone(&self.inner)).await;
         outcome
@@ -1218,10 +1347,14 @@ impl Engine {
                     record.status.error = None;
                     record.status.error_kind = None;
                     record.waiting = false;
+                    stop_asking(record);
                     record.claimed.clone()
                 }
             }
         };
+
+        self.inner.pickers.lock().await.remove(&id);
+        self.inner.readers.lock().await.remove(&id);
 
         // After the abort, so the writer is not still holding them.
         if let Some(path) = claimed {
@@ -1434,6 +1567,70 @@ fn looks_stalled(job: &JobRecord) -> bool {
     job.status.state == JobState::Running
         && job.last_progress.elapsed() >= STALL_AFTER
         && idm_torrent::Source::parse(&job.config.url).is_none()
+}
+
+/// How often how far a download has got is written down.
+///
+/// Seldom, because it is only for the next start: what decides where a
+/// download resumes is on disk beside it. What this buys is a list that says
+/// 60% rather than 0% until that has been read.
+const WRITE_PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Writes down where jobs stand in the order, so a restart keeps it.
+async fn write_positions(inner: &Inner, positions: &[(JobId, i64)]) {
+    let Some(store) = inner.store.clone() else { return };
+    let rows = inner.rows.lock().await.clone();
+    for (id, position) in positions {
+        let Some(row) = rows.get(id) else { continue };
+        if let Err(error) = store.set_job_position(*row, *position) {
+            tracing::warn!(%error, "could not record the order of the downloads");
+        }
+    }
+}
+
+/// Records how far downloads have got: the running ones, or just `only`.
+///
+/// Until 0.5.0 this was written once, at the end, so anything interrupted
+/// came back claiming to have nothing.
+async fn write_progress(inner: &Inner, only: Option<JobId>) {
+    let Some(store) = inner.store.clone() else { return };
+    // The two locks in turn, never one inside the other: no other code here
+    // takes `rows` under `jobs`.
+    let got: Vec<(JobId, u64, Option<u64>)> = inner
+        .jobs
+        .lock()
+        .await
+        .iter()
+        .filter(|(id, job)| match only {
+            Some(only) => **id == only,
+            None => job.status.state == JobState::Running,
+        })
+        // Nothing yet is nothing worth writing, and a restored download that
+        // has not looked at its files would overwrite the last good figure.
+        .filter(|(_, job)| job.status.downloaded > 0)
+        .map(|(id, job)| (*id, job.status.downloaded, job.status.total))
+        .collect();
+    let rows = inner.rows.lock().await.clone();
+    for (id, downloaded, total) in got {
+        let Some(row) = rows.get(&id) else { continue };
+        if let Err(error) = store.note_progress(*row, downloaded, total) {
+            tracing::warn!(%error, "could not record how far a download has got");
+        }
+    }
+}
+
+fn start_progress_writer(inner: Arc<Inner>) {
+    // No runtime, nothing running: see `start_stall_watchdog`.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(WRITE_PROGRESS_EVERY);
+        loop {
+            tick.tick().await;
+            write_progress(&inner, None).await;
+        }
+    });
 }
 
 fn start_stall_watchdog(inner: Arc<Inner>) {
@@ -1906,12 +2103,28 @@ async fn run_torrent(
             // fetched, unpicking it is a deletion rather than a choice.
             let chosen = settle_files(inner, id, &listing).await?;
 
+            // Read as late as it can be, so a cap set while the files were
+            // being chosen is the one that counts.
+            let cap = inner.jobs.lock().await.get(&id).map_or(0, |job| job.status.speed_limit);
             let torrent = Arc::new(
                 session
-                    .start_listed(&listing, &output_dir, chosen.as_deref())
+                    .start_listed(&listing, &output_dir, chosen.as_deref(), cap)
                     .await
                     .map_err(Failure::from_transport)?,
             );
+            if cap > 0
+                && !torrent.takes_its_own_cap()
+                && let Some(record) = inner.jobs.lock().await.get_mut(&id)
+            {
+                // Said, because the row still shows the cap somebody set and
+                // the speed is about to disagree with it.
+                record.status.note = Some(
+                    "The speed cap on this torrent does not survive a restart, so it is running \
+                     without one."
+                        .to_owned(),
+                );
+                record.status.speed_limit = 0;
+            }
             adopt_torrent_destination(inner, id, &listing, &output_dir).await;
             inner.live_torrents.lock().await.insert(id, Arc::clone(&torrent));
             torrent
@@ -1944,9 +2157,23 @@ async fn run_torrent(
                 inner.live_torrents.lock().await.remove(&id);
                 return Err(Failure::from_transport(reason));
             }
+            // Held paused from before a restart: librqbit put it back the way
+            // it left it, and asking for the torrent again does not start it.
+            // Only while the job itself is running, since pausing sets that
+            // first and this must not undo somebody's Pause.
+            idm_torrent::Phase::Paused => {
+                let wanted = inner
+                    .jobs
+                    .lock()
+                    .await
+                    .get(&id)
+                    .is_some_and(|job| job.status.state == JobState::Running);
+                if wanted && let Err(error) = torrent.resume().await {
+                    tracing::warn!(%error, "could not start a torrent that was held paused");
+                }
+            }
             // `Preparing` is fetching metadata or checking files on disk,
-            // `Paused` can only be seen here if something outside this loop
-            // paused it, and neither is a reason to stop watching.
+            // which is no reason to stop watching.
             _ => {}
         }
     }
@@ -1984,12 +2211,18 @@ async fn begin_seeding(
         let _using = TorrentUse::begin(&inner);
         apply_upload_limit(&inner).await;
 
-        let settings = inner.settings.lock().await.clone();
         let started = tokio::time::Instant::now();
         let mut ticker = tokio::time::interval(SEED_POLL);
 
         loop {
             ticker.tick().await;
+            // Every time round, so that changing a target reaches a torrent
+            // already seeding -- which is the one somebody changing it is
+            // looking at -- and switching seeding off stops it.
+            let settings = inner.settings.lock().await.clone();
+            if !settings.seed_after_download {
+                break;
+            }
             let progress = torrent.progress();
             record_torrent(&inner, id, &progress);
 
@@ -2099,13 +2332,12 @@ async fn settle_files(
         listing.files.iter().filter(|file| !file.padding).collect();
 
     // Already answered -- on a previous run, before a restart.
-    if let Some(chosen) = inner.jobs.lock().await.get(&id).and_then(|job| job.torrent_files.clone())
-    {
-        return Ok(Some(chosen));
-    }
-    // Nothing to choose between.
-    if offerable.len() < 2 {
-        return Ok(None);
+    let answered = inner.jobs.lock().await.get(&id).and_then(|job| job.torrent_files.clone());
+    // Nothing to choose between, or already chosen. The list is recorded
+    // either way: it is what the files pane is drawn from.
+    if answered.is_some() || offerable.len() < 2 {
+        publish_files(inner, id, listing, false).await;
+        return Ok(answered);
     }
 
     let (tell, told) = tokio::sync::oneshot::channel();
@@ -2143,8 +2375,10 @@ async fn publish_files(
         return;
     };
     record.picking = choosing;
+    record.pick_by = choosing.then(|| std::time::Instant::now() + PICK_TIMEOUT);
     let view = record.status.torrent.get_or_insert_with(Default::default);
     view.choosing = choosing;
+    view.file_count = listing.files.iter().filter(|file| !file.padding).count();
     view.files = listing
         .files
         .iter()
@@ -2153,9 +2387,14 @@ async fn publish_files(
             path: file.path.clone(),
             length: file.length,
             padding: file.padding,
-            // Everything, until somebody says otherwise: that is what
+            // What was chosen; failing that what the link suggested, while
+            // the question is open; failing that everything, which is what
             // starting without being asked would have done.
-            chosen: chosen_now.as_ref().is_none_or(|chosen| chosen.contains(&file.index)),
+            chosen: chosen_now
+                .as_ref()
+                .or(listing.suggested.as_ref().filter(|_| choosing))
+                .is_none_or(|chosen| chosen.contains(&file.index)),
+            downloaded: 0,
         })
         .collect();
 }
@@ -2278,6 +2517,17 @@ fn record_torrent(inner: &Inner, id: JobId, progress: &idm_torrent::Progress) {
         view.upload_bytes_per_sec = progress.upload_bytes_per_sec;
         view.seeders = progress.seeders;
         view.leechers = progress.leechers;
+        view.known = progress.known;
+        view.connecting = progress.connecting;
+        view.eta_secs = progress.eta.map(|left| left.as_secs());
+        // Lined up by index, padding and all. A list of another length is
+        // the empty one librqbit gives while it is checking: not a report
+        // that everything has gone, so the last figures stand.
+        if progress.file_progress.len() == view.files.len() {
+            for (file, downloaded) in view.files.iter_mut().zip(&progress.file_progress) {
+                file.downloaded = *downloaded;
+            }
+        }
     }
 }
 
@@ -2535,14 +2785,16 @@ async fn pump_inner(inner: Arc<Inner>) {
                 }
             }
 
-            // Oldest first: ids are handed out in order, so that is the
-            // order they were asked for in.
-            let mut waiting: Vec<(JobId, Option<i64>)> = jobs
+            // In the order they stand in, which is the order they were asked
+            // for in until somebody drags one.
+            let mut waiting: Vec<(i64, JobId, Option<i64>)> = jobs
                 .iter()
                 .filter(|(_, job)| job.waiting && job.status.state == JobState::Queued)
-                .map(|(id, job)| (*id, job.queue))
+                .map(|(id, job)| (job.status.position, *id, job.queue))
                 .collect();
-            waiting.sort_by_key(|(id, _)| id.0);
+            waiting.sort_by_key(|(position, id, _)| (*position, id.0));
+            let waiting: Vec<(JobId, Option<i64>)> =
+                waiting.into_iter().map(|(_, id, queue)| (id, queue)).collect();
 
             // The first that *may* start, which is not always the first
             // waiting: see `queues::next_to_start`.
@@ -2761,13 +3013,15 @@ async fn finish(
         record.abort = None;
     }
 
+    // The state first. Once the row is finished the progress writer leaves it
+    // alone, so whatever it had in hand cannot land on top of the final size.
+    write_state(inner, id, state, failure.as_ref().map(outcome_of)).await;
     if let Some((store, row)) = row_of(inner, id).await
         && let Some(total) = total
         && let Err(error) = store.update_progress(row, total, Some(total))
     {
         tracing::warn!(%error, "could not record the final size");
     }
-    write_state(inner, id, state, failure.as_ref().map(outcome_of)).await;
 }
 
 impl Engine {
@@ -3010,11 +3264,20 @@ impl Engine {
     /// Moves a download into a queue, or out of one.
     /// Caps one download's rate, now rather than when it next starts.
     async fn set_job_limit(&self, id: JobId, bytes_per_sec: u64) -> Response {
+        let live = self.inner.live_torrents.lock().await.contains_key(&id);
         let limiter = {
             let mut jobs = self.inner.jobs.lock().await;
             let Some(record) = jobs.get_mut(&id) else {
                 return Response::Rejected { reason: "there is no such download".into() };
             };
+            // The torrent engine takes a torrent's cap once, as it adds it.
+            // Refused rather than stored, because a number that changes
+            // nothing looks exactly like one that worked.
+            if live {
+                return Response::Rejected {
+                    reason: "a torrent's speed cap can only be set before it starts".into(),
+                };
+            }
             record.status.speed_limit = bytes_per_sec;
             record.config.fetch.limiter.clone()
         };
@@ -3068,16 +3331,39 @@ impl Engine {
         // Taken, not peeked at: the sender is good for one answer, and
         // leaving it in place would let a second request find a channel
         // nobody is listening to any more.
-        let Some(tell) = self.inner.pickers.lock().await.remove(&id) else {
-            return Response::Rejected {
-                reason: "that download is not waiting for a choice of files".into(),
+        let tell = self.inner.pickers.lock().await.remove(&id);
+        if tell.is_none() {
+            // Nobody is waiting, so this is a change of mind about a torrent
+            // already going. Put to the torrent engine first: it can refuse,
+            // and a choice recorded but not in force would come true at the
+            // next restart, long after anybody remembered making it.
+            let finished = self
+                .inner
+                .jobs
+                .lock()
+                .await
+                .get(&id)
+                .is_some_and(|job| job.status.state == JobState::Completed);
+            let torrent = self.inner.live_torrents.lock().await.get(&id).cloned();
+            let Some(torrent) = torrent.filter(|_| !finished) else {
+                return Response::Rejected {
+                    reason: "that download is not waiting for a choice of files".into(),
+                };
             };
-        };
+            if let Err(error) = torrent.choose(&chosen).await {
+                return Response::Rejected { reason: error.to_string() };
+            }
+        }
 
-        // Recorded before it is acted on, so a crash between the two leaves
-        // the choice made rather than the download started blind.
+        // Recorded before a waiting torrent is told, so a crash between the
+        // two leaves the choice made rather than the download started blind.
         if let Some(record) = self.inner.jobs.lock().await.get_mut(&id) {
             record.torrent_files = Some(chosen.clone());
+            if let Some(view) = record.status.torrent.as_mut() {
+                for file in &mut view.files {
+                    file.chosen = chosen.contains(&file.index);
+                }
+            }
         }
         if let (Some(store), Some(row)) =
             (self.inner.store.clone(), self.inner.rows.lock().await.get(&id).copied())
@@ -3089,10 +3375,106 @@ impl Engine {
 
         // The receiver is gone only if the job stopped waiting -- cancelled,
         // or timed out between the lookup above and here.
-        if tell.send(chosen).is_err() {
+        if let Some(tell) = tell
+            && tell.send(chosen).is_err()
+        {
             return Response::Rejected { reason: "that download is no longer waiting".into() };
         }
         self.status(Some(id)).await
+    }
+
+    /// A torrent's files, peers and trackers, for somebody looking at them.
+    async fn torrent_details(&self, id: JobId) -> Response {
+        let Some(files) = self
+            .inner
+            .jobs
+            .lock()
+            .await
+            .get(&id)
+            .and_then(|job| job.status.torrent.as_ref())
+            .map(|view| view.files.clone())
+        else {
+            return Response::Rejected { reason: "there is nothing more to say about it".into() };
+        };
+        let torrent = self.inner.live_torrents.lock().await.get(&id).cloned();
+        let in_order = self.inner.readers.lock().await.get(&id).map(|reader| reader.file);
+
+        Response::TorrentDetails {
+            details: idm_ipc::TorrentDetails {
+                // Nothing measured yet, or nothing there: only the first of
+                // those is worth telling apart, and only while it runs.
+                files_measured: torrent
+                    .as_ref()
+                    .is_none_or(|torrent| !torrent.progress().file_progress.is_empty()),
+                files,
+                in_order,
+                peers: torrent
+                    .as_ref()
+                    .map(|torrent| torrent.peers())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|peer| idm_ipc::TorrentPeer {
+                        address: peer.address,
+                        client: peer.client,
+                        transport: peer.transport,
+                        fetched: peer.fetched,
+                        uploaded: peer.uploaded,
+                        incoming: peer.incoming,
+                    })
+                    .collect(),
+                trackers: torrent.map(|torrent| torrent.trackers()).unwrap_or_default(),
+            },
+        }
+    }
+
+    /// Fetches one file of a torrent from the front, or stops doing so.
+    async fn fetch_in_order(&self, id: JobId, file: Option<usize>) -> Response {
+        let Some(file) = file else {
+            self.inner.readers.lock().await.remove(&id);
+            return self.torrent_details(id).await;
+        };
+        let wanted = self
+            .inner
+            .jobs
+            .lock()
+            .await
+            .get(&id)
+            .filter(|job| job.status.state == JobState::Running)
+            .and_then(|job| job.status.torrent.as_ref())
+            .and_then(|view| view.files.iter().find(|listed| listed.index == file))
+            .is_some_and(|listed| listed.chosen && !listed.padding);
+        let torrent = self.inner.live_torrents.lock().await.get(&id).cloned();
+        let Some(torrent) = torrent.filter(|_| wanted) else {
+            return Response::Rejected {
+                reason: "only a file being fetched right now can be put in order".into(),
+            };
+        };
+
+        {
+            let mut readers = self.inner.readers.lock().await;
+            // One per torrent, so asking for another file moves on to it.
+            readers.remove(&id);
+            if readers.len() >= MAX_IN_ORDER {
+                return Response::Rejected {
+                    reason: format!(
+                        "{MAX_IN_ORDER} torrents are already fetching a file in order; stop one \
+                         of them first"
+                    ),
+                };
+            }
+            let inner = Arc::clone(&self.inner);
+            let task = tokio::spawn(async move {
+                if let Err(error) = torrent.fetch_in_order(file).await {
+                    tracing::warn!(%error, "stopped fetching a file in order");
+                }
+                let mut readers = inner.readers.lock().await;
+                if readers.get(&id).is_some_and(|reader| reader.file == file) {
+                    readers.remove(&id);
+                }
+            });
+            readers.insert(id, InOrder { file, task: task.abort_handle() });
+        }
+        self.torrent_details(id).await
     }
 
     async fn assign_queue(&self, id: JobId, queue: Option<i64>) -> Response {
@@ -3109,14 +3491,14 @@ impl Engine {
                 Some(job) => {
                     job.queue = queue;
                     job.status.queue = queue;
-                    true
+                    Some(job.status.position)
                 }
-                None => false,
+                None => None,
             }
         };
-        if !moved {
+        let Some(position) = moved else {
             return Response::Rejected { reason: "there is no such download".into() };
-        }
+        };
 
         if let (Some(store), Some(row)) =
             (self.inner.store.clone(), self.inner.rows.lock().await.get(&id).copied())
@@ -3124,6 +3506,10 @@ impl Engine {
         {
             tracing::warn!(%error, "could not record the queue change");
         }
+        // The store sends anything assigned to a queue to the back of it.
+        // Here changing queue is not a change of place, so its own is put
+        // back.
+        write_positions(&self.inner, &[(id, position)]).await;
 
         // Taking a download out of a queue, or into one with room, may mean
         // it can start now.
@@ -3675,6 +4061,7 @@ impl Engine {
         // on the ones started afterwards — the usual reason for changing a
         // limit is that a download already running is in the way.
         apply_schedule(&self.inner).await;
+        apply_upload_limit(&self.inner).await;
         // After the new settings are in place, so a supervisor woken by
         // this reads what was saved, never what it was replacing.
         let _ = self.inner.settings_saved.send(());
@@ -4012,15 +4399,23 @@ impl Handler for Engine {
             }
             Request::CancelPostAction => self.cancel_post_action().await,
             Request::ArmedAction => self.armed_action().await,
-            Request::TorrentPort => Response::TorrentPort {
+            Request::TorrentPort => {
                 // The session, not the setting. It does not exist until the
                 // first torrent, and when it does exist the port it got may
                 // not be the one that was asked for.
-                port: match self.inner.torrents.lock().await.as_ref() {
-                    Some(session) => session.listening_on(),
-                    None => None,
-                },
-            },
+                //
+                // Not waited for. The slot is held for as long as a session
+                // takes to start, and every snapshot asks this: waiting
+                // would freeze the whole window behind the first torrent.
+                let session = self.inner.torrents.try_lock().ok().and_then(|slot| slot.clone());
+                Response::TorrentPort {
+                    port: session.as_ref().and_then(|session| session.listening_on()),
+                    reached: session.is_some_and(|session| session.has_been_reached()),
+                }
+            }
+            Request::ReorderJobs { order } => self.reorder_jobs(order).await,
+            Request::TorrentDetails { id } => self.torrent_details(id).await,
+            Request::FetchInOrder { id, file } => self.fetch_in_order(id, file).await,
             Request::PeekArchive { url } => self.peek_archive(url).await,
             Request::GrabLinks { url, follow } => self.grab_links(url, follow).await,
             Request::ExportList => self.export_list().await,
@@ -4129,6 +4524,7 @@ mod tests {
             error_kind: None,
             queue: None,
             speed_limit: 0,
+            position: 0,
             torrent: None,
             queue_name: None,
         };
@@ -4142,6 +4538,7 @@ mod tests {
             attempts: 0,
             last_progress: std::time::Instant::now() - quiet_for,
             picking: false,
+            pick_by: None,
             torrent_files: None,
         }
     }
@@ -4199,6 +4596,10 @@ mod tests {
             peers: 7,
             seeders: 4,
             leechers: 3,
+            known: 40,
+            connecting: 2,
+            eta: Some(std::time::Duration::from_secs(90)),
+            file_progress: Vec::new(),
         }
     }
 
@@ -4246,6 +4647,241 @@ mod tests {
         assert_eq!(job.status.downloaded, 4 << 20);
         // Peers, on the field every other download uses for connections.
         assert_eq!(job.status.connections, 7);
+    }
+
+    /// A torrent of two real files, one missing from disk, already running
+    /// in a session that touches no network.
+    async fn a_running_torrent(engine: &Arc<Engine>, dir: &Path) -> (JobId, Vec<usize>) {
+        let folder = dir.join("Two.Files");
+        std::fs::create_dir_all(&folder).unwrap();
+        // Bencode by hand: enough of a torrent to have two files in it, whose
+        // pieces nothing on disk will ever match.
+        let info = "d5:filesld6:lengthi20000e4:pathl5:a.mkveed6:lengthi20000e4:pathl5:b.mkveee\
+                    4:name9:Two.Files12:piece lengthi16384e6:pieces60:"
+            .to_owned()
+            + &"0".repeat(60)
+            + "e";
+        let file = dir.join("two.torrent");
+        std::fs::write(&file, format!("d4:info{info}e")).unwrap();
+
+        let session = parked_session(dir).await;
+        *engine.inner.torrents.lock().await = Some(Arc::clone(&session));
+        let source = idm_torrent::Source::parse(file.to_str().unwrap()).unwrap();
+        let listing = session.inspect(&source).await.unwrap();
+
+        let id = JobId(engine.inner.next_id.fetch_add(1, Ordering::SeqCst));
+        engine
+            .inner
+            .jobs
+            .lock()
+            .await
+            .insert(id, gone_quiet(file.to_str().unwrap(), std::time::Duration::ZERO));
+        publish_files(&engine.inner, id, &listing, false).await;
+        let torrent =
+            Arc::new(session.start_listed(&listing, &folder, None, 0).await.expect("should start"));
+        for _ in 0..200 {
+            if torrent.progress().phase != idm_torrent::Phase::Preparing {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        record_torrent(&engine.inner, id, &torrent.progress());
+        engine.inner.live_torrents.lock().await.insert(id, torrent);
+        (id, listing.files.iter().map(|file| file.index).collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn which_files_are_wanted_can_change_while_a_torrent_runs() {
+        let (dir, engine) = engine();
+        let (id, files) = a_running_torrent(&engine, dir.path()).await;
+
+        let reply = engine
+            .handle(&desktop(), Request::ChooseTorrentFiles { id, files: vec![files[1]] })
+            .await;
+        assert!(matches!(reply, Response::Status { .. }), "{reply:?}");
+
+        let Response::TorrentDetails { details } =
+            engine.handle(&desktop(), Request::TorrentDetails { id }).await
+        else {
+            panic!("a running torrent should have details");
+        };
+        let chosen: Vec<bool> = details.files.iter().map(|file| file.chosen).collect();
+        assert_eq!(chosen, [false, true]);
+        assert_eq!(
+            engine.inner.jobs.lock().await.get(&id).unwrap().torrent_files,
+            Some(vec![files[1]]),
+            "a restart should come back to the new choice"
+        );
+
+        // Refused by the torrent engine, so not recorded as though it took.
+        let reply =
+            engine.handle(&desktop(), Request::ChooseTorrentFiles { id, files: vec![99] }).await;
+        assert!(matches!(reply, Response::Rejected { .. }), "{reply:?}");
+        assert_eq!(
+            engine.inner.jobs.lock().await.get(&id).unwrap().torrent_files,
+            Some(vec![files[1]])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_file_can_be_fetched_from_the_front_and_let_go_again() {
+        let (dir, engine) = engine();
+        let (id, files) = a_running_torrent(&engine, dir.path()).await;
+
+        let ask = async |file| engine.handle(&desktop(), Request::FetchInOrder { id, file }).await;
+        let Response::TorrentDetails { details } = ask(Some(files[0])).await else {
+            panic!("a wanted file should be accepted");
+        };
+        assert_eq!(details.in_order, Some(files[0]));
+        // Asking for another moves on to it rather than adding a second.
+        let Response::TorrentDetails { details } = ask(Some(files[1])).await else {
+            panic!("a wanted file should be accepted");
+        };
+        assert_eq!(details.in_order, Some(files[1]));
+        let Response::TorrentDetails { details } = ask(None).await else {
+            panic!("letting go is always allowed");
+        };
+        assert_eq!(details.in_order, None);
+        assert!(matches!(ask(Some(99)).await, Response::Rejected { .. }), "no such file");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_torrent_already_running_refuses_a_speed_cap_rather_than_ignoring_it() {
+        let (dir, engine) = engine();
+        let (id, _) = a_running_torrent(&engine, dir.path()).await;
+        let reply =
+            engine.handle(&desktop(), Request::SetJobLimit { id, bytes_per_sec: 1 << 20 }).await;
+        assert!(matches!(reply, Response::Rejected { .. }), "{reply:?}");
+        assert_eq!(engine.inner.jobs.lock().await.get(&id).unwrap().status.speed_limit, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_file_list_travels_only_while_it_is_being_asked_about() {
+        let (dir, engine) = engine();
+        let (id, _) = a_running_torrent(&engine, dir.path()).await;
+        let view = |response| match response {
+            Response::Status { jobs } => jobs[0].torrent.clone().unwrap(),
+            other => panic!("expected a status, got {other:?}"),
+        };
+        let quiet = view(engine.status(Some(id)).await);
+        assert!(quiet.files.is_empty(), "nobody asked");
+        assert_eq!(quiet.file_count, 2);
+        assert_eq!(quiet.choose_within_secs, None);
+
+        {
+            let mut jobs = engine.inner.jobs.lock().await;
+            let job = jobs.get_mut(&id).unwrap();
+            job.status.torrent.as_mut().unwrap().choosing = true;
+            job.pick_by = Some(std::time::Instant::now() + PICK_TIMEOUT);
+        }
+        let asking = view(engine.status(Some(id)).await);
+        assert_eq!(asking.files.len(), 2);
+        assert!(asking.choose_within_secs.unwrap() > 200);
+
+        // Pausing takes the question down with the task that asked it.
+        engine.handle(&desktop(), Request::Pause { id }).await;
+        assert!(!view(engine.status(Some(id)).await).choosing);
+    }
+
+    /// The ids in the order the engine reports them.
+    async fn listed(engine: &Arc<Engine>) -> Vec<JobId> {
+        match engine.handle(&desktop(), Request::Status { id: None }).await {
+            Response::Status { jobs } => jobs.iter().map(|job| job.id).collect(),
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_are_listed_in_the_order_they_were_added() {
+        let (_dir, engine) = engine();
+        let mut added = Vec::new();
+        for n in 0..12 {
+            added.push(one_job(&engine, &format!("https://example.invalid/{n}.bin")).await);
+        }
+        for _ in 0..5 {
+            assert_eq!(listed(&engine).await, added, "and the same every time it is asked");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dragged_download_starts_before_an_older_one() {
+        let (_dir, engine) = engine();
+        set_limit(&engine, 1).await;
+        let running = one_job(&engine, "https://example.invalid/a.bin").await;
+        let older = one_job(&engine, "https://example.invalid/b.bin").await;
+        let newer = one_job(&engine, "https://example.invalid/c.bin").await;
+
+        engine
+            .handle(&desktop(), Request::ReorderJobs { order: vec![newer, running, older] })
+            .await;
+        assert_eq!(listed(&engine).await, [newer, running, older]);
+
+        // The slot opens, however the first one ended.
+        engine.handle(&desktop(), Request::Cancel { id: running }).await;
+        let jobs = engine.inner.jobs.lock().await;
+        assert!(!jobs.get(&newer).unwrap().waiting, "the one dragged up should have started");
+        assert!(jobs.get(&older).unwrap().waiting, "and the older one should still be waiting");
+    }
+
+    #[tokio::test]
+    async fn anything_left_out_of_a_new_order_keeps_its_place_at_the_end() {
+        // A download added while somebody was dragging is not in the order
+        // they send, and must neither vanish nor jump the ones that are.
+        let (_dir, engine) = engine();
+        set_limit(&engine, 1).await;
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            ids.push(one_job(&engine, &format!("https://example.invalid/{n}.bin")).await);
+        }
+        let order = vec![ids[2], JobId(999), ids[0]];
+        engine.handle(&desktop(), Request::ReorderJobs { order }).await;
+        assert_eq!(listed(&engine).await, [ids[2], ids[0], ids[1], ids[3]]);
+    }
+
+    #[tokio::test]
+    async fn the_order_survives_a_restart_and_a_change_of_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::open(&dir.path().join("state.sqlite3")).unwrap());
+        let queue = store.upsert_queue("overnight", 1).unwrap();
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+        set_limit(&engine, 1).await;
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c"] {
+            ids.push(one_job(&engine, &format!("https://example.invalid/{name}.bin")).await);
+        }
+        let order = vec![ids[2], ids[0], ids[1]];
+        engine.handle(&desktop(), Request::ReorderJobs { order }).await;
+        engine.handle(&desktop(), Request::AssignQueue { id: ids[2], queue: Some(queue) }).await;
+
+        let names: Vec<String> =
+            store.unfinished_jobs().unwrap().into_iter().map(|job| job.filename).collect();
+        assert_eq!(names, ["c.bin", "a.bin", "b.bin"]);
+    }
+
+    #[tokio::test]
+    async fn how_far_a_download_got_is_written_down_before_it_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::open(&dir.path().join("state.sqlite3")).unwrap());
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+        let row = store
+            .add_job(&idm_store::NewJob { url: "https://x.invalid/a".into(), ..Default::default() })
+            .unwrap();
+        let id = JobId(1);
+        let mut job = gone_quiet("https://x.invalid/a", ZERO);
+        job.status.downloaded = 4096;
+        job.status.total = Some(8192);
+        engine.inner.jobs.lock().await.insert(id, job);
+        engine.inner.rows.lock().await.insert(id, row);
+
+        write_progress(&engine.inner, None).await;
+        let stored = store.job(row).unwrap().unwrap();
+        assert_eq!((stored.downloaded, stored.total), (4096, Some(8192)));
+
+        // A restored download that has not looked at its files yet knows
+        // nothing, and must not write that over what is known.
+        engine.inner.jobs.lock().await.get_mut(&id).unwrap().status.downloaded = 0;
+        write_progress(&engine.inner, None).await;
+        assert_eq!(store.job(row).unwrap().unwrap().downloaded, 4096);
     }
 
     #[tokio::test]

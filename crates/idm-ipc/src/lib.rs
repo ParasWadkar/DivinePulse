@@ -14,7 +14,8 @@ pub use protocol::{
     ArchiveEntryView, ArmedView, BandwidthRuleView, CredentialScope, CredentialView,
     DEFAULT_RPC_PORT, DEFAULT_WEB_PORT, DownloadRequest, GrabDepth, GrabbedLinkView, JobId,
     JobState, JobStatus, PairedClient, PendingPairing, PostActionSetting, ProxySetting, Request,
-    Response, ScheduleNow, SecretString, Settings, TorrentFile, TorrentView,
+    Response, ScheduleNow, SecretString, Settings, TorrentDetails, TorrentFile, TorrentPeer,
+    TorrentView,
 };
 pub use security::{Endpoint, SessionToken, endpoint_path, random_pipe_name, state_dir};
 pub use server::{

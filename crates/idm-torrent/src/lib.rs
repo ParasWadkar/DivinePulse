@@ -75,6 +75,42 @@ pub struct Progress {
     pub seeders: u32,
     /// Connected peers still missing some of it, so still taking.
     pub leechers: u32,
+    /// Distinct peers heard of so far, connected or not.
+    ///
+    /// The number that says *why* a torrent is slow. Twelve connected out of
+    /// a hundred and forty known is a swarm that is mostly unreachable;
+    /// twelve out of twelve is simply a small one.
+    pub known: u32,
+    /// Peers being dialled right now.
+    pub connecting: u32,
+    /// How long librqbit reckons is left, from its own smoothed estimate.
+    ///
+    /// `None` when it has no opinion, which is whenever nothing is arriving.
+    pub eta: Option<std::time::Duration>,
+    /// Verified bytes of each file, in the torrent's own order.
+    ///
+    /// Padding keeps its place here as it does in [`Listing::files`], so the
+    /// two line up by index. Empty while the files are being checked and
+    /// after a failure: unknown, which is not the same as zero.
+    pub file_progress: Vec<u64>,
+}
+
+/// One connected peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub address: String,
+    /// What it calls itself, if it said.
+    pub client: Option<String>,
+    /// How it is connected: "tcp", "uTP" or "socks".
+    pub transport: Option<String>,
+    pub fetched: u64,
+    pub uploaded: u64,
+    /// Whether it dialled us, rather than the other way round.
+    ///
+    /// The one piece of evidence there is that the listening port can be
+    /// reached from outside: nothing on this side can prove that, and a
+    /// stranger arriving does.
+    pub incoming: bool,
 }
 
 /// What a torrent is doing, in the smallest set of states that are actually
@@ -142,6 +178,12 @@ pub struct Listing {
     /// records this can be matched against what the engine restored at
     /// startup, and everything else can be forgotten.
     pub info_hash: String,
+    /// The files the link itself asked for, when it asked for any.
+    ///
+    /// A magnet may carry `so=`, naming the files whoever wrote it meant.
+    /// Offered as the starting point of the question rather than acted on:
+    /// it is somebody else's opinion about what this person wants.
+    pub suggested: Option<Vec<usize>>,
     /// The `.torrent`, as the swarm or the file supplied it.
     bytes: bytes::Bytes,
     /// Peers met while looking the metadata up, so the real start is warm.
@@ -256,6 +298,9 @@ fn version_quad() -> (u8, u8, u8, u8) {
 /// several unrelated clients.
 pub struct Torrents {
     session: Arc<Session>,
+    /// Set once a peer from outside has dialled in; see
+    /// [`Torrents::has_been_reached`].
+    reached: std::sync::atomic::AtomicBool,
 }
 
 impl Torrents {
@@ -269,7 +314,7 @@ impl Torrents {
         download_dir: PathBuf,
         how: &Connectivity,
     ) -> Result<Self> {
-        let options = SessionOptions {
+        let options = |port: u16| SessionOptions {
             // librqbit's own resume data -- which pieces are verified, which
             // torrents were running -- kept beside this app's other state
             // rather than in librqbit's default per-OS folder, so everything
@@ -306,7 +351,7 @@ impl Torrents {
                 } else {
                     librqbit::ListenerMode::TcpOnly
                 },
-                listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, how.port).into(),
+                listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, port).into(),
                 // A door on this machine is not a door on the internet when
                 // there is a router in between, which domestically there
                 // always is.
@@ -333,26 +378,51 @@ impl Torrents {
             ..Default::default()
         };
 
-        let session = Session::new_with_opts(download_dir, options)
-            .await
-            .map_err(|error| TorrentError::Session(error.to_string()))?;
-        Ok(Self { session })
+        Ok(Self {
+            session: open(download_dir, how.port, options).await?,
+            reached: Default::default(),
+        })
     }
 
-    /// The port peers can actually reach, if any.
+    /// The port this is listening on, if any.
     ///
-    /// Worth asking rather than assuming, because every way of opening a
-    /// port can fail quietly: the port may be taken, the bind may be
-    /// refused, and UPnP may be answered by a router that says yes and
-    /// forwards nothing. A setting that claims to have opened a port is
-    /// worse than no setting, so the window shows this instead of the
-    /// number that was asked for.
+    /// The one actually bound and announced, which is not always the one
+    /// asked for: when that is taken, any free one is used instead. It is
+    /// `None` on an [`offline`](Self::offline) session.
     ///
-    /// This is the announced port -- what the swarm is told -- which is the
-    /// one that matters. It is `None` on an [`offline`](Self::offline)
-    /// session, and on a real one that failed to listen.
+    /// It says nothing about whether the internet can reach it. That is
+    /// between this machine and its router, librqbit does not report how the
+    /// UPnP request went, and nothing here can find out by asking. See
+    /// [`Torrents::has_been_reached`] for the evidence there is.
     pub fn listening_on(&self) -> Option<u16> {
         self.session.announce_port()
+    }
+
+    /// Whether a peer out on the internet has ever dialled in.
+    ///
+    /// A yes settles the question of whether the port is reachable, and is
+    /// remembered for as long as the session lasts. A no settles nothing: a
+    /// quiet torrent gives nobody a reason to call. Another machine on the
+    /// same network does not count, since it never crossed the router.
+    pub fn has_been_reached(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.reached.load(Relaxed) {
+            return true;
+        }
+        let reached = self.session.with_torrents(|torrents| {
+            for (_, torrent) in torrents {
+                let Some(live) = torrent.live() else { continue };
+                let peers = live.per_peer_stats_snapshot(Default::default()).peers;
+                if peers.iter().any(|(address, peer)| {
+                    peer.counters.incoming_connections > 0 && came_from_outside(address)
+                }) {
+                    return true;
+                }
+            }
+            false
+        });
+        self.reached.store(reached, Relaxed);
+        reached
     }
 
     /// Which torrent an address names, without asking the swarm.
@@ -384,13 +454,10 @@ impl Torrents {
     ///
     /// librqbit keeps its own resume folder and re-adds everything in it the
     /// moment a session starts. Nothing ever took anything out: cancelling a
-    /// download did, and stopping seeding only pauses, so a machine that had
-    /// finished thirty torrents announced all thirty to trackers and the
-    /// DHT, and gave all thirty peer slots, at every single launch --
-    /// spending on torrents finished days ago exactly the connectivity the
-    /// download in front of you wants. It also meant a restored job's
-    /// `inspect` was answered with "that torrent is already running", which
-    /// is treated as a passing fault and retried forever.
+    /// download did, and stopping seeding only pauses, so every torrent that
+    /// finished and was kept stayed on librqbit's list and was opened again
+    /// at each launch -- spending on ones long done the connectivity the
+    /// download in front of you wants.
     ///
     /// `claimed` is the hashes of downloads still in flight, in the hex form
     /// [`Listing::info_hash`] carries. Those keep their place and so keep
@@ -448,7 +515,7 @@ impl Torrents {
         let session = Session::new_with_opts(download_dir, options)
             .await
             .map_err(|error| TorrentError::Session(error.to_string()))?;
-        Ok(Self { session })
+        Ok(Self { session, reached: Default::default() })
     }
 
     /// Reads a torrent's metadata without starting it.
@@ -519,6 +586,7 @@ impl Torrents {
             file_count: files.len(),
             principal_file: principal,
             info_hash: listed.info_hash.as_string(),
+            suggested: listed.only_files,
             files,
             bytes: listed.torrent_bytes,
             peers: listed.seen_peers,
@@ -553,6 +621,7 @@ impl Torrents {
         listing: &Listing,
         output_dir: &Path,
         only_files: Option<&[usize]>,
+        limit_bps: u64,
     ) -> Result<Torrent> {
         let chosen = only_files.map(|chosen| vet_selection(listing, chosen)).transpose()?;
         self.add_bytes(
@@ -560,14 +629,20 @@ impl Torrents {
             output_dir,
             Some(listing.peers.clone()),
             chosen,
+            limit_bps,
         )
         .await
     }
 
-    /// Adds a torrent and starts it.
+    /// Adds a torrent and starts it, without asking anybody anything.
+    ///
+    /// Whole, except that a magnet carrying `so=` gets the files that names:
+    /// librqbit applies it whenever no choice is passed. The engine goes
+    /// through [`Torrents::inspect`] and [`Torrents::start_listed`] instead,
+    /// where the same list is only a suggestion.
     pub async fn add(&self, source: &Source, output_dir: &Path) -> Result<Torrent> {
         let add = self.describe(source)?;
-        self.add_bytes(add, output_dir, None, None).await
+        self.add_bytes(add, output_dir, None, None, 0).await
     }
 
     async fn add_bytes(
@@ -576,8 +651,13 @@ impl Torrents {
         output_dir: &Path,
         initial_peers: Option<Vec<std::net::SocketAddr>>,
         only_files: Option<Vec<usize>>,
+        limit_bps: u64,
     ) -> Result<Torrent> {
         let options = AddTorrentOptions {
+            // This torrent's own cap, inside the session's. librqbit applies
+            // both in turn, and takes this one only here: there is no way to
+            // change it on a torrent that already exists.
+            ratelimits: limits(limit_bps, 0),
             initial_peers,
             // Padding is deliberately not added back in. It holds no data of
             // anybody's -- it exists to line real files up with piece
@@ -596,15 +676,21 @@ impl Torrents {
             ..Default::default()
         };
 
-        let handle = self
+        let response = self
             .session
             .add_torrent(add, Some(options))
             .await
-            .map_err(|error| TorrentError::Refused(error.to_string()))?
+            .map_err(|error| TorrentError::Refused(error.to_string()))?;
+
+        // Already held is the ordinary case after a restart: librqbit put
+        // it back from its own records before anybody asked for it, and
+        // every option above was ignored.
+        let restored = matches!(response, AddTorrentResponse::AlreadyManaged(..));
+        let handle = response
             .into_handle()
             .ok_or_else(|| TorrentError::Refused("the torrent was listed, not started".into()))?;
 
-        Ok(Torrent { session: Arc::clone(&self.session), handle })
+        Ok(Torrent { session: Arc::clone(&self.session), handle, capped: !restored })
     }
 
     /// Stops the session, giving librqbit the chance to write its resume data.
@@ -617,10 +703,10 @@ impl Torrents {
 
     /// Caps what this hands out, in bytes a second. Zero lifts the cap.
     ///
-    /// One limit covers every torrent at once, because librqbit keeps its
-    /// rate limits on the session rather than per torrent. Worth stating
-    /// plainly rather than discovering: seeding two torrents under a limit
-    /// of one megabyte shares that megabyte, it does not spend two.
+    /// The session's limit, so it covers every torrent at once: seeding two
+    /// torrents under a limit of one megabyte shares that megabyte, it does
+    /// not spend two. librqbit has a limit per torrent as well, but fixes it
+    /// when the torrent is added, and this has to change as torrents finish.
     ///
     /// Retuned live, so nothing is torn down to change it.
     pub fn set_upload_limit(&self, bytes_per_sec: u64) {
@@ -628,6 +714,31 @@ impl Torrents {
             .ratelimits
             .set_upload_bps(NonZeroU32::new(bytes_per_sec.try_into().unwrap_or(u32::MAX)));
     }
+}
+
+/// Opens a session on `port`, or on any free one if that is taken.
+///
+/// librqbit treats a port it cannot bind as a session it cannot start, which
+/// would turn another torrent client being open into every torrent here
+/// failing. A port nobody forwarded is worth far more than no session: it is
+/// how this app ran for its whole life before it listened at all.
+///
+/// The bind is the first thing librqbit does, so a refusal costs nothing and
+/// leaves nothing behind. Any other failure simply happens again and is
+/// reported from the second attempt.
+async fn open(
+    download_dir: PathBuf,
+    port: u16,
+    options: impl Fn(u16) -> SessionOptions,
+) -> Result<Arc<Session>> {
+    let session = match Session::new_with_opts(download_dir.clone(), options(port)).await {
+        Err(error) if port != 0 => {
+            tracing::warn!(%error, port, "could not start on that port; trying any free one");
+            Session::new_with_opts(download_dir, options(0)).await
+        }
+        outcome => outcome,
+    };
+    session.map_err(|error| TorrentError::Session(error.to_string()))
 }
 
 /// Maps the app's speed limits onto librqbit's.
@@ -652,6 +763,8 @@ fn limits(download_bps: u64, upload_bps: u64) -> librqbit::limits::LimitsConfig 
 pub struct Torrent {
     session: Arc<Session>,
     handle: Arc<ManagedTorrent>,
+    /// Whether the speed cap it was started with took.
+    capped: bool,
 }
 
 impl Torrent {
@@ -670,7 +783,94 @@ impl Torrent {
     }
 
     pub fn progress(&self) -> Progress {
-        translate(self.handle.stats())
+        Progress {
+            // Asked of the estimator directly: the statistics carry the same
+            // figure in a wrapper that can only be printed.
+            eta: self.handle.live().and_then(|live| live.down_speed_estimator().time_remaining()),
+            ..translate(self.handle.stats())
+        }
+    }
+
+    /// Whether the speed cap passed when it was started is in force.
+    ///
+    /// Not when librqbit had the torrent already, which is every torrent
+    /// carried over a restart: it does not write caps down, and takes one
+    /// only as a torrent is added.
+    pub fn takes_its_own_cap(&self) -> bool {
+        self.capped
+    }
+
+    /// Changes which files are wanted, while it runs.
+    ///
+    /// Pieces already fetched stay fetched, and a file left out simply stops
+    /// where it is. Refused while the files on disk are still being checked,
+    /// which is librqbit's rule rather than this app's.
+    pub async fn choose(&self, files: &[usize]) -> Result<()> {
+        if matches!(self.handle.stats().state, TorrentStatsState::Initializing { .. }) {
+            return Err(TorrentError::Refused(
+                "the files already on disk are still being checked; try again in a moment".into(),
+            ));
+        }
+        self.session
+            .update_only_files(&self.handle, &files.iter().copied().collect())
+            .await
+            .map_err(|error| TorrentError::Refused(error.to_string()))
+    }
+
+    /// Who is connected right now, biggest suppliers first.
+    pub fn peers(&self) -> Vec<Peer> {
+        let Some(live) = self.handle.live() else { return Vec::new() };
+        let mut peers: Vec<Peer> = live
+            .per_peer_stats_snapshot(Default::default())
+            .peers
+            .into_iter()
+            .map(|(address, peer)| Peer {
+                address,
+                client: peer.client_name,
+                transport: peer.conn_kind.map(|kind| kind.to_string()),
+                fetched: peer.counters.fetched_bytes,
+                uploaded: peer.counters.uploaded_bytes,
+                incoming: peer.counters.incoming_connections > 0,
+            })
+            .collect();
+        peers.sort_by(|a, b| b.fetched.cmp(&a.fetched).then_with(|| a.address.cmp(&b.address)));
+        peers
+    }
+
+    /// The trackers it announces to, without their paths.
+    ///
+    /// Scheme, host and port only. A private tracker puts the account's
+    /// passkey in the rest of the address, and a list somebody may
+    /// screenshot to ask for help is the wrong place for it.
+    pub fn trackers(&self) -> Vec<String> {
+        let mut trackers: Vec<String> =
+            self.handle.shared().trackers.iter().map(tracker_name).collect();
+        trackers.sort();
+        trackers.dedup();
+        trackers
+    }
+
+    /// Fetches one file from the front, until it is all here.
+    ///
+    /// librqbit has no setting for this. What it has is a stream: while one
+    /// is open, the pieces just ahead of the read position are wanted before
+    /// any others. So this reads the file from beginning to end and throws
+    /// the bytes away, waiting wherever they have not arrived yet, and the
+    /// torrent downloads in the order it is read.
+    ///
+    /// Runs until the file is complete; dropping the future stops it, and
+    /// the torrent goes back to choosing for itself.
+    pub async fn fetch_in_order(&self, file: usize) -> Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let refused = |error: String| TorrentError::Refused(error);
+        let mut stream = Arc::clone(&self.handle)
+            .stream(file)
+            .await
+            .map_err(|error| refused(error.to_string()))?;
+        let mut unread = vec![0u8; 256 * 1024];
+        while stream.read(&mut unread).await.map_err(|error| refused(error.to_string()))? > 0 {}
+        Ok(())
     }
 
     pub async fn pause(&self) -> Result<()> {
@@ -710,6 +910,11 @@ impl Torrent {
     /// on someone's connection without being asked. Uploading *during* the
     /// download is another matter and stays on -- see `limits`.
     pub async fn stop_seeding(&self) {
+        // Already stopped is what was wanted, and librqbit calls pausing a
+        // paused torrent an error.
+        if self.handle.is_paused() {
+            return;
+        }
         if let Err(error) = self.pause().await {
             tracing::warn!(%error, "could not stop seeding a finished torrent");
         }
@@ -756,6 +961,33 @@ fn translate(stats: librqbit::TorrentStats) -> Progress {
         peers: live.map_or(0, |live| live.snapshot.peer_stats.live),
         seeders: swarm.0,
         leechers: swarm.1,
+        known: live.map_or(0, |live| live.snapshot.peer_stats.seen),
+        connecting: live.map_or(0, |live| live.snapshot.peer_stats.connecting),
+        // Not in the statistics; see [`Torrent::progress`].
+        eta: None,
+        file_progress: stats.file_progress,
+    }
+}
+
+/// A tracker's address with nothing in it that identifies an account.
+fn tracker_name(tracker: &url::Url) -> String {
+    let host = tracker.host_str().unwrap_or("unknown");
+    match tracker.port() {
+        Some(port) => format!("{}://{host}:{port}", tracker.scheme()),
+        None => format!("{}://{host}", tracker.scheme()),
+    }
+}
+
+/// Whether a peer's address is one that had to cross the router to get here.
+fn came_from_outside(address: &str) -> bool {
+    let Ok(address) = address.parse::<std::net::SocketAddr>() else { return false };
+    // A dual-stack socket reports an IPv4 caller as an IPv6 address with the
+    // real one inside it.
+    match address.ip().to_canonical() {
+        std::net::IpAddr::V4(ip) => !(ip.is_private() || ip.is_loopback() || ip.is_link_local()),
+        std::net::IpAddr::V6(ip) => {
+            !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local())
+        }
     }
 }
 
@@ -1210,6 +1442,165 @@ mod tests {
         assert_eq!(hash.len(), 40, "an info hash is twenty bytes in hex");
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         session.stop().await;
+    }
+
+    /// Another torrent client on the same machine must not stop this one.
+    ///
+    /// 0.4.0 shipped with a fixed port and no second choice, so anything
+    /// already holding it -- another client left running -- made the whole
+    /// session fail to start, and with it every torrent.
+    #[tokio::test]
+    async fn a_port_already_in_use_falls_back_to_a_free_one() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+
+        // Loopback only, with nothing announced: this must not reach out to
+        // anybody, whatever it proves about ports.
+        let quiet = |port: u16| SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            persistence: None,
+            disable_local_service_discovery: true,
+            listen: Some(librqbit::ListenerOptions {
+                listen_addr: (std::net::Ipv4Addr::LOCALHOST, port).into(),
+                ipv4_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let session = open(dir.path().to_path_buf(), port, quiet).await.expect("should start");
+        let got = session.listen_addr().expect("should be listening").port();
+        assert_ne!(got, port, "somebody else has that one");
+        assert_ne!(got, 0);
+        session.stop().await;
+    }
+
+    /// Waits for a torrent to finish reading what is already on disk.
+    async fn settled(torrent: &Torrent) -> Progress {
+        for _ in 0..200 {
+            let progress = torrent.progress();
+            if progress.phase != Phase::Preparing {
+                return progress;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("the torrent never finished checking");
+    }
+
+    /// A folder of two files with only the first on disk, and its torrent.
+    async fn half_there(dir: &Path) -> PathBuf {
+        let folder = dir.join("Two.Files");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.mkv"), vec![b'a'; 40_000]).unwrap();
+        std::fs::write(folder.join("b.mkv"), vec![b'b'; 70_000]).unwrap();
+        // Pieces small enough that neither file shares one with the other's
+        // far end, so the files can be told apart by what is verified.
+        let made = librqbit::create_torrent(
+            &folder,
+            librqbit::CreateTorrentOptions { piece_length: Some(16_384), ..Default::default() },
+            &librqbit::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let path = dir.join("Two.Files.torrent");
+        std::fs::write(&path, made.as_bytes().unwrap()).unwrap();
+        std::fs::remove_file(folder.join("b.mkv")).unwrap();
+        path
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_file_reports_its_own_progress_and_the_choice_can_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = half_there(dir.path()).await;
+        let session = Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap();
+        let listing = session.inspect(&Source::parse(file.to_str().unwrap()).unwrap()).await;
+        let listing = listing.unwrap();
+        let at = |name: &str| {
+            listing.files.iter().find(|f| f.path.ends_with(name)).expect("listed").index
+        };
+        let (a, b) = (at("a.mkv"), at("b.mkv"));
+
+        let output = dir.path().join("Two.Files");
+        let torrent = session.start_listed(&listing, &output, None, 0).await.unwrap();
+        let before = settled(&torrent).await;
+        assert_eq!(before.file_progress.len(), listing.files.len(), "one figure per file");
+        assert!(before.file_progress[a] > before.file_progress[b], "{:?}", before.file_progress);
+        assert_ne!(before.phase, Phase::Finished);
+        assert_eq!(before.total, Some(110_000));
+
+        // Leaving out the one that is missing makes the total smaller, which
+        // is what the bar on screen is drawn against.
+        torrent.choose(&[a]).await.unwrap();
+        assert!(torrent.progress().total < Some(110_000));
+
+        // And a number that names no file is refused rather than ignored.
+        assert!(torrent.choose(&[99]).await.is_err());
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_torrent_held_paused_can_be_started_again_by_asking_for_it() {
+        // What a restart leaves: librqbit has the torrent back, paused as it
+        // was, and answers a request to add it with the one it holds. That
+        // has to be resumable, or Resume after a restart does nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let file = half_there(dir.path()).await;
+        let session = Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap();
+        let source = Source::parse(file.to_str().unwrap()).unwrap();
+        let listing = session.inspect(&source).await.unwrap();
+        let output = dir.path().join("Two.Files");
+
+        let first = session.start_listed(&listing, &output, None, 0).await.unwrap();
+        assert!(first.takes_its_own_cap(), "a torrent just added takes its cap");
+        settled(&first).await;
+        first.pause().await.unwrap();
+
+        let again = session.start_listed(&listing, &output, None, 1_000).await.unwrap();
+        assert!(!again.takes_its_own_cap(), "one already held cannot be given a cap");
+        assert_eq!(again.progress().phase, Phase::Paused);
+        again.resume().await.unwrap();
+        assert_eq!(again.progress().phase, Phase::Running);
+        session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stopping_a_torrent_twice_is_not_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = torrent_of(dir.path(), "Done", "film.mkv", 20_000).await;
+        let session = Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap();
+        let source = Source::parse(file.to_str().unwrap()).unwrap();
+        let torrent = session.add(&source, &dir.path().join("Done")).await.unwrap();
+        settled(&torrent).await;
+        torrent.stop_seeding().await;
+        torrent.stop_seeding().await;
+        assert!(torrent.handle.is_paused());
+        session.stop().await;
+    }
+
+    #[test]
+    fn a_tracker_is_named_without_its_passkey() {
+        let named = |address: &str| tracker_name(&url::Url::parse(address).unwrap());
+        assert_eq!(
+            named("https://tracker.example.org/abcdef0123456789/announce?uk=secret"),
+            "https://tracker.example.org"
+        );
+        assert_eq!(
+            named("udp://tracker.example.org:6969/announce"),
+            "udp://tracker.example.org:6969"
+        );
+    }
+
+    #[test]
+    fn only_a_caller_from_outside_proves_the_port_is_reachable() {
+        assert!(came_from_outside("203.0.113.9:51413"));
+        assert!(came_from_outside("[::ffff:203.0.113.9]:51413"));
+        assert!(came_from_outside("[2001:db8::1]:6881"));
+        for nearby in
+            ["192.168.1.20:6881", "[::ffff:10.0.0.4]:6881", "127.0.0.1:1", "[fe80::1]:1", "junk"]
+        {
+            assert!(!came_from_outside(nearby), "{nearby} never crossed the router");
+        }
     }
 
     /// The guard on the test path itself.

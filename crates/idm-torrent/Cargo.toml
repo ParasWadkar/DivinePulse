@@ -30,7 +30,7 @@ thiserror.workspace = true
 # set of these. librqbit parses them with the same crate, so this adds
 # nothing to the build that was not already there.
 url.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
 tracing.workspace = true
 
 [dev-dependencies]

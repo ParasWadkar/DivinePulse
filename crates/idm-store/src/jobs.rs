@@ -281,6 +281,22 @@ impl Store {
         Ok(())
     }
 
+    /// How far an unfinished job has got, written down as it goes.
+    ///
+    /// Leaves a finished row alone. This is called on a timer with a figure
+    /// read a moment earlier, and a download can land in that moment; the
+    /// last word on its size belongs to whoever recorded it landing.
+    pub fn note_progress(&self, id: i64, downloaded: u64, total: Option<u64>) -> Result<()> {
+        self.conn()
+            .prepare_cached(
+                "UPDATE jobs
+                    SET downloaded = ?2, total = COALESCE(?3, total), updated_at_ms = ?4
+                  WHERE id = ?1 AND finished_at_ms IS NULL",
+            )?
+            .execute(params![id, downloaded as i64, total.map(|v| v as i64), now_ms() as i64])?;
+        Ok(())
+    }
+
     /// Records what a row turned out to be called, and where it went.
     ///
     /// For the one case where a download knows neither when it starts: a
@@ -382,13 +398,21 @@ impl Store {
         Ok(())
     }
 
-    /// Jobs that have not finished, oldest first.
+    /// Records where a job stands in the order downloads are started in.
+    pub fn set_job_position(&self, id: i64, position: i64) -> Result<()> {
+        self.conn()
+            .prepare_cached("UPDATE jobs SET position = ?2 WHERE id = ?1")?
+            .execute(params![id, position])?;
+        Ok(())
+    }
+
+    /// Jobs that have not finished, in the order they are to be started.
     pub fn unfinished_jobs(&self) -> Result<Vec<StoredJob>> {
         let conn = self.conn();
         let mut statement = conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM jobs
               WHERE state IN ('queued', 'running', 'paused')
-              ORDER BY created_at_ms"
+              ORDER BY position, created_at_ms, id"
         ))?;
         let rows = statement.query_map([], read)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
@@ -492,6 +516,32 @@ mod tests {
         let hash = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         store.set_torrent_hash(id, hash).unwrap();
         assert_eq!(store.job(id).unwrap().unwrap().torrent_hash.as_deref(), Some(hash));
+    }
+
+    #[test]
+    fn unfinished_jobs_come_back_in_the_order_they_were_put_in() {
+        let store = Store::in_memory().unwrap();
+        let ids: Vec<i64> = (0..3).map(|_| store.add_job(&a_job()).unwrap()).collect();
+        let order = |store: &Store| -> Vec<i64> {
+            store.unfinished_jobs().unwrap().iter().map(|job| job.id).collect()
+        };
+        assert_eq!(order(&store), ids, "untouched, that is the order they were added in");
+
+        store.set_job_position(ids[2], -1).unwrap();
+        assert_eq!(order(&store), [ids[2], ids[0], ids[1]]);
+    }
+
+    #[test]
+    fn progress_noted_late_does_not_overwrite_a_finished_download() {
+        let store = Store::in_memory().unwrap();
+        let id = store.add_job(&a_job()).unwrap();
+        store.note_progress(id, 700, Some(1_000)).unwrap();
+        assert_eq!(store.job(id).unwrap().unwrap().downloaded, 700);
+
+        store.set_job_state(id, JobState::Completed, None).unwrap();
+        store.update_progress(id, 1_000, Some(1_000)).unwrap();
+        store.note_progress(id, 990, Some(1_000)).unwrap();
+        assert_eq!(store.job(id).unwrap().unwrap().downloaded, 1_000);
     }
 
     #[test]

@@ -166,6 +166,17 @@ impl AppState {
         }
     }
 
+    /// Only the downloads, in the shape a snapshot carries them.
+    pub async fn jobs(&self) -> Result<Vec<serde_json::Value>, String> {
+        match self.request(Request::Status { id: None }).await {
+            Response::Status { jobs } => jobs
+                .into_iter()
+                .map(|job| serde_json::to_value(job).map_err(|error| error.to_string()))
+                .collect(),
+            other => Err(format!("unexpected reply: {other:?}")),
+        }
+    }
+
     /// Jobs and settings together, from one instant.
     pub async fn snapshot(&self) -> Result<serde_json::Value, String> {
         let jobs = match self.request(Request::Status { id: None }).await {
@@ -205,14 +216,15 @@ impl AppState {
         // the session starts on the first torrent and can be put away
         // again when idle, so a value fetched once would be wrong for most
         // of the time somebody is looking at it.
-        let torrent_port = match self.request(Request::TorrentPort).await {
-            Response::TorrentPort { port } => port,
-            _ => None,
+        let (torrent_port, torrent_reached) = match self.request(Request::TorrentPort).await {
+            Response::TorrentPort { port, reached } => (port, reached),
+            _ => (None, false),
         };
 
         Ok(serde_json::json!({
             "jobs": jobs,
             "torrent_port": torrent_port,
+            "torrent_reached": torrent_reached,
             "settings": settings,
             "paired": paired,
             "pending": pending,

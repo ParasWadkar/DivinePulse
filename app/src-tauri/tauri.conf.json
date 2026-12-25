@@ -15,7 +15,6 @@
         "minWidth": 720,
         "minHeight": 480,
         "resizable": true,
-        "theme": "Dark",
         "dragDropEnabled": false
       }
     ],

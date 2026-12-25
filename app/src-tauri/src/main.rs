@@ -28,6 +28,7 @@ mod fileicon;
 mod opened;
 mod session;
 mod state;
+mod taskbar;
 mod update;
 mod verify;
 use state::AppState;
@@ -530,6 +531,58 @@ async fn choose_torrent_files(
     status_reply(state.request(Request::ChooseTorrentFiles { id: JobId(id), files }).await)
 }
 
+/// A torrent's files, peers and trackers, while somebody has them open.
+#[tauri::command]
+async fn torrent_details(state: State<'_, AppState>, id: u64) -> Result<serde_json::Value, String> {
+    details_reply(state.request(Request::TorrentDetails { id: JobId(id) }).await)
+}
+
+/// Fetches one file of a torrent from the front. No file stops doing so.
+#[tauri::command]
+async fn fetch_in_order(
+    state: State<'_, AppState>,
+    id: u64,
+    file: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    details_reply(state.request(Request::FetchInOrder { id: JobId(id), file }).await)
+}
+
+fn details_reply(response: Response) -> Result<serde_json::Value, String> {
+    match response {
+        Response::TorrentDetails { details } => {
+            serde_json::to_value(details).map_err(|error| error.to_string())
+        }
+        Response::Rejected { reason } => Err(reason),
+        Response::Error { message } => Err(message),
+        other => Err(format!("unexpected reply: {other:?}")),
+    }
+}
+
+/// Puts downloads in the order they were dragged into.
+#[tauri::command]
+async fn reorder_jobs(
+    state: State<'_, AppState>,
+    order: Vec<u64>,
+) -> Result<serde_json::Value, String> {
+    let order = order.into_iter().map(JobId).collect();
+    status_reply(state.request(Request::ReorderJobs { order }).await)
+}
+
+/// Dresses the title bar to match the window: "light", "dark", or anything
+/// else to follow Windows.
+///
+/// The title bar is drawn by Windows, so the page's own theme does not reach
+/// it, and a white page under a black bar looks like two programs.
+#[tauri::command]
+fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), String> {
+    let theme = match theme.as_str() {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    };
+    window.set_theme(theme).map_err(|error| error.to_string())
+}
+
 /// Stops a finished torrent giving its bytes away.
 #[tauri::command]
 async fn stop_seeding(state: State<'_, AppState>, id: u64) -> Result<serde_json::Value, String> {
@@ -546,7 +599,7 @@ async fn set_job_limit(
     status_reply(state.request(Request::SetJobLimit { id: JobId(id), bytes_per_sec }).await)
 }
 
-/// The shape every one of the three above answers with.
+/// The shape the commands about one download answer with.
 fn status_reply(response: Response) -> Result<serde_json::Value, String> {
     match response {
         Response::Status { jobs } => serde_json::to_value(jobs).map_err(|error| error.to_string()),
@@ -1033,6 +1086,10 @@ fn main() {
             opened_files,
             stage_dropped_file,
             choose_torrent_files,
+            torrent_details,
+            fetch_in_order,
+            reorder_jobs,
+            set_window_theme,
             stop_seeding,
             set_job_limit,
             set_queue_limit,
@@ -1247,6 +1304,7 @@ fn snapshot_is_busy(payload: &serde_json::Value) -> bool {
 fn start_ticker(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut pace = TickerPace::new();
+        let mut bar = taskbar::Bar::default();
         let mut period = TICK;
         loop {
             tokio::time::sleep(period).await;
@@ -1259,16 +1317,29 @@ fn start_ticker(app: AppHandle) {
             let seen = app.get_webview_window("main").map(|window| {
                 window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
             });
+            let state = app.state::<AppState>();
             if seen != Some(true) {
                 pace.window_went_away();
                 period = TICK;
+                // Minimised is when the taskbar button is all there is to
+                // look at, so it alone goes on being kept up to date.
+                if let Some(window) = app.get_webview_window("main")
+                    && window.is_minimized().unwrap_or(false)
+                    && let Ok(jobs) = state.jobs().await
+                {
+                    bar.show(&window, &jobs);
+                }
                 continue;
             }
 
-            let state = app.state::<AppState>();
             let Ok(payload) = state.snapshot().await else {
                 continue;
             };
+            if let (Some(window), Some(jobs)) =
+                (app.get_webview_window("main"), payload["jobs"].as_array())
+            {
+                bar.show(&window, jobs);
+            }
             let hash = {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
