@@ -62,6 +62,10 @@ an extension you have not approved.
 - **Pause and resume.** The buttons next to a download's status. Closing the
   app or losing your connection is also safe: it picks up where it left off,
   and verifies what it already has before adding to it.
+- **Choosing what goes first.** Drag a download up or down the list, or press
+  Alt with an arrow key while on one of its buttons. The order you see under
+  **Sort: Custom** is the order waiting downloads start in. One already
+  running is not stopped to make room.
 - **Torrents and magnet links.** Paste a magnet link in the same box, or
   double-click a `.torrent`. A torrent is usually a folder of files rather than
   one file, so that folder is what appears in the list, and where other
@@ -69,14 +73,23 @@ an extension you have not approved.
   and how much is leeching. A magnet link does not know its own name until the
   swarm tells it, so a new one sits briefly under whatever name the link
   carried. One with more than one file asks which of them you actually want
-  before it fetches anything.
+  before it fetches anything, and puts them in a folder of their own.
+- **Inside a torrent.** **Details** on its row shows each file with its own
+  progress, who you are connected to, and its trackers. Tick or untick files
+  while it runs. **In order** fetches one file from the beginning, so a video
+  can be opened before it is finished; it is slower overall, because a
+  torrent goes fastest when it takes whatever is on offer.
 - **Settings → Torrents** holds the things that decide how fast a torrent
   goes. Peers need a port to knock on, so there is one, and the app asks your
-  router to forward it. **Peers can reach this PC on** reports what actually
-  happened rather than what was asked for — a router can agree to forward a
-  port and forward nothing, and a setting that claimed success either way
-  would be worse than none. Seeding is there too, and is off until you
-  switch it on.
+  router to forward it. **Listening for peers on** shows the port that was
+  actually opened, which is a different one if another program already had
+  yours. An open port is not proof that anyone outside can reach it: that is
+  up to your router, and nothing here can ask it. When somebody does get
+  through, it says so. Seeding is there too, and is off until you switch it
+  on.
+- **How it looks.** Settings → **Appearance** has a light and a dark theme,
+  five accent colours, tighter spacing, speeds in megabits or megabytes, and
+  a switch for the animations. The window opens where you last left it.
 - **Video tools.** Settings → **Video tools** says whether `ffmpeg` is
   available and offers to fetch it. What arrives is checked against the exact
   build DivinePulse pins — when it downloads, and again every time before it
@@ -152,7 +165,9 @@ Being straight about this so nothing surprises you:
 - **Hold torrents to a schedule, or to a speed limit changed while they are
   running.** The torrent engine takes its limit once, when it starts, so a
   limit or a schedule rule changed afterwards applies to torrents from the
-  next time the app opens. Ordinary downloads follow both at once.
+  next time the app opens. Ordinary downloads follow both at once. A cap on
+  one torrent can only be set before it starts, and does not outlast the app
+  being closed.
 - **Removing a file a virus scanner objected to.** DivinePulse hands each
   finished download to Windows Defender and never lets it delete or
   quarantine anything: a detection fails the download, says what was found,

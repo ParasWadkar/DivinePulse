@@ -52,8 +52,24 @@ Roughly 190 commits over nine working days, spread across two months.
 | **Oct 31 – Nov 16** | 0.2.x: queues, schedule, history, the browser-integration card, post-download actions. 0.2.1 installed and verified. |
 | **Nov 20–27** | 0.2.2 fixes (drag-and-drop, the activity graph, the update check) and 0.3.x: torrent file picker, seeding, per-download and per-queue limits, Advanced login fields. |
 | **Dec 10** | 0.4.0 — the torrent connectivity work. |
+| **Dec 25** | 0.6.0 — what a torrent is doing and control over it (planned as 0.5.0), an order set by hand, and Appearance. |
 
-Releases are tagged in the log: `a7fb2a8` 0.3.0, `add2ca8` 0.3.2, `e141856` 0.4.0.
+Releases are in the log: `a7fb2a8` 0.3.0, `add2ca8` 0.3.2, `e141856` 0.4.0.
+There was never a 0.5.0: its work and 0.6.0's touched the same list, so they
+were finished together.
+
+### What 0.4.0 got wrong
+
+Recorded because both were published.
+
+- **A port that was already taken stopped every torrent.** 0.4.0 moved from any
+  free port to 51413 and had nothing to fall back on, so with another BitTorrent
+  client open the whole session failed to start. 0.6.0 takes any free port
+  instead and says that it did.
+- **"Peers can reach this PC on" was not true.** It showed the port that had been
+  opened, which says nothing about whether a router lets anyone in. It was in the
+  window, the README and the release notes. The window now says *listening*, and
+  says peers are getting through only once one from outside the network has.
 
 ---
 
@@ -129,7 +145,20 @@ and waits its turn for a confirmation.
 Two things were deliberately *not* done, because the same list forbids them: no
 confirmation dialog for removing a single history row (friction on a reversible,
 low-stakes action, against heuristics 7 and 8), and no invented help UI when the
-tooltips already satisfy heuristic 10.
+tooltips already satisfy heuristic 10. The second was reopened in 0.6.0, and
+only for Settings: the browser's own tooltip never appears for the keyboard,
+which is the accessibility rule, so the same words are now shown in a bubble
+that does.
+
+Three rules 0.6.0 added, each learned by breaking it:
+
+- **A row is updated, never rebuilt.** Rebuilding it twice a second closed menus
+  and dropped the keyboard's place. Handlers look the download up when they run,
+  because the one they were made with is long out of date.
+- **How the window looks stays in the window** (`app/ui/look.js`). The engine
+  also serves a command line, a browser and a phone.
+- **Colours are names.** Anything with a literal colour in it is wrong in one of
+  the two themes.
 
 ---
 
@@ -197,15 +226,15 @@ Live questions, not finished work. None has been withdrawn.
   parallelise — and the diagnostic questions were never answered. 1.1 MB/s is about
   9 Mbps, so the gap is real and unexplained. The benchmark harness built later
   (`tests/bench/`) can shape a server deliberately and would settle it.
-- ~~The GitHub repo is private, so the manual's download link does not work for
-  anyone else.~~ **Settled.** The repository is public, and renamed to
-  `DivinePulse`. The code is pushed and current. What is left is narrower: the
-  newest **release** is `v0.2.1` from 2026-11-16, and there are no tags at all for
-  0.2.2, 0.3.0, 0.3.1, 0.3.2 or 0.4.0 — they were built and installed but never
-  tagged or published. So the source on GitHub is up to date while the manual's
-  download link still hands somebody a 0.2.1 installer, without the torrent
-  connectivity work or the failed-download fix. Releasing is a decision, not a
-  gap to close quietly.
+- **0.6.0 is not published.** The newest release on GitHub is `v0.4.0`, with its
+  installer, and it carries both of the faults described under *What 0.4.0 got
+  wrong*. Releasing is a decision, not a gap to close quietly.
+- **Whether 0.4.0 made real torrents faster was never measured.** The plan asked
+  for a run against qBittorrent on the same torrent, and `tests/bench/` only
+  covers HTTP.
+- **The translucent window (Mica) has not been looked at.** It is off until
+  somebody turns it on, because the harness cannot show it: it is drawn by
+  Windows, behind the page.
 - **The extensions do not stay installed.** Chrome disables unpacked extensions
   with a bubble on every start; Firefox removes temporary add-ons on every close.
   The fixes are the Chrome Web Store (**one-off $5**, published Unlisted, covers
