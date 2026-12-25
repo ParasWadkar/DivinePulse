@@ -31,7 +31,7 @@ const EXIT_CODES: &str = "Exit codes:
   3  server     reached it, and it was no help
   4  integrity  what arrived was not what was asked for
   5  storage    could not write it down
-  6  unsupported  this file cannot be fetched in parallel
+  6  unsupported  there is no file there to fetch, such as a web page
 
 With --json, exactly one JSON object is printed on stdout either way. It
 carries \"ok\": true or false; a failure also carries \"kind\" (the name
@@ -289,6 +289,18 @@ fn render_progress(progress: &Progress) {
         Some(idm_core::sched::conn::SettleReason::PerIpShaping) => " server-shaped",
         _ => "",
     };
+
+    // No length was ever given, so there is no bar to draw a share of.
+    if progress.total == 0 {
+        eprint!(
+            "\r{:>10}  {:>12}  {:>7}  ",
+            human_bytes(progress.durable),
+            human_rate(progress.rate_bps),
+            format!("{:.0}s", progress.elapsed.as_secs_f64()),
+        );
+        let _ = std::io::stderr().flush();
+        return;
+    }
 
     eprint!(
         "\r[{bar}] {:>5.1}%  {:>7}  {:>10}  {:>12}  {} conn{}  ",

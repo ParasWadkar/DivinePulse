@@ -1894,14 +1894,15 @@ async fn name_from_server(
     config.http.proxy = proxy;
 
     // Bounded: an unresponsive server must not hold up accepting the job.
-    let target =
-        tokio::time::timeout(std::time::Duration::from_secs(8), idm_net::download::probe(&config))
-            .await
-            .ok()?
-            .ok()?;
+    let filename = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        idm_net::download::server_filename(&config),
+    )
+    .await
+    .ok()??;
     // The probe falls back to the URL's name and then to download.bin; only a
     // name with an extension is better than what we already had.
-    has_extension(&target.filename).then_some(target.filename)
+    has_extension(&filename).then_some(filename)
 }
 
 /// Gives up the destination a finished job was holding.
@@ -1945,7 +1946,9 @@ fn record_progress(inner: &Inner, id: JobId, progress: &Progress) {
             record.last_progress = std::time::Instant::now();
         }
         record.status.downloaded = progress.durable;
-        record.status.total = Some(progress.total);
+        // Zero is "the server never said", and a bar drawn against a total
+        // nobody measured would be a lie.
+        record.status.total = (progress.total > 0).then_some(progress.total);
         record.status.bytes_per_sec = progress.rate_bps;
         record.status.connections = progress.connections;
     }
@@ -4770,6 +4773,26 @@ mod tests {
         slow.attempts = u32::MAX;
         slow.last_progress = std::time::Instant::now() - STALL_AFTER * 10;
         assert!(looks_stalled(&slow), "but not for ever");
+    }
+
+    #[tokio::test]
+    async fn a_size_nobody_stated_is_not_shown_as_zero() {
+        let (_dir, engine) = engine();
+        let id = JobId(1);
+        let job = gone_quiet("https://files.example.invalid/made-to-order.zip", ZERO);
+        engine.inner.jobs.lock().await.insert(id, job);
+        let progress = Progress {
+            durable: 5000,
+            total: 0,
+            rate_bps: 1000.0,
+            connections: 1,
+            elapsed: ZERO,
+            settled: None,
+        };
+        record_progress(&engine.inner, id, &progress);
+        let jobs = engine.inner.jobs.lock().await;
+        assert_eq!(jobs[&id].status.total, None);
+        assert_eq!(jobs[&id].status.downloaded, 5000);
     }
 
     #[tokio::test]

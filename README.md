@@ -117,8 +117,8 @@ an extension you have not approved.
   the file. DivinePulse tries to fetch it directly first; when the page
   turns out not to be a file at all, it hands the address to **yt-dlp** —
   if you have fetched yt-dlp, in Settings, the same way as ffmpeg. Nothing
-  installs it for you: without it you get the same plain "couldn't work out
-  the size" you would have had, because a download manager that quietly
+  installs it for you: without it you are told the address is a web page and
+  not a file, because a download manager that quietly
   installs a program in order to perform a download is not a fair trade.
   One address gives one video, not a whole playlist.
 - **Driving it from something else.** Two ways, both off until you switch

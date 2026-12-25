@@ -577,6 +577,57 @@ const routes = {
     },
   },
 
+  "/whole-cut-short": {
+    description:
+      "Only ever sends the whole file, and drops the connection halfway through the first " +
+      "?cuts= requests. There is nowhere to resume from, so each one starts again.",
+    handler: (req, res, url) => {
+      const total = sizeFromQuery(url);
+      const cuts = Number(url.searchParams.get("cuts") ?? 1);
+      res.writeHead(200, {
+        "Content-Length": String(total),
+        "Content-Type": "application/octet-stream",
+      });
+      if (bumpHits("whole-cut-short") > cuts) return res.end(bodyFor(0, total));
+      return res.write(bodyFor(0, Math.floor(total / 2)), () => res.socket?.destroy());
+    },
+  },
+
+  "/good-for-one-visit": {
+    description:
+      "Sends the whole file to the first request and 410 to every one after, as a one-time " +
+      "download link does. Asking a second time without the Range header is one too many.",
+    handler: (req, res, url) => {
+      if (bumpHits("good-for-one-visit") > 1) {
+        res.writeHead(410, { "Content-Length": "0" });
+        return res.end();
+      }
+      const total = sizeFromQuery(url);
+      res.writeHead(200, {
+        "Content-Length": String(total),
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": 'attachment; filename="invoice.pdf"',
+      });
+      return res.end(bodyFor(0, total));
+    },
+  },
+
+  "/web-page": {
+    description:
+      "An HTML page that ignores Range. ?length=1 states its size, ?save=1 marks it as a " +
+      "download. A page is not a file unless the server says to save it.",
+    handler: (req, res, url) => {
+      const body = "<!doctype html><title>Watch this</title><video></video>";
+      const headers = { "Content-Type": "text/html; charset=utf-8" };
+      if (url.searchParams.has("length")) headers["Content-Length"] = String(body.length);
+      if (url.searchParams.has("save")) {
+        headers["Content-Disposition"] = 'attachment; filename="page.html"';
+      }
+      res.writeHead(200, headers);
+      return res.end(body);
+    },
+  },
+
   "/omits-accept-ranges": {
     description:
       "Honours Range perfectly but never sends `Accept-Ranges`. Proves the header's absence " +

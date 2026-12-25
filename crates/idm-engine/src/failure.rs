@@ -239,6 +239,13 @@ fn classify(error: &DownloadError) -> (Kind, String) {
             (Kind::DownloadUnknownSize, "Unable to determine file size".into())
         }
 
+        // The same code as no length, because it means the same thing to
+        // whatever acts on it: this is a page, and what is wanted may be the
+        // video it is about.
+        DownloadError::WebPage => {
+            (Kind::DownloadUnknownSize, "That address is a web page, not a file".into())
+        }
+
         DownloadError::Unusable(outcome) => from_probe(outcome),
 
         DownloadError::RepresentationChanged => {
@@ -248,6 +255,10 @@ fn classify(error: &DownloadError) -> (Kind, String) {
             (Kind::DownloadIntegrity, "The resume record did not match the file".into())
         }
 
+        DownloadError::CutShort { .. } => (
+            Kind::DownloadInterrupted,
+            "The connection kept breaking, and this server cannot resume".into(),
+        ),
         DownloadError::Stalled { attempts } => {
             (Kind::DownloadInterrupted, format!("Gave up after {attempts} attempts"))
         }
@@ -519,6 +530,16 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), count, "two kinds share a code");
         assert!(codes.iter().all(|code| code.contains('.')), "a code names its category");
+    }
+
+    #[test]
+    fn a_page_is_something_yt_dlp_should_be_asked_about() {
+        // The engine hands an address on by this code, so a page that stated
+        // its length used to be refused as a server without ranges and never
+        // reach yt-dlp at all.
+        let failure = Failure::from(DownloadError::WebPage);
+        assert_eq!(failure.kind, Kind::DownloadUnknownSize);
+        assert!(!failure.transient);
     }
 
     #[test]

@@ -32,7 +32,7 @@ use idm_core::journal::{
     Journal, JournalMeta, JournalStrings, ValidatorKind, VerifyMode, flags as journal_flags,
 };
 use idm_core::sched::conn::{ConnController, ConnDecision, ConnPolicy, Observation, SettleReason};
-use idm_core::sched::probe::{ProbeOutcome, classify};
+use idm_core::sched::probe::{ProbeOutcome, RestartReason, classify};
 use idm_core::sched::steal::{Action, StealPolicy, next_action};
 use idm_core::sched::{
     ClaimId, ClaimSnapshot, HostKey, LiveClaim, ProfileStore, Protocol, WorkLedger, ledger,
@@ -40,7 +40,7 @@ use idm_core::sched::{
 use idm_core::win::prealloc::{self, PreallocOptions, WriteMode};
 use idm_core::writer::{WriteAck, Writer, WriterConfig};
 use idm_core::{ByteRange, ExtentError, FileIdentity};
-use reqwest::header::{CONTENT_DISPOSITION, RANGE};
+use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RANGE};
 
 use crate::budget::AsyncBudget;
 use crate::client::{HttpConfig, LanePool, lane_topology};
@@ -67,6 +67,12 @@ use crate::mirror::{Source, Sources};
 /// segment — is the better end state and a much larger change: at probe
 /// time there is no part file, no journal and no ledger to write it into.
 const PROBE_BYTES: u64 = 1;
+
+/// The end-to-end limit on a request whose body may be the entire file.
+///
+/// A formality: what notices a dead connection is the silence between two
+/// reads. It is here because the alternative to a limit is the client's own.
+const WHOLE_FILE_TIMEOUT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone)]
 pub struct DownloadConfig {
@@ -212,6 +218,8 @@ pub struct DownloadStats {
 #[derive(Debug, Clone, Copy)]
 pub struct Progress {
     pub durable: u64,
+    /// Zero when the server never said, which only a download over one
+    /// connection can carry on without knowing.
     pub total: u64,
     pub rate_bps: f64,
     pub connections: u32,
@@ -275,12 +283,19 @@ pub enum DownloadError {
     NoRangeSupport,
     #[error("the file has no known length, so it cannot be fetched in parallel")]
     UnknownLength,
+    #[error("that address is a web page, not a file")]
+    WebPage,
     #[error("{}", .0.explain())]
     Unusable(ProbeOutcome),
     #[error("the file changed on the server mid-download; the partial file was kept")]
     RepresentationChanged,
     #[error("gave up after {attempts} attempts without finishing")]
     Stalled { attempts: u32 },
+    #[error(
+        "the connection was cut off {attempts} times, and this server can only send the file \
+         from the beginning"
+    )]
+    CutShort { attempts: u32 },
 }
 
 impl DownloadError {
@@ -321,7 +336,11 @@ impl DownloadError {
             | Self::Extent(_)
             | Self::NoRangeSupport
             | Self::UnknownLength
+            | Self::WebPage
             | Self::Unusable(_)
+            // Each attempt fetches the whole file again, so "keep trying" is
+            // a way to spend somebody's data allowance on the same gigabyte.
+            | Self::CutShort { .. }
             | Self::RepresentationChanged => false,
         }
     }
@@ -339,6 +358,7 @@ impl DownloadError {
             Self::Client(_) | Self::Request(_) => ErrorKind::Network,
             Self::Fetch(crate::fetch::FetchError::Request(_)) => ErrorKind::Network,
             Self::Fetch(crate::fetch::FetchError::Body { .. }) => ErrorKind::Network,
+            Self::CutShort { .. } => ErrorKind::Network,
             Self::Io(error) if is_transient_io(error) => ErrorKind::Network,
 
             // The far end answered, and the answer was no use.
@@ -352,7 +372,9 @@ impl DownloadError {
             Self::Fetch(crate::fetch::FetchError::Write(_)) => ErrorKind::Storage,
 
             // Nothing is broken; this file cannot be fetched this way.
-            Self::NoRangeSupport | Self::UnknownLength | Self::Extent(_) => ErrorKind::Unsupported,
+            Self::NoRangeSupport | Self::UnknownLength | Self::WebPage | Self::Extent(_) => {
+                ErrorKind::Unsupported
+            }
             Self::Fetch(crate::fetch::FetchError::Range(_)) => ErrorKind::Unsupported,
         }
     }
@@ -373,7 +395,7 @@ pub enum ErrorKind {
     Integrity,
     /// Could not write it down.
     Storage,
-    /// This file cannot be fetched in parallel at all.
+    /// There is no file there that could be fetched.
     Unsupported,
 }
 
@@ -492,7 +514,7 @@ fn host_and_port(url: &str) -> Option<(String, u16)> {
 /// `Some(true)` if HTTP/3 answered first, `Some(false)` if TCP did, and
 /// `None` when nothing was raced and so nothing was learned.
 ///
-/// The race is two probes, not two code paths: the same [`probe`] runs
+/// The race is two probes, not two code paths: the same [`ask`] runs
 /// twice over configs that differ in one field, so redirects, authentication
 /// and every fact read off the response behave identically whichever wins.
 /// It costs one extra probe request against a host never seen before, which
@@ -502,7 +524,7 @@ fn host_and_port(url: &str) -> Option<(String, u16)> {
 async fn probe_over_best_transport(
     config: &DownloadConfig,
     remembered: Option<bool>,
-) -> Result<(Target, Option<bool>), DownloadError> {
+) -> Result<(Answer, Option<bool>), DownloadError> {
     let with_h3 = |yes: bool| {
         let mut copy = config.clone();
         copy.http.http3 = yes;
@@ -515,29 +537,43 @@ async fn probe_over_best_transport(
     let could_be_h3 = config.url.starts_with("https://");
 
     match config.http3 {
-        _ if !could_be_h3 => Ok((probe(&with_h3(false)).await?, None)),
-        Http3::Never => Ok((probe(&with_h3(false)).await?, None)),
+        _ if !could_be_h3 => Ok((ask(&with_h3(false)).await?, None)),
+        Http3::Never => Ok((ask(&with_h3(false)).await?, None)),
         // Insisting is a statement, not a measurement, so it teaches the
         // profile nothing.
-        Http3::Insist => Ok((probe(&with_h3(true)).await?, None)),
+        Http3::Insist => Ok((ask(&with_h3(true)).await?, None)),
         Http3::Race => match remembered {
             // Already known. A profile is only trusted on the network it was
             // learned on and for a week, so this is not a permanent verdict.
-            Some(known) => Ok((probe(&with_h3(known)).await?, None)),
+            Some(known) => Ok((ask(&with_h3(known)).await?, None)),
             None => {
                 let mut racers = tokio::task::JoinSet::new();
                 let h3 = with_h3(true);
                 let tcp = with_h3(false);
-                racers.spawn(async move { (true, probe(&h3).await) });
-                racers.spawn(async move { (false, probe(&tcp).await) });
+                racers.spawn(async move { (true, ask(&h3).await) });
+                racers.spawn(async move { (false, ask(&tcp).await) });
 
                 // First *success* wins, not first to finish: h3 failing fast
                 // against a host that has never heard of it is the expected
                 // case, and must not lose the race for TCP.
                 let mut last_failure = None;
+                let mut refused = None;
                 while let Some(joined) = racers.join_next().await {
                     let (was_h3, result) = joined.expect("probe task panicked");
                     match result {
+                        Ok(answer @ Answer::Refused { .. }) => {
+                            // The file, only not in parts. A server that will
+                            // not split it over one transport is not going to
+                            // over the other, and waiting to be told so is a
+                            // connect timeout spent looking at nothing.
+                            if matches!(&answer, Answer::Refused { error, .. }
+                                if one_connection_may_do(error))
+                            {
+                                racers.abort_all();
+                                return Ok((answer, None));
+                            }
+                            refused = Some(answer);
+                        }
                         Ok(target) => {
                             racers.abort_all();
                             if std::env::var_os("IDM_TRACE_PHASES").is_some() {
@@ -551,13 +587,53 @@ async fn probe_over_best_transport(
                         Err(failure) => last_failure = Some(failure),
                     }
                 }
-                Err(last_failure.expect("a race with no result and no failure"))
+                // What a server said over what a transport could not do: "the
+                // file is gone" is the answer, and "HTTP/3 did not connect"
+                // is only how the other question went.
+                match refused {
+                    Some(answer) => Ok((answer, None)),
+                    None => Err(last_failure.expect("a race with no result and no failure")),
+                }
             }
         },
     }
 }
 
 pub async fn probe(config: &DownloadConfig) -> Result<Target, DownloadError> {
+    match ask(config).await? {
+        Answer::Ranged(target) => Ok(*target),
+        Answer::Refused { error, .. } => Err(error),
+    }
+}
+
+/// What the server calls the file, whether or not it can send it in parts.
+pub async fn server_filename(config: &DownloadConfig) -> Option<String> {
+    match ask(config).await.ok()? {
+        Answer::Ranged(target) => Some(target.filename),
+        Answer::Refused { whole, .. } => whole.map(|whole| whole.filename),
+    }
+}
+
+/// What came of asking for the first byte.
+enum Answer {
+    /// The file can be fetched in parts, from anywhere in it.
+    Ranged(Box<Target>),
+    /// It cannot, and why.
+    Refused {
+        error: DownloadError,
+        /// The whole file, already on its way, where that is what came back.
+        whole: Option<Box<Whole>>,
+    },
+}
+
+/// A response that is the entire file, from its first byte.
+struct Whole {
+    response: reqwest::Response,
+    facts: OwnedFacts,
+    filename: String,
+}
+
+async fn ask(config: &DownloadConfig) -> Result<Answer, DownloadError> {
     let trace = std::env::var_os("IDM_TRACE_PHASES").is_some();
     let began = Instant::now();
     let resolver = crate::client::redirect_resolver(&config.http)?;
@@ -580,6 +656,11 @@ pub async fn probe(config: &DownloadConfig) -> Result<Target, DownloadError> {
         request = request.header(reqwest::header::COOKIE, cookies);
     }
 
+    // The body may turn out to be the whole file, and the client's own limit
+    // is on the request from end to end: an hour, which a large file on a
+    // slow line outlasts. The wait for the headers is bounded below instead.
+    request = request.timeout(WHOLE_FILE_TIMEOUT);
+
     // Headers back means DNS, the TCP handshake and one request/response
     // exchange have all completed: roughly two round trips for plain HTTP,
     // and the handshake is what makes it two rather than one. Halving it is
@@ -589,9 +670,13 @@ pub async fn probe(config: &DownloadConfig) -> Result<Target, DownloadError> {
     // Through the auth helper rather than `send`, so a server that wants a
     // password gets answered here -- once -- instead of the 401 travelling
     // all the way to the scheduler as an unexplained failure.
-    let (response, refusal) = crate::auth::send(request, config.http.auth.as_ref(), &config.url)
-        .await
-        .map_err(DownloadError::Request)?;
+    let (response, refusal) = tokio::time::timeout(
+        config.http.request_timeout,
+        crate::auth::send(request, config.http.auth.as_ref(), &config.url),
+    )
+    .await
+    .map_err(|_| DownloadError::Stalled { attempts: 1 })?
+    .map_err(DownloadError::Request)?;
     // Said out loud whatever happens next: "this server wants Windows
     // sign-in" is worth having even on a response that then succeeds.
     if let Some(refusal) = refusal {
@@ -608,30 +693,274 @@ pub async fn probe(config: &DownloadConfig) -> Result<Target, DownloadError> {
     let facts = OwnedFacts::from_response(&response);
     let outcome = classify(requested, &facts.as_facts());
 
-    let filename = config
+    let filename = filename_for(config, &response, &facts);
+
+    let error = match outcome {
+        ProbeOutcome::Ranged { total, validator, .. } => {
+            return Ok(Answer::Ranged(Box::new(Target {
+                pinned_url: facts.final_url.clone(),
+                http_version: facts.http_version.clone(),
+                total,
+                validator,
+                etag: facts.etag.clone(),
+                filename,
+                facts,
+                probe_rtt,
+            })));
+        }
+        ProbeOutcome::SingleStreamFromZero { .. } => DownloadError::NoRangeSupport,
+        ProbeOutcome::SingleStreamUnknownLength | ProbeOutcome::NeedsSuffixProbe { .. } => {
+            DownloadError::UnknownLength
+        }
+        other => DownloadError::Unusable(other),
+    };
+    let whole = (facts.status == 200).then(|| Box::new(Whole { response, facts, filename }));
+    Ok(Answer::Refused { error, whole })
+}
+
+fn filename_for(
+    config: &DownloadConfig,
+    response: &reqwest::Response,
+    facts: &OwnedFacts,
+) -> String {
+    config
         .filename
         .clone()
-        .or_else(|| filename_from_disposition(&response))
+        .or_else(|| filename_from_disposition(response))
         .or_else(|| filename_from_url(&facts.final_url))
-        .unwrap_or_else(|| "download.bin".to_owned());
+        .unwrap_or_else(|| "download.bin".to_owned())
+}
 
-    match outcome {
-        ProbeOutcome::Ranged { total, validator, .. } => Ok(Target {
-            pinned_url: facts.final_url.clone(),
-            http_version: facts.http_version.clone(),
-            total,
-            validator,
-            etag: facts.etag.clone(),
-            filename,
-            facts,
-            probe_rtt,
-        }),
-        ProbeOutcome::SingleStreamFromZero { .. } => Err(DownloadError::NoRangeSupport),
-        ProbeOutcome::SingleStreamUnknownLength | ProbeOutcome::NeedsSuffixProbe { .. } => {
-            Err(DownloadError::UnknownLength)
+/// Whether what the server said rules out fetching in parts and nothing more.
+///
+/// A file that is gone, or wants a password, is not going to arrive over one
+/// connection either. These are the answers that are about the range.
+fn one_connection_may_do(error: &DownloadError) -> bool {
+    match error {
+        DownloadError::NoRangeSupport | DownloadError::UnknownLength => true,
+        DownloadError::Unusable(ProbeOutcome::Reprobe { .. }) => true,
+        DownloadError::Unusable(ProbeOutcome::Restart(reason)) => {
+            !matches!(reason, RestartReason::UnexpectedStatus(_))
         }
-        other => Err(DownloadError::Unusable(other)),
+        _ => false,
     }
+}
+
+/// How many times a download that cannot be resumed is begun.
+const WHOLE_ATTEMPTS: u32 = 3;
+
+/// How long one connection may go without a byte before it counts as broken.
+const WHOLE_SILENCE: Duration = Duration::from_secs(60);
+
+/// Asks for the file without mentioning ranges.
+///
+/// Only for a server whose answer to the ranged request was not the file: one
+/// that ignored the range has already started sending it, and that response
+/// is the one to use. Asking twice can cost the download outright, where the
+/// address is good for one visit.
+async fn ask_for_all_of_it(config: &DownloadConfig) -> Result<Whole, DownloadError> {
+    let mut http = config.http.clone();
+    http.http3 = config.http3 == Http3::Insist;
+    let resolver = crate::client::redirect_resolver(&http)?;
+    let mut request = crate::client::request_version(resolver.get(&config.url), http.http3)
+        .timeout(WHOLE_FILE_TIMEOUT);
+    if let Some(referrer) = &config.referrer {
+        request = request.header(reqwest::header::REFERER, referrer);
+    }
+    if let Some(cookies) = &config.cookies {
+        request = request.header(reqwest::header::COOKIE, cookies);
+    }
+    let (response, _) = crate::auth::send(request, http.auth.as_ref(), &config.url)
+        .await
+        .map_err(DownloadError::Request)?;
+
+    let facts = OwnedFacts::from_response(&response);
+    if facts.status != 200 {
+        let requested = ByteRange::try_new(0, PROBE_BYTES)?;
+        return Err(DownloadError::Unusable(match classify(requested, &facts.as_facts()) {
+            // Part of a file, to somebody who asked for all of one.
+            ProbeOutcome::Ranged { .. } | ProbeOutcome::NeedsSuffixProbe { .. } => {
+                ProbeOutcome::Restart(RestartReason::ContentRangeUnparseable)
+            }
+            other => other,
+        }));
+    }
+    let filename = filename_for(config, &response, &facts);
+    Ok(Whole { response, facts, filename })
+}
+
+/// Fetches a file the server will only send in one piece.
+///
+/// No journal and no resuming: a server that cannot start from the middle
+/// cannot carry on from it either, so an interruption means the beginning.
+/// That is worse than every other download here and better than what used to
+/// happen, which was a refusal -- of GitHub's own "Download ZIP" among
+/// others -- where any browser would simply have saved the file.
+async fn download_whole<F: FnMut(Progress)>(
+    config: &DownloadConfig,
+    refusal: DownloadError,
+    whole: Option<Box<Whole>>,
+    started: Instant,
+    mut on_progress: F,
+) -> Result<DownloadReport, DownloadError> {
+    let mut whole = match whole {
+        Some(whole) => *whole,
+        None => ask_for_all_of_it(config).await?,
+    };
+
+    // An encoding nobody asked for: what would land on disk is the encoded
+    // form under the plain one's name.
+    if whole.facts.content_encoding.as_deref().is_some_and(|coding| {
+        !coding.trim().is_empty() && !coding.trim().eq_ignore_ascii_case("identity")
+    }) {
+        return Err(refusal);
+    }
+    // A page about a file, a page asking for a sign-in, a page with a video
+    // on it. Saving the markup under the file's name would look like success.
+    if is_a_page(&whole.response) {
+        return Err(DownloadError::WebPage);
+    }
+
+    std::fs::create_dir_all(&config.output_dir)?;
+    let final_path = config.output_dir.join(&whole.filename);
+    let part_path = with_extension(&final_path, "idmpart");
+    let journal_path = with_extension(&final_path, "idmjrn");
+
+    // Bytes already on disk from a server that did do ranges are worth more
+    // than this answer. One node of a CDN having a bad day must not be the
+    // reason nine tenths of a file is thrown away.
+    if Journal::open(&journal_path).is_ok_and(|journal| journal.durable().total_bytes() > 0) {
+        return Err(refusal);
+    }
+    let _ = std::fs::remove_file(&journal_path);
+
+    config.note(
+        "This server only sends the file in one piece, so it is downloading over one connection \
+         and would start again if interrupted.",
+    );
+
+    let mut attempts = 1;
+    let mut mode = WriteMode::Sparse;
+    let (written, data) = loop {
+        // Emptied, never appended to: whatever is there is from an attempt
+        // that cannot be continued.
+        let data = File::create(&part_path)?;
+        if let Some(total) = whole.facts.content_length.filter(|total| *total > 0) {
+            // For the check that it fits, before an hour is spent finding out.
+            mode = prealloc::preallocate(&data, &part_path, &PreallocOptions::new(total))?.mode;
+        }
+        let sink = data.try_clone()?;
+        match pour(config, &mut whole, sink, started, &mut on_progress).await {
+            Ok(written) => break (written, data),
+            Err(broken @ DownloadError::Fetch(crate::fetch::FetchError::Body { .. }))
+            | Err(broken @ DownloadError::Stalled { .. }) => {
+                if attempts == WHOLE_ATTEMPTS {
+                    return Err(DownloadError::CutShort { attempts });
+                }
+                tracing::info!(%broken, attempts, "the connection broke; starting the file again");
+                attempts += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                // Out of the network's reach altogether is not another
+                // attempt used up: this error is one the caller waits out.
+                whole = ask_for_all_of_it(config).await?;
+            }
+            Err(other) => return Err(other),
+        }
+    };
+
+    data.sync_all()?;
+    if mode == WriteMode::Sparse {
+        let _ = prealloc::clear_sparse(&data);
+    }
+    drop(data);
+    prealloc::finalize(
+        &part_path,
+        &final_path,
+        &whole.facts.final_url,
+        config.referrer.as_deref().unwrap_or_default(),
+    )?;
+
+    Ok(DownloadReport {
+        path: final_path,
+        http_version: whole.facts.http_version.clone(),
+        total: written,
+        elapsed: started.elapsed(),
+        connections_settled_at: 1,
+        settle_reason: None,
+        write_mode: mode,
+        lanes: 1,
+        mirrors_used: 0,
+        stats: DownloadStats {
+            requests: u64::from(attempts),
+            retries: u64::from(attempts - 1),
+            ..Default::default()
+        },
+        resumed_bytes: 0,
+    })
+}
+
+/// Moves one response's body into the file, and says how much there was.
+async fn pour<F: FnMut(Progress)>(
+    config: &DownloadConfig,
+    whole: &mut Whole,
+    sink: File,
+    started: Instant,
+    on_progress: &mut F,
+) -> Result<u64, DownloadError> {
+    use tokio::io::AsyncWriteExt;
+
+    let total = whole.facts.content_length;
+    let mut sink = tokio::io::BufWriter::with_capacity(1 << 20, tokio::fs::File::from_std(sink));
+    let mut written = 0u64;
+    let mut last_report = Instant::now();
+    let report = |written: u64| Progress {
+        durable: written,
+        total: total.unwrap_or(0),
+        rate_bps: written as f64 / started.elapsed().as_secs_f64().max(0.001),
+        connections: 1,
+        elapsed: started.elapsed(),
+        settled: None,
+    };
+
+    loop {
+        let chunk = tokio::time::timeout(WHOLE_SILENCE, whole.response.chunk())
+            .await
+            .map_err(|_| DownloadError::Stalled { attempts: 1 })?
+            .map_err(|source| crate::fetch::FetchError::Body { written, source })?;
+        let Some(chunk) = chunk else { break };
+        sink.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+        if last_report.elapsed() >= config.checkpoint_interval {
+            on_progress(report(written));
+            last_report = Instant::now();
+        }
+        if let Some(limiter) = &config.fetch.limiter {
+            limiter.take(chunk.len()).await;
+        }
+    }
+    sink.flush().await?;
+    // hyper reports a body shorter than its Content-Length, so this is belt
+    // and braces: a file of the wrong size must never be given its name.
+    if total.is_some_and(|total| total != written) {
+        return Err(DownloadError::Stalled { attempts: 1 });
+    }
+    on_progress(report(written));
+    Ok(written)
+}
+
+/// Whether a response is a page to be read rather than a file to be saved.
+///
+/// Taken at its word unless the server says to save it, which is the one
+/// reason to believe a `text/html` is meant as a download.
+fn is_a_page(response: &reqwest::Response) -> bool {
+    let header = |name| response.headers().get(name).and_then(|value| value.to_str().ok());
+    let html = header(CONTENT_TYPE).is_some_and(|kind| {
+        let kind = kind.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        kind == "text/html" || kind == "application/xhtml+xml"
+    });
+    let saved = header(CONTENT_DISPOSITION)
+        .is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("attachment"));
+    html && !saved
 }
 
 fn filename_from_disposition(response: &reqwest::Response) -> Option<String> {
@@ -727,8 +1056,15 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     // looked up before the probe because the probe is the thing that has to
     // choose a transport.
     let remembered_h3 = remembered_h3_preference(config);
-    let (target, h3_raced) = probe_over_best_transport(config, remembered_h3).await?;
+    let (answer, h3_raced) = probe_over_best_transport(config, remembered_h3).await?;
     phase("probed");
+    let target = match answer {
+        Answer::Ranged(target) => *target,
+        Answer::Refused { error, whole } if one_connection_may_do(&error) => {
+            return download_whole(config, error, whole, started, on_progress).await;
+        }
+        Answer::Refused { error, .. } => return Err(error),
+    };
 
     // Written here rather than with the host profile at the end, and not
     // gated on anything. A connection count is only worth keeping once the
@@ -1276,6 +1612,18 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
         ledger.mark_durable(range);
     }
     phase("flushed");
+    // Said once more now that it is all here. Checking a resumed file can
+    // take a while and moves nothing, and whoever is watching for silence
+    // needs to know there are no more bytes to wait for.
+    on_progress(Progress {
+        durable: journal.durable().total_bytes(),
+        total: target.total,
+        rate_bps: target.total.saturating_sub(resumed_bytes) as f64
+            / started.elapsed().as_secs_f64().max(0.001),
+        connections: target_connections,
+        elapsed: started.elapsed(),
+        settled: controller.settled(),
+    });
 
     // Verify before declaring victory -- where there is anything not of
     // this run's own making to verify. On resume the bytes predate this
@@ -1418,6 +1766,9 @@ async fn lanes_for(
     }
 }
 
+/// How long the extra addresses are given to prove themselves, in total.
+const MIRROR_PATIENCE: Duration = Duration::from_secs(15);
+
 /// Vets every configured mirror, keeping the ones that agree with the primary.
 ///
 /// Sequential rather than concurrent. There are rarely more than a handful,
@@ -1447,9 +1798,19 @@ async fn usable_mirrors(config: &DownloadConfig, target: &Target) -> Vec<Target>
         }
     };
 
+    // For all of them together. The first address is ready and waiting, and
+    // a second one that accepts a connection and then says nothing would
+    // otherwise hold the download up for as long as it cared to.
+    let deadline = tokio::time::Instant::now() + MIRROR_PATIENCE;
     let mut accepted: Vec<Target> = Vec::new();
     for url in &config.mirrors {
-        match crate::mirror::vet(config, &sample, url).await {
+        let vetted = tokio::time::timeout_at(deadline, crate::mirror::vet(config, &sample, url));
+        let Ok(vetted) = vetted.await else {
+            tracing::warn!(%url, "not using this mirror: it took too long to answer");
+            config.note(format!("{url} is not being used: it took too long to answer"));
+            continue;
+        };
+        match vetted {
             Ok(mirror) => {
                 // Two mirror hostnames aliased to one CDN resolve to the
                 // same place, and counting that twice would split the

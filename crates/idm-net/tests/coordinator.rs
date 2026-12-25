@@ -2,9 +2,11 @@
 
 mod support;
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use idm_net::download::{DownloadConfig, DownloadError, download, probe};
+use idm_net::download::{DownloadConfig, DownloadError, download, download_with_progress, probe};
 use support::MockServer;
 
 fn byte_at(offset: u64) -> u8 {
@@ -96,17 +98,136 @@ async fn it_resumes_a_partially_downloaded_file() {
     assert_file_matches(&report.path, total);
 }
 
+/// Nothing half-finished left beside the file.
+fn assert_nothing_left_over(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".idm"), "{name} was left behind");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_server_without_range_support_is_reported_clearly() {
+async fn a_server_that_only_sends_whole_files_is_still_downloaded_from() {
+    // Each of these was refused outright, GitHub's "Download ZIP" with them,
+    // because the file could not be split. Any browser would have saved it.
+    let total = 3 << 20;
+    let server = MockServer::start();
+    for route in ["no-accept-ranges", "ignores-range", "chunked"] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DownloadConfig::new(server.url(&format!("/{route}?size={total}")), dir.path());
+        let mut last = 0;
+        let report = download_with_progress(&config, |progress| last = progress.durable)
+            .await
+            .unwrap_or_else(|error| panic!("/{route}: {error}"));
+
+        assert_eq!(report.total, total, "/{route}");
+        assert_eq!(last, total, "/{route}: the last word on progress is that it is done");
+        assert_eq!(report.connections_settled_at, 1, "/{route}");
+        assert_file_matches(&report.path, total);
+        assert_nothing_left_over(dir.path());
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_length_is_reported_as_unknown() {
     let server = MockServer::start();
     let dir = tempfile::tempdir().unwrap();
-    let mut config = DownloadConfig::new(server.url("/ignores-range?size=1048576"), dir.path());
-    config.pin_edges = false;
+    let config = DownloadConfig::new(server.url("/chunked?size=65536"), dir.path());
+    let mut totals = Vec::new();
+    download_with_progress(&config, |progress| totals.push(progress.total)).await.unwrap();
+    assert!(!totals.is_empty() && totals.iter().all(|total| *total == 0), "{totals:?}");
+}
 
-    match download(&config).await {
-        Err(DownloadError::NoRangeSupport) => {}
-        other => panic!("expected a clear range-support error, got {other:?}"),
+#[tokio::test]
+async fn a_link_good_for_one_visit_is_visited_once() {
+    // The answer to the ranged request *is* the file when the range is
+    // ignored. Dropping it to ask again costs the download.
+    let server = MockServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let config = DownloadConfig::new(server.url("/good-for-one-visit?size=200000"), dir.path());
+    let report = download(&config).await.expect("the first answer was the file");
+    assert_eq!(report.path.file_name().unwrap(), "invoice.pdf");
+    assert_file_matches(&report.path, 200_000);
+}
+
+#[tokio::test]
+async fn a_whole_file_cut_short_is_begun_again_and_not_for_ever() {
+    let server = MockServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.url("/whole-cut-short?size=500000&cuts=1");
+    let report = download(&DownloadConfig::new(url, dir.path())).await.expect("second time lucky");
+    assert_eq!(report.stats.retries, 1);
+    assert_file_matches(&report.path, 500_000);
+
+    // And one that never gets through says so, in a way that is not retried:
+    // every attempt costs the whole file over again.
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.url("/whole-cut-short?size=500000&cuts=99");
+    let error = download(&DownloadConfig::new(url, dir.path())).await.unwrap_err();
+    assert!(matches!(error, DownloadError::CutShort { attempts: 3 }), "{error:?}");
+    assert!(!error.is_transient());
+    assert!(!dir.path().join("whole-cut-short").exists(), "half a file is not the file");
+}
+
+#[tokio::test]
+async fn a_web_page_is_not_saved_as_though_it_were_the_file() {
+    // With or without a length: what decides is that it is a page. A sign-in
+    // form saved as `setup.exe` would look exactly like a finished download.
+    let server = MockServer::start();
+    for query in ["", "?length=1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DownloadConfig::new(server.url(&format!("/web-page{query}")), dir.path());
+        config.filename = Some("setup.exe".into());
+        let error = download(&config).await.unwrap_err();
+        assert!(matches!(error, DownloadError::WebPage), "{query:?}: {error:?}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = DownloadConfig::new(server.url("/web-page?length=1&save=1"), dir.path());
+    let report = download(&config).await.expect("the server said to save this one");
+    assert_eq!(report.path.file_name().unwrap(), "page.html");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partial_file_is_not_thrown_away_because_one_answer_ignored_the_range() {
+    let total = 16 << 20;
+    let server = MockServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = DownloadConfig::new(server.url(&format!("/honest?size={total}")), dir.path());
+    config.filename = Some("payload.bin".into());
+    config.pin_edges = false;
+    config.checkpoint_interval = Duration::from_millis(20);
+    config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::new(8 << 20)));
+
+    // Stopped partway, the way a pause does it: by dropping the future.
+    let got = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = Arc::clone(&got);
+    let running = download_with_progress(&config, move |progress| {
+        seen.store(progress.durable, std::sync::atomic::Ordering::SeqCst);
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            _ = running => panic!("it was meant to be interrupted"),
+            _ = async {
+                while got.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .expect("some of it should have arrived");
+
+    let mut elsewhere = config.clone();
+    elsewhere.url = server.url(&format!("/ignores-range?size={total}"));
+    let error = download(&elsewhere).await.unwrap_err();
+    assert!(matches!(error, DownloadError::NoRangeSupport), "{error:?}");
+
+    config.fetch.limiter = None;
+    let report = download(&config).await.expect("and it carries on from the right address");
+    assert!(report.resumed_bytes > 0, "what was on disk should have been kept");
+    assert_file_matches(&report.path, total);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
