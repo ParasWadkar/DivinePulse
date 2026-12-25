@@ -267,7 +267,7 @@ Live questions, not finished work. None has been withdrawn.
 | Manual | `https://claude.ai/artifact/A8vsf8rmRWQmWJbssEK3jB` — private; sharing is from the page's own menu |
 | Benchmarks | `tests/bench/results/README.md`, with the exact commands that produced each number |
 | App state | `%LOCALAPPDATA%\DivineIDM` — `state.sqlite3`, `settings.json`, `endpoint.json`, `torrents/`, `dht.json` |
-| Installed app | `…\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\DivinePulse\divinepulse.exe` |
+| Installed app | `%LOCALAPPDATA%\DivinePulse\divinepulse.exe`, installed from a normal window since 0.6.1. A copy under `…\Packages\Claude_…\LocalCache\Local\DivinePulse` is a leftover from installing inside Claude |
 
 Pinned ids, which must not drift: Chromium extension
 `epjaomgmiimpmbipmfbnloinhaehdaie`; Firefox `idm@divine.local`; native messaging
