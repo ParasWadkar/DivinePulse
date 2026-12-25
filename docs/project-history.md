@@ -199,11 +199,13 @@ Live questions, not finished work. None has been withdrawn.
   (`tests/bench/`) can shape a server deliberately and would settle it.
 - ~~The GitHub repo is private, so the manual's download link does not work for
   anyone else.~~ **Settled.** The repository is public, and renamed to
-  `DivinePulse`. What replaced that problem is a smaller one: the public repository
-  is 34 commits behind this checkout, and its newest release is **v0.2.1** from
-  2026-11-16 (after v0.1.0, v0.1.1 and v0.1.2), while the installed app is 0.4.0.
-  So anyone following the manual's download link gets a build two minor versions
-  old — without the torrent connectivity work, or the failed-download fix.
+  `DivinePulse`. The code is pushed and current. What is left is narrower: the
+  newest **release** is `v0.2.1` from 2026-11-16, and there are no tags at all for
+  0.2.2, 0.3.0, 0.3.1, 0.3.2 or 0.4.0 — they were built and installed but never
+  tagged or published. So the source on GitHub is up to date while the manual's
+  download link still hands somebody a 0.2.1 installer, without the torrent
+  connectivity work or the failed-download fix. Releasing is a decision, not a
+  gap to close quietly.
 - **The extensions do not stay installed.** Chrome disables unpacked extensions
   with a bubble on every start; Firefox removes temporary add-ons on every close.
   The fixes are the Chrome Web Store (**one-off $5**, published Unlisted, covers
