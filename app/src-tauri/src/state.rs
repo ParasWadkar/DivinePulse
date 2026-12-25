@@ -81,7 +81,9 @@ impl AppState {
             Err(reason) => (None, Some(reason)),
         };
         Self {
-            engine: idm_engine::Engine::new(output_dir, 16),
+            // Named rather than found: this runs in `main`, before any runtime
+            // is the current one. See `Engine::new`.
+            engine: idm_engine::Engine::new(output_dir, 16, tauri::async_runtime::handle().inner()),
             store,
             store_error,
             client: ClientInfo { name: "desktop".to_owned(), client_id: None },
@@ -333,7 +335,11 @@ mod tests {
         // string parsing, never the state dir, so no reader races this write.
         unsafe { std::env::set_var("IDM_STATE_DIR", dir.path()) };
         let state = AppState {
-            engine: idm_engine::Engine::new(dir.path().to_path_buf(), 1),
+            engine: idm_engine::Engine::new(
+                dir.path().to_path_buf(),
+                1,
+                &tokio::runtime::Handle::current(),
+            ),
             store: None,
             store_error: Some("a database from the future".into()),
             client: ClientInfo { name: "test".to_owned(), client_id: None },

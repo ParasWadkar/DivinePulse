@@ -108,7 +108,7 @@ async fn a_clean_download_still_finishes_with_scanning_switched_on() {
     let server = Server::start();
     let dir = scratch();
     let downloads = dir.path().join("downloads");
-    let engine = Engine::new(downloads.clone(), 4);
+    let engine = Engine::new(downloads.clone(), 4, &tokio::runtime::Handle::current());
 
     let settings = Settings { scan_downloads: true, ..Settings::default() };
     match engine.handle(&desktop(), Request::SetSettings(settings)).await {
@@ -145,7 +145,7 @@ async fn a_finished_download_runs_the_hook_with_the_real_path() {
     let dir = scratch();
     let downloads = dir.path().join("downloads");
     let log = dir.path().join("hook-log.txt");
-    let engine = Engine::new(downloads.clone(), 4);
+    let engine = Engine::new(downloads.clone(), 4, &tokio::runtime::Handle::current());
 
     // Where to write goes in an argument, not the environment: these
     // tests share a process and run at once, so an env var would have them
@@ -210,7 +210,7 @@ async fn a_hook_that_fails_does_not_fail_the_download() {
     let dir = scratch();
     let downloads = dir.path().join("downloads");
     let log = dir.path().join("hook-log.txt");
-    let engine = Engine::new(downloads.clone(), 4);
+    let engine = Engine::new(downloads.clone(), 4, &tokio::runtime::Handle::current());
 
     let settings = Settings {
         hook_program: env!("CARGO_BIN_EXE_stub-hook").to_owned(),
@@ -258,7 +258,7 @@ async fn the_same_download_finishes_with_scanning_switched_off() {
     // the pipeline ran and was harmless or was skipped entirely.
     let server = Server::start();
     let dir = scratch();
-    let engine = Engine::new(dir.path().join("downloads"), 4);
+    let engine = Engine::new(dir.path().join("downloads"), 4, &tokio::runtime::Handle::current());
 
     let settings = Settings { scan_downloads: false, ..Settings::default() };
     let _ = engine.handle(&desktop(), Request::SetSettings(settings)).await;

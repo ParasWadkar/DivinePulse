@@ -497,6 +497,12 @@ fn manifest_client(options: &StreamOptions) -> Result<reqwest::Client> {
     let config = HttpConfig::default();
     reqwest::Client::builder()
         .user_agent(config.user_agent.clone())
+        .connect_timeout(config.connect_timeout)
+        // Between one read and the next, not for the whole of a segment: a
+        // long one on a slow link is fine, a server that has stopped talking
+        // is not. The engine leaves streams to keep their own time, so this
+        // is the only thing that notices.
+        .read_timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|error| StreamError::Http(error.to_string()))
 }

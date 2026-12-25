@@ -160,16 +160,34 @@ where
     // async limiter through a handle to the runtime it came from.
     let runtime = tokio::runtime::Handle::current();
 
-    tokio::task::spawn_blocking(move || fetch(&target, &options, &mut progress, &runtime))
-        .await
-        .map_err(|error| FtpError::Protocol(error.to_string()))?
+    // Dropping this future does not stop the thread: nothing can. Pausing a
+    // download, or the watchdog giving up on it, would otherwise leave the
+    // old transfer appending to the same part file as the one that replaced
+    // it. So the thread holds one half of this and looks for the other.
+    let wanted = std::sync::Arc::new(());
+    let still = std::sync::Arc::downgrade(&wanted);
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        fetch(&target, &options, &mut progress, &runtime, &still)
+    })
+    .await
+    .map_err(|error| FtpError::Protocol(error.to_string()))?;
+    drop(wanted);
+    outcome
 }
+
+/// How long the server may say nothing before the transfer is given up.
+///
+/// Without one a server that goes silent holds its thread, and its login,
+/// for as long as the program runs.
+const SILENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn fetch<F>(
     target: &Target,
     options: &FtpOptions,
     progress: &mut F,
     runtime: &tokio::runtime::Handle,
+    still: &std::sync::Weak<()>,
 ) -> Result<FtpReport>
 where
     F: FnMut(u64, Option<u64>),
@@ -187,14 +205,15 @@ where
         let mut stream = stream
             .into_secure(NativeTlsConnector::from(connector), &target.host)
             .map_err(protocol)?;
-        transfer(&mut stream, target, options, &part_path, &final_path, progress, runtime)
+        transfer(&mut stream, target, options, &part_path, &final_path, progress, runtime, still)
     } else {
         let mut stream = FtpStream::connect(&address).map_err(protocol)?;
-        transfer(&mut stream, target, options, &part_path, &final_path, progress, runtime)
+        transfer(&mut stream, target, options, &part_path, &final_path, progress, runtime, still)
     }
 }
 
 /// The part that is the same whether or not TLS is in the way.
+#[allow(clippy::too_many_arguments)]
 fn transfer<T, F>(
     stream: &mut suppaftp::ImplFtpStream<T>,
     target: &Target,
@@ -203,11 +222,13 @@ fn transfer<T, F>(
     final_path: &Path,
     progress: &mut F,
     runtime: &tokio::runtime::Handle,
+    still: &std::sync::Weak<()>,
 ) -> Result<FtpReport>
 where
     T: suppaftp::TlsStream,
     F: FnMut(u64, Option<u64>),
 {
+    stream.get_ref().set_read_timeout(Some(SILENCE))?;
     stream.login(&target.username, &target.password).map_err(protocol)?;
     // Binary, always. The default is ASCII, which rewrites line endings in
     // transit and quietly corrupts every file that is not text.
@@ -253,6 +274,11 @@ where
         }
         Err(error) => return Err(protocol(error)),
     };
+    reader.get_ref().get_ref().set_read_timeout(Some(SILENCE))?;
+    let stopped = || FtpError::Refused("the download was stopped".to_owned());
+    if still.strong_count() == 0 {
+        return Err(stopped());
+    }
 
     // Opened after the retrieve, because whether this appends or truncates
     // depends on whether the server agreed to resume.
@@ -268,6 +294,11 @@ where
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
+        }
+        // Checked between the read, which is where the waiting happens, and
+        // the write, which is what must not happen twice.
+        if still.strong_count() == 0 {
+            return Err(stopped());
         }
         sink.write_all(&buffer[..read])?;
         written += read as u64;

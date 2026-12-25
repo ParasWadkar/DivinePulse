@@ -27,7 +27,7 @@
 //! what setting a ceiling means.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
@@ -55,6 +55,8 @@ pub struct RateLimiter {
     /// while it was measuring, that answer describes the limit rather than
     /// the host, and must not be kept.
     waits: AtomicU64,
+    /// How many readers are sleeping off their debt at this moment.
+    holding: AtomicU32,
     /// A wider limit this one sits inside, charged for the same bytes.
     parent: Option<Arc<RateLimiter>>,
 }
@@ -86,6 +88,7 @@ impl RateLimiter {
             rate: AtomicU64::new(bytes_per_sec),
             bucket: Mutex::new(Bucket { tokens: 0.0, last: Instant::now() }),
             waits: AtomicU64::new(0),
+            holding: AtomicU32::new(0),
             parent: None,
         }
     }
@@ -112,6 +115,15 @@ impl RateLimiter {
         mine + self.parent.as_ref().map_or(0, |parent| parent.waits())
     }
 
+    /// Whether something reading through this limiter is being held back now,
+    /// by this limit or by a wider one it sits inside.
+    ///
+    /// For telling a download that is quiet because it was told to be from
+    /// one whose server has gone away.
+    pub fn is_holding(&self) -> bool {
+        self.holding.load(Ordering::Relaxed) > 0
+    }
+
     /// Changes the limit, taking effect from the next read.
     ///
     /// The bucket is emptied, so raising a limit cannot release a burst of
@@ -129,6 +141,17 @@ impl RateLimiter {
     /// Free when there is no limit: the rate is checked before the lock, so
     /// an unlimited download never contends for it.
     pub async fn take(&self, bytes: usize) {
+        /// Counts itself back out however this ends, being cancelled in the
+        /// middle of a sleep included.
+        struct Held<'a>(&'a AtomicU32);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.holding.fetch_add(1, Ordering::Relaxed);
+        let _held = Held(&self.holding);
+
         self.charge(bytes).await;
         // Then every wider limit this one sits inside. Charged even when
         // this limiter is unlimited, or a download with no limit of its own
@@ -208,6 +231,26 @@ mod tests {
             sent += piece;
         }
         started.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_says_when_it_is_holding_somebody_back() {
+        // Held by the wider limit, asked of the narrower one: the download
+        // knows only its own.
+        let wide = Arc::new(RateLimiter::new(1024));
+        let own = Arc::new(RateLimiter::within(0, wide));
+        assert!(!own.is_holding());
+
+        let reader = tokio::spawn({
+            let own = Arc::clone(&own);
+            async move { own.take(1 << 20).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(own.is_holding(), "a megabyte at a kilobyte a second is a long sleep");
+
+        reader.abort();
+        let _ = reader.await;
+        assert!(!own.is_holding(), "a cancelled reader is not being held");
     }
 
     #[tokio::test(start_paused = true)]

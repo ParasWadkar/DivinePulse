@@ -61,6 +61,8 @@ struct JobRecord {
     attempts: u32,
     /// When bytes last reached the disk, for the stall watchdog.
     last_progress: std::time::Instant,
+    /// What it is busy with, for whatever is thinking of interrupting it.
+    stage: Stage,
     /// Stopped, waiting to be told which files of a torrent to fetch.
     ///
     /// Deliberately not a [`JobState`]: nothing has gone wrong and nothing
@@ -76,6 +78,42 @@ struct JobRecord {
     /// torrent the right answer. An empty list would mean somebody was
     /// asked and chose nothing, which is refused rather than stored.
     torrent_files: Option<Vec<usize>>,
+}
+
+/// What a job that has been handed a slot is spending its time on.
+///
+/// `Running` covers all of it, and to somebody reading the list that is the
+/// right word. It is too coarse for the two things here that stop a download
+/// on their own initiative, the stall watchdog and the schedule: silence
+/// means a dead connection while bytes are being fetched, and means nothing
+/// at all while a finished file is being scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Not started since this engine was.
+    Idle,
+    /// Bytes are expected, and this engine is what is waiting for them.
+    Fetching,
+    /// Bytes come through something that keeps its own time: a swarm, a
+    /// stream's segments, yt-dlp. Each goes quiet for good reasons -- no
+    /// peers yet, joining sound to picture -- and gives up on its own terms.
+    Supervised,
+    /// Every byte is here and the file is being scanned, unpacked or handed
+    /// to the person's own program.
+    Finishing,
+}
+
+impl Stage {
+    /// Where a download of this address begins.
+    ///
+    /// The same tests, in the same order, that `start` dispatches on, so the
+    /// two cannot disagree about what an address is.
+    fn of(url: &str) -> Self {
+        if idm_torrent::Source::parse(url).is_some() || idm_net::stream::looks_like_manifest(url) {
+            Self::Supervised
+        } else {
+            Self::Fetching
+        }
+    }
 }
 
 /// Takes back a question that nobody is waiting for the answer to.
@@ -233,7 +271,21 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(output_dir: PathBuf, max_connections: u32) -> Arc<Self> {
+    /// Opens the store and starts the engine, its background tasks included.
+    ///
+    /// `runtime` is where those tasks live: the stall watchdog, the writer
+    /// that records progress, and the bandwidth schedule. It is asked for
+    /// rather than looked up because looking it up failed silently for as
+    /// long as the app has existed. The app builds its engine in `main`,
+    /// before Tauri's runtime is the current one, so all three found nothing
+    /// to run on and quietly did not start -- while `idm --serve`, which is
+    /// where they were tried, had them all along. An argument cannot be
+    /// forgotten that way.
+    pub fn new(
+        output_dir: PathBuf,
+        max_connections: u32,
+        runtime: &tokio::runtime::Handle,
+    ) -> Arc<Self> {
         let store = crate::open_store();
         if let Some(store) = &store {
             // Anything still marked running belongs to an engine that is no
@@ -243,6 +295,7 @@ impl Engine {
                 tracing::warn!(%error, "could not tidy interrupted downloads");
             }
         }
+        let _on = runtime.enter();
         Self::with_parts(output_dir, max_connections, settings_path(), store)
     }
 
@@ -729,6 +782,7 @@ impl Engine {
                 queue,
                 attempts: 0,
                 last_progress: std::time::Instant::now(),
+                stage: Stage::Idle,
                 picking: false,
                 pick_by: None,
                 torrent_files: None,
@@ -1000,6 +1054,7 @@ impl Engine {
                 queue,
                 attempts: 0,
                 last_progress: std::time::Instant::now(),
+                stage: Stage::Idle,
                 picking: false,
                 pick_by: None,
                 // Whatever was chosen the first time. Asking again would be
@@ -1116,6 +1171,7 @@ impl Engine {
                     queue: row.queue_id,
                     attempts: 0,
                     last_progress: std::time::Instant::now(),
+                    stage: Stage::Idle,
                     picking: false,
                     pick_by: None,
                     // Whatever was chosen before the restart, so a resumed
@@ -1512,6 +1568,14 @@ fn start_bandwidth_schedule(inner: Arc<Inner>) {
 /// Aborting mid-transfer is the established move here -- the stall
 /// watchdog and the retry path both do it -- and the journal keeps the
 /// bytes, so what resumes carries on rather than starting over.
+///
+/// A torrent has to be paused as well, exactly as `Engine::pause` does it and
+/// for the same reason: its bytes arrive through the session, which carries
+/// on perfectly well without the task that was watching.
+///
+/// One whose bytes are all here is left to finish. It is using no bandwidth,
+/// and being put back in the queue from halfway through a scan or an unpack
+/// would have it fetched all over again when the window ended.
 async fn enforce_stop(inner: &Arc<Inner>) {
     if *inner.in_force.lock().await != crate::schedule::Action::Stop {
         return;
@@ -1519,25 +1583,49 @@ async fn enforce_stop(inner: &Arc<Inner>) {
 
     let running: Vec<JobId> = {
         let jobs = inner.jobs.lock().await;
-        jobs.iter()
-            .filter(|(_, job)| job.status.state == JobState::Running)
-            .map(|(id, _)| *id)
-            .collect()
+        jobs.iter().filter(|(_, job)| may_be_stopped(job)).map(|(id, _)| *id).collect()
     };
 
     for id in running {
-        let mut jobs = inner.jobs.lock().await;
-        let Some(job) = jobs.get_mut(&id) else { continue };
-        if let Some(abort) = job.abort.take() {
-            abort.abort();
+        {
+            let mut jobs = inner.jobs.lock().await;
+            // Asked again under the lock that acts on the answer: it may
+            // have finished since the list was made.
+            let Some(job) = jobs.get_mut(&id).filter(|job| may_be_stopped(job)) else { continue };
+            if let Some(abort) = job.abort.take() {
+                abort.abort();
+            }
+            job.status.state = JobState::Queued;
+            job.status.bytes_per_sec = 0.0;
+            job.status.connections = 0;
+            // Back to where `pump` found it, so the window ending starts it
+            // again with no further bookkeeping.
+            job.waiting = true;
         }
-        job.status.state = JobState::Queued;
-        job.status.bytes_per_sec = 0.0;
-        job.status.connections = 0;
-        // Back to where `pump` found it, so the window ending starts it
-        // again with no further bookkeeping.
-        job.waiting = true;
+
+        let torrent = inner.live_torrents.lock().await.get(&id).cloned();
+        if let Some(torrent) = torrent
+            && let Err(error) = torrent.pause().await
+        {
+            tracing::warn!(%error, "could not pause a torrent for the schedule");
+        }
     }
+}
+
+/// Whether a stop window should take this one off the road.
+fn may_be_stopped(job: &JobRecord) -> bool {
+    job.status.state == JobState::Running && job.stage != Stage::Finishing
+}
+
+/// How long this download may be silent before the watchdog acts.
+///
+/// Longer each time silence is all it got, and back to [`STALL_AFTER`] the
+/// moment bytes arrive, which is what clears `attempts`. Some servers take a
+/// minute to say anything because they are building the file being asked for;
+/// a fixed limit would cut every attempt off at the same point and never see
+/// the first byte of it.
+fn patience(attempts: u32) -> std::time::Duration {
+    STALL_AFTER * attempts.saturating_add(1).min(10)
 }
 
 /// Whether a download has gone quiet in the way a retry can cure.
@@ -1559,14 +1647,27 @@ async fn enforce_stop(inner: &Arc<Inner>) {
 /// That timestamp is honest now, and the exclusion still belongs here: a
 /// torrent with no peers is not a stall in the sense this was built for.
 /// There is no dead host to stop re-dialling, librqbit keeps announcing on
-/// its own schedule, and the only cure is peers arriving. The address test
-/// is the same one `start` dispatches on, so the two cannot disagree about
-/// what a torrent is -- a magnet still waiting on metadata included, which
-/// is the case that was being killed mid-lookup.
+/// its own schedule, and the only cure is peers arriving. [`Stage`] is what
+/// says so, for a torrent and for everything else that has its own reasons to
+/// be quiet.
+///
+/// Nor one with every byte it was promised. What is left for it is reading
+/// the file back to check it, which on a large one takes longer than the
+/// limit and moves nothing.
 fn looks_stalled(job: &JobRecord) -> bool {
     job.status.state == JobState::Running
-        && job.last_progress.elapsed() >= STALL_AFTER
-        && idm_torrent::Source::parse(&job.config.url).is_none()
+        && job.stage == Stage::Fetching
+        && job.last_progress.elapsed() >= patience(job.attempts)
+        && job.status.total.is_none_or(|total| job.status.downloaded < total)
+}
+
+/// Whether a speed limit is what is keeping this download quiet.
+///
+/// Under a very low one, a dozen connections each spending a chunk's worth
+/// of allowance can be silent for longer than the watchdog allows. That is
+/// the limit doing as it was told, and starting again would only cost more.
+fn held_by_a_limit(job: &JobRecord) -> bool {
+    job.config.fetch.limiter.as_ref().is_some_and(|limiter| limiter.is_holding())
 }
 
 /// How often how far a download has got is written down.
@@ -1637,7 +1738,8 @@ fn start_stall_watchdog(inner: Arc<Inner>) {
     // An engine can be built outside a runtime -- the synchronous tests do
     // exactly that to check how a request is vetted, which needs no tasks at
     // all. Spawning unconditionally panics there, so a missing runtime is
-    // treated as "nothing to watch" rather than an error.
+    // treated as "nothing to watch" rather than an error. Only those tests:
+    // `Engine::new` enters the runtime it is given before it gets here.
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
@@ -1648,17 +1750,27 @@ fn start_stall_watchdog(inner: Arc<Inner>) {
             tick.tick().await;
 
             let stalled: Vec<JobId> = {
-                let jobs = inner.jobs.lock().await;
+                let mut jobs = inner.jobs.lock().await;
+                for job in jobs.values_mut().filter(|job| held_by_a_limit(job)) {
+                    job.last_progress = std::time::Instant::now();
+                }
                 jobs.iter().filter(|(_, job)| looks_stalled(job)).map(|(id, _)| *id).collect()
             };
 
             for id in stalled {
-                // Stop the spinning task before anything else; it is the
-                // thing that would otherwise keep re-dialling a dead host.
-                if let Some(job) = inner.jobs.lock().await.get_mut(&id)
-                    && let Some(abort) = job.abort.take()
                 {
-                    abort.abort();
+                    // Asked again under the lock that acts on the answer. One
+                    // that has moved or finished since must not be marked as
+                    // reconnecting.
+                    let mut jobs = inner.jobs.lock().await;
+                    let Some(job) = jobs.get_mut(&id).filter(|job| looks_stalled(job)) else {
+                        continue;
+                    };
+                    // Stop the spinning task before anything else; it is the
+                    // thing that would otherwise keep re-dialling a dead host.
+                    if let Some(abort) = job.abort.take() {
+                        abort.abort();
+                    }
                 }
                 schedule_retry(&inner, id, Failure::stalled()).await;
             }
@@ -1895,6 +2007,12 @@ fn record_transfer(inner: &Inner, id: JobId, done: u64, total: Option<u64>) {
     if let Ok(mut jobs) = inner.jobs.try_lock()
         && let Some(record) = jobs.get_mut(&id)
     {
+        // As `record_progress`: without it the watchdog would cut off every
+        // FTP and SFTP transfer that ran for longer than half a minute.
+        if done > record.status.downloaded {
+            record.attempts = 0;
+            record.last_progress = std::time::Instant::now();
+        }
         record.status.downloaded = done;
         if total.is_some() {
             record.status.total = total;
@@ -2841,6 +2959,12 @@ async fn start(inner: &Arc<Inner>, id: JobId, config: DownloadConfig) {
     let task = {
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
+            if let Some(record) = inner.jobs.lock().await.get_mut(&id) {
+                record.stage = Stage::of(&config.url);
+                // From now, not from when it was asked for: it may have been
+                // waiting its turn for an hour, and none of that was silence.
+                record.last_progress = std::time::Instant::now();
+            }
             set_state(&inner, id, JobState::Running).await;
 
             // A manifest is not a file. Routed here rather than in the
@@ -2877,6 +3001,7 @@ async fn start(inner: &Arc<Inner>, id: JobId, config: DownloadConfig) {
             // and installing a program uninvited is not an answer at all.
             let outcome = match outcome {
                 Err(failure) if worth_asking_yt_dlp(failure.kind, &config.url) => {
+                    set_stage(&inner, id, Stage::Supervised).await;
                     match run_video(&inner, id, &config).await {
                         Ok(total) => Ok(total),
                         // Its refusal when it had a go, ours when it was
@@ -2893,6 +3018,7 @@ async fn start(inner: &Arc<Inner>, id: JobId, config: DownloadConfig) {
                     // Everything that happens to a file after the bytes are
                     // all there. A step may refuse to deliver the download;
                     // a step that merely could not run does not.
+                    set_stage(&inner, id, Stage::Finishing).await;
                     match after_the_bytes(&inner, id).await {
                         None => finish(&inner, id, JobState::Completed, total, None).await,
                         Some(refusal) => {
@@ -2929,6 +3055,12 @@ async fn start(inner: &Arc<Inner>, id: JobId, config: DownloadConfig) {
 
     if let Some(record) = inner.jobs.lock().await.get_mut(&id) {
         record.abort = Some(task.abort_handle());
+    }
+}
+
+async fn set_stage(inner: &Inner, id: JobId, stage: Stage) {
+    if let Some(record) = inner.jobs.lock().await.get_mut(&id) {
+        record.stage = stage;
     }
 }
 
@@ -4474,7 +4606,8 @@ impl Handler for Engine {
 pub async fn run(output_dir: PathBuf, max_connections: u32) -> Result<(), String> {
     std::fs::create_dir_all(&output_dir).map_err(|error| error.to_string())?;
     let server = IpcServer::bind().map_err(|error| error.to_string())?;
-    let engine = Engine::new(output_dir.clone(), max_connections);
+    let runtime = tokio::runtime::Handle::current();
+    let engine = Engine::new(output_dir.clone(), max_connections, &runtime);
 
     let restored = engine.restore_interrupted().await;
     if restored > 0 {
@@ -4560,6 +4693,7 @@ mod tests {
             queue: None,
             attempts: 0,
             last_progress: std::time::Instant::now() - quiet_for,
+            stage: Stage::of(url),
             picking: false,
             pick_by: None,
             torrent_files: None,
@@ -4603,6 +4737,72 @@ mod tests {
         let mut paused = gone_quiet("https://files.example.invalid/disk.iso", STALL_AFTER * 10);
         paused.status.state = JobState::Paused;
         assert!(!looks_stalled(&paused), "a download somebody paused is not a stall");
+    }
+
+    #[test]
+    fn being_quiet_for_a_good_reason_is_not_a_stall() {
+        // Every one of these would have been cut off and started again, for
+        // ever, once the watchdog actually ran in the app.
+        let forever = STALL_AFTER * 100;
+        assert!(
+            !looks_stalled(&gone_quiet("https://video.example.invalid/master.m3u8", forever)),
+            "a stream reports a segment at a time and then joins them"
+        );
+
+        let mut scanning = gone_quiet("https://files.example.invalid/disk.zip", forever);
+        scanning.stage = Stage::Finishing;
+        assert!(!looks_stalled(&scanning), "a finished file being scanned moves no bytes");
+
+        let mut checking = gone_quiet("https://files.example.invalid/disk.iso", forever);
+        checking.status.downloaded = 5_000;
+        checking.status.total = Some(5_000);
+        assert!(!looks_stalled(&checking), "there is nothing left for it to receive");
+        checking.status.downloaded = 4_999;
+        assert!(looks_stalled(&checking), "one byte short is still waiting for it");
+    }
+
+    #[test]
+    fn a_server_that_is_slow_to_answer_is_given_longer_each_time() {
+        let mut slow = gone_quiet("https://files.example.invalid/built.zip", STALL_AFTER);
+        assert!(looks_stalled(&slow));
+        slow.attempts = 1;
+        assert!(!looks_stalled(&slow), "the second attempt waits longer than the first did");
+        slow.attempts = u32::MAX;
+        slow.last_progress = std::time::Instant::now() - STALL_AFTER * 10;
+        assert!(looks_stalled(&slow), "but not for ever");
+    }
+
+    #[tokio::test]
+    async fn progress_over_ftp_counts_as_progress() {
+        // `record_transfer` moved the figure on the card and not the clock
+        // the watchdog reads, so a healthy FTP download looked dead.
+        let (_dir, engine) = engine();
+        let id = JobId(1);
+        let quiet = gone_quiet("ftp://files.example.invalid/disk.iso", STALL_AFTER * 4);
+        engine.inner.jobs.lock().await.insert(id, quiet);
+
+        record_transfer(&engine.inner, id, 0, Some(1 << 20));
+        assert!(looks_stalled(&engine.inner.jobs.lock().await[&id]), "nothing has arrived");
+        record_transfer(&engine.inner, id, 4096, Some(1 << 20));
+        assert!(!looks_stalled(&engine.inner.jobs.lock().await[&id]), "and now something has");
+    }
+
+    #[tokio::test]
+    async fn a_stop_window_leaves_a_finished_file_to_its_scan() {
+        let (_dir, engine) = engine();
+        let mut scanning = gone_quiet("https://files.example.invalid/disk.zip", ZERO);
+        scanning.stage = Stage::Finishing;
+        engine.inner.jobs.lock().await.insert(JobId(1), scanning);
+        let fetching = gone_quiet("https://files.example.invalid/disk.iso", ZERO);
+        engine.inner.jobs.lock().await.insert(JobId(2), fetching);
+
+        *engine.inner.in_force.lock().await = crate::schedule::Action::Stop;
+        enforce_stop(&engine.inner).await;
+
+        let jobs = engine.inner.jobs.lock().await;
+        assert_eq!(jobs[&JobId(1)].status.state, JobState::Running);
+        assert_eq!(jobs[&JobId(2)].status.state, JobState::Queued);
+        assert!(jobs[&JobId(2)].waiting, "so that the window ending starts it again");
     }
 
     const ZERO: std::time::Duration = std::time::Duration::ZERO;

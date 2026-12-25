@@ -40,7 +40,7 @@ impl Drop for Served {
 
 async fn served() -> Served {
     let dir = scratch();
-    let engine = Engine::new(dir.path().join("downloads"), 4);
+    let engine = Engine::new(dir.path().join("downloads"), 4, &tokio::runtime::Handle::current());
     let token = SessionToken::generate();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

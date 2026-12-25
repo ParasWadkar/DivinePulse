@@ -109,7 +109,7 @@ fn scratch() -> tempfile::TempDir {
 
 async fn engine() -> (tempfile::TempDir, std::sync::Arc<Engine>) {
     let dir = scratch();
-    let engine = Engine::new(dir.path().join("downloads"), 4);
+    let engine = Engine::new(dir.path().join("downloads"), 4, &tokio::runtime::Handle::current());
     (dir, engine)
 }
 
