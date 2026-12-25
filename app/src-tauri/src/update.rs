@@ -20,14 +20,18 @@ use idm_engine::proxy::ProxyMode;
 /// Public because the proxy setting is decided per address -- a script gets
 /// asked about the exact URL -- so the caller needs the one this will use.
 pub const RELEASES_URL: &str =
-    "https://api.github.com/repos/ParasWadkar/Divine-IDM/releases/latest";
+    "https://api.github.com/repos/ParasWadkar/DivinePulse/releases/latest";
 
 /// Only ever this host. GitHub's answer names the file to fetch, and that
 /// answer is not something to follow anywhere it likes: a body that arrived
 /// changed, from a proxy or anything else, could otherwise point the
 /// downloader at a stranger's installer. Narrowing it here costs nothing,
 /// since this is the one place releases are published from.
-const RELEASE_HOST: &str = "https://github.com/ParasWadkar/Divine-IDM/releases/";
+///
+/// It has to be the repository's *current* name. GitHub forwards requests
+/// for an old one, but the addresses in its answer always use the new, so
+/// after a rename the check goes on succeeding and offers nothing.
+const RELEASE_HOST: &str = "https://github.com/ParasWadkar/DivinePulse/releases/";
 
 /// How long after launch the first look happens.
 ///
@@ -197,6 +201,21 @@ mod tests {
     }
 
     #[test]
+    fn the_address_github_really_gives_is_accepted() {
+        // Spelled out rather than built from `RELEASE_HOST`, which is what
+        // every other test here does and why none of them noticed when the
+        // repository was renamed and this stopped matching anything.
+        let body = serde_json::json!({
+            "tag_name": "v0.4.0",
+            "assets": [{ "browser_download_url":
+                "https://github.com/ParasWadkar/DivinePulse/releases/download/v0.4.0/DivinePulse_0.4.0_x64-setup.exe"
+            }],
+        });
+        assert!(read("0.2.1", &body).is_some());
+        assert!(RELEASES_URL.contains("/ParasWadkar/DivinePulse/"));
+    }
+
+    #[test]
     fn the_release_already_running_is_not_offered() {
         assert_eq!(read("0.3.0", &release("v0.3.0", "setup.exe")), None);
     }
@@ -227,8 +246,8 @@ mod tests {
         // able to hand the downloader somebody else's executable.
         for url in [
             "https://example.invalid/DivinePulse_0.3.0_x64-setup.exe",
-            "http://github.com/ParasWadkar/Divine-IDM/releases/download/v0.3.0/setup.exe",
-            "https://github.com.evil.invalid/ParasWadkar/Divine-IDM/releases/setup.exe",
+            "http://github.com/ParasWadkar/DivinePulse/releases/download/v0.3.0/setup.exe",
+            "https://github.com.evil.invalid/ParasWadkar/DivinePulse/releases/setup.exe",
             "https://github.com/SomebodyElse/Divine-IDM/releases/download/v0.3.0/setup.exe",
         ] {
             let body = serde_json::json!({

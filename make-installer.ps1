@@ -43,6 +43,27 @@ app/src-tauri/installer-hooks.nsh to $pinned and rebuild.
 }
 Write-Host "    $declared" -ForegroundColor DarkGray
 
+# Rust writes the full path of every source file into a program, for its panic
+# messages, and dependencies live under the user's profile -- so without this
+# the published installer carries the name of whoever built it, thousands of
+# times over. The encoded form because the path may contain a space, which is
+# what the ordinary RUSTFLAGS splits on. It replaces .cargo/config.toml's
+# flags rather than adding to them, so the cfg from there is repeated.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$env:CARGO_ENCODED_RUSTFLAGS = @(
+    "--cfg", "reqwest_unstable",
+    "--remap-path-prefix", "$cargoHome=cargo",
+    "--remap-path-prefix", "$PSScriptRoot=divinepulse"
+) -join [char]0x1f
+
+# The same for C. aws-lc puts `__FILE__` in its error reporting, and rustc's
+# remapping does not reach a different compiler. `CL` is read by cl.exe itself
+# and understands quotes, where CFLAGS would be split at the space. Both
+# spellings of the folder, because aws-lc's build switches to the short one
+# (PROGRA~1 and the like) as soon as the long one has a space in it.
+$folders = New-Object -ComObject Scripting.FileSystemObject
+$env:CL = "/d1trimfile:`"$cargoHome`" /d1trimfile:`"$($folders.GetFolder($cargoHome).ShortPath)`""
+
 # Before the bundler, because it copies these rather than building them.
 Write-Host "==> Building the CLI and the native messaging host" -ForegroundColor Cyan
 cargo build --release -p idm-cli -p idm-host
@@ -51,6 +72,30 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 Write-Host "==> Bundling" -ForegroundColor Cyan
 cargo tauri build --config app/src-tauri/tauri.conf.json
 if ($LASTEXITCODE -ne 0) { throw "cargo tauri build failed" }
+
+# Checked rather than trusted: a dependency's C code has its own ways of
+# recording where it was compiled.
+Write-Host "==> Checking the programs for personal paths" -ForegroundColor Cyan
+$latin1 = [Text.Encoding]::GetEncoding(28591)
+$profiles = $env:USERPROFILE, $folders.GetFolder($env:USERPROFILE).ShortPath
+$profiles += $profiles | ForEach-Object { $_.Replace('\', '/') }
+foreach ($name in "divinepulse.exe", "idm.exe", "idm-host.exe") {
+    $text = $latin1.GetString([IO.File]::ReadAllBytes((Resolve-Path "target/release/$name")))
+    # Without its zero bytes as well, which is how wide text reads as plain.
+    $narrowed = $text.Replace("`0", "")
+    foreach ($path in $profiles) {
+        if ($text.IndexOf($path, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $narrowed.IndexOf($path, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw @"
+$name contains the path of the user profile it was built under.
+
+If its C dependencies were compiled before without this script, cargo reuses
+them as they are. Clear them and run this again:
+  cargo clean --release -p aws-lc-sys
+"@
+        }
+    }
+}
 
 $installer = Get-ChildItem target/release/bundle/nsis/*.exe -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1

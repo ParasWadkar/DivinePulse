@@ -73,6 +73,10 @@ Recorded because all of it was published.
 - **It carried old helpers.** The installer was made with `cargo tauri build`
   rather than `make-installer.ps1`, so the command line tool inside it was 0.2.2
   and the browser connector was from Nov 3. The bundler now builds both itself.
+- **It could not see a newer release.** The repository was renamed just before it
+  went out, and the check compares the address GitHub gives with the old name.
+  Every test built its address from the same constant, so all of them passed.
+  Fixed in 0.6.1, with one test that spells the address out.
 
 ---
 
@@ -240,9 +244,9 @@ Live questions, not finished work. None has been withdrawn.
   parallelise — and the diagnostic questions were never answered. 1.1 MB/s is about
   9 Mbps, so the gap is real and unexplained. The benchmark harness built later
   (`tests/bench/`) can shape a server deliberately and would settle it.
-- **0.6.0 and 0.6.1 are not published.** The newest release on GitHub is `v0.4.0`, with its
-  installer, and it carries the faults described under *What 0.4.0 got
-  wrong*. Releasing is a decision, not a gap to close quietly.
+- **0.4.0 and earlier never hear about 0.6.1.** Their update check only accepts
+  addresses under the repository's old name (below), so anyone on them has to
+  fetch it by hand once. There was no published 0.6.0.
 - **Whether 0.4.0 made real torrents faster was never measured.** The plan asked
   for a run against qBittorrent on the same torrent, and `tests/bench/` only
   covers HTTP.
