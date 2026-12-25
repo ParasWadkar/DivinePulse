@@ -368,6 +368,9 @@ impl Store {
     /// needs: a row going back into flight must not keep the reason it
     /// stopped last time, or History would show a live download explaining
     /// itself in the past tense.
+    ///
+    /// A failure puts the job on the list of ones somebody has yet to deal
+    /// with, and every other state takes it off; see [`Store::unlist_job`].
     pub fn set_job_state(
         &self,
         id: i64,
@@ -383,7 +386,8 @@ impl Store {
                     error_kind = ?4,
                     error_summary = ?5,
                     updated_at_ms = ?6,
-                    finished_at_ms = CASE WHEN ?7 THEN ?6 ELSE NULL END
+                    finished_at_ms = CASE WHEN ?7 THEN ?6 ELSE NULL END,
+                    listed = ?8
               WHERE id = ?1",
         )?
         .execute(params![
@@ -393,8 +397,18 @@ impl Store {
             outcome.map(|outcome| outcome.kind),
             outcome.map(|outcome| outcome.summary),
             now as i64,
-            state.is_finished()
+            state.is_finished(),
+            state == JobState::Failed
         ])?;
+        Ok(())
+    }
+
+    /// Records that a failure has been read and waved away.
+    ///
+    /// Nothing else about the row changes: it did fail, for the reason it
+    /// says, and History goes on saying so.
+    pub fn unlist_job(&self, id: i64) -> Result<()> {
+        self.conn().execute("UPDATE jobs SET listed = 0 WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -412,6 +426,24 @@ impl Store {
         let mut statement = conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM jobs
               WHERE state IN ('queued', 'running', 'paused')
+              ORDER BY position, created_at_ms, id"
+        ))?;
+        let rows = statement.query_map([], read)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// What belongs on the Downloads list when the engine starts: everything
+    /// unfinished, and the failures nobody has dealt with yet.
+    ///
+    /// Beside [`Store::unfinished_jobs`] rather than instead of it, because
+    /// "what is left to do" is still its own question -- it is what an
+    /// exported list holds.
+    pub fn jobs_to_restore(&self) -> Result<Vec<StoredJob>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM jobs
+              WHERE state IN ('queued', 'running', 'paused')
+                 OR (state = 'failed' AND listed = 1)
               ORDER BY position, created_at_ms, id"
         ))?;
         let rows = statement.query_map([], read)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -662,6 +694,34 @@ mod tests {
         assert!(job.finished_at_ms.is_some());
         assert!(job.error.is_none(), "nothing went wrong, so there is nothing to say");
         assert_eq!(store.history(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failure_stays_on_the_list_until_it_is_dealt_with() {
+        let store = Store::in_memory().unwrap();
+        let id = store.add_job(&a_job()).unwrap();
+        let on_the_list = |store: &Store| {
+            store.jobs_to_restore().unwrap().iter().map(|job| job.id).collect::<Vec<_>>()
+        };
+        let broke = Outcome { kind: "url.expired", summary: "Link expired", detail: "403" };
+
+        store.set_job_state(id, JobState::Failed, Some(broke)).unwrap();
+        assert_eq!(on_the_list(&store), vec![id]);
+        assert!(store.unfinished_jobs().unwrap().is_empty(), "though it is not unfinished");
+
+        store.unlist_job(id).unwrap();
+        assert!(on_the_list(&store).is_empty());
+        let row = store.job(id).unwrap().unwrap();
+        assert_eq!(row.state, JobState::Failed, "dismissing is not another outcome");
+        assert_eq!(row.error_summary.as_deref(), Some("Link expired"));
+
+        // Failing again is a new thing to read.
+        store.set_job_state(id, JobState::Running, None).unwrap();
+        store.set_job_state(id, JobState::Failed, Some(broke)).unwrap();
+        assert_eq!(on_the_list(&store), vec![id]);
+
+        store.set_job_state(id, JobState::Cancelled, None).unwrap();
+        assert!(on_the_list(&store).is_empty(), "a cancelled one was a decision");
     }
 
     #[test]

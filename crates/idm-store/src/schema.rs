@@ -199,6 +199,20 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE jobs ADD COLUMN torrent_hash TEXT;
     "#,
+    // v9 -- whether a failed download is still on the Downloads list.
+    //
+    // A failure is the one ending with something left to decide, so its card
+    // stays until it is tried again or dismissed. That was kept in the
+    // window, which meant it lasted until the window closed: the next start
+    // rebuilt the list from unfinished work alone and the card was gone,
+    // along with the error on it and the button that answers it.
+    //
+    // Zero for every row already here. Those failures left the list long
+    // ago, some of them months, and bringing them all back at once would be
+    // a wall of old news.
+    r#"
+    ALTER TABLE jobs ADD COLUMN listed INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 pub const LATEST: u32 = MIGRATIONS.len() as u32;
@@ -298,6 +312,7 @@ mod tests {
                 "torrent_files",
                 "speed_limit",
                 "torrent_hash",
+                "listed",
             ] {
                 conn.execute(&format!("ALTER TABLE jobs DROP COLUMN {column}"), []).unwrap();
             }
@@ -342,6 +357,12 @@ mod tests {
         // upgrade never forgets a half-finished torrent and costs somebody a
         // full re-hash.
         assert!(job.torrent_hash.is_none(), "an old row cannot name its torrent");
+        // And the v9 one: a failure from before it stays in History alone.
+        let listed: i64 = upgraded
+            .conn()
+            .query_row("SELECT listed FROM jobs WHERE id = ?1", [id], |row| row.get(0))
+            .unwrap();
+        assert_eq!(listed, 0, "an upgrade must not refill the list with old failures");
     }
 
     #[test]

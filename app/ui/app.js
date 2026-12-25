@@ -552,12 +552,10 @@ function setListOrder(order) {
 /**
  * Failed rows that have been read and waved away.
  *
- * View state, like the filter and the sort above it. The download really did
- * fail and History holds that fact; this is only whether the row is still
- * worth the space, which is a question about this window rather than about
- * the download -- so the engine is never told, and it does not outlive the
- * window. Nothing is lost by that: the list is rebuilt on a restart from
- * unfinished work alone, and a failed job is deliberately not in it.
+ * The engine is told, and stops listing them: a failure now stays on the list
+ * across a restart, so being waved away has to last as long. This is only the
+ * moment in between, so the row leaves on the click rather than on the next
+ * snapshot -- which may already be on its way and still have it in.
  *
  * Deliberately not routed through Cancel, which is the nearest button that
  * already exists. Cancel deletes the partial file and records the download
@@ -916,8 +914,8 @@ function fillCard(card, job) {
 
   // How a failed row leaves without anything being claimed about it. Cancel,
   // one icon to the right, deletes the partial file and writes the download
-  // down as cancelled; this writes nothing, because nothing happened to the
-  // download. It was read.
+  // down as cancelled; this records only that the failure was read, because
+  // nothing happened to the download.
   if (failed) {
     foot.append(
       jobButton(
@@ -927,6 +925,11 @@ function fillCard(card, job) {
         () => {
           dismissed.add(job.id);
           renderJobs(latest?.jobs ?? []);
+          invoke("dismiss_job", { id: job.id }).catch((error) => {
+            dismissed.delete(job.id);
+            renderJobs(latest?.jobs ?? []);
+            toast(String(error), true);
+          });
         },
       ),
     );

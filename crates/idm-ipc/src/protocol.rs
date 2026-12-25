@@ -770,6 +770,14 @@ pub enum Request {
     Cancel {
         id: JobId,
     },
+    /// Takes a failed download off the list, keeping what it has.
+    ///
+    /// Not a kind of [`Request::Cancel`], which deletes the partial file and
+    /// records a decision to stop. This says only that the failure has been
+    /// read; History keeps it, and it can still be started again.
+    Dismiss {
+        id: JobId,
+    },
     /// Starts a paused or interrupted download again.
     Resume {
         id: JobId,
@@ -1101,6 +1109,7 @@ impl Request {
             // already exists. That is the dangerous shape: the file keeps
             // the name the user approved and the bytes come from somewhere
             // else.
+            Request::Dismiss { .. } => Some("tidy the download list"),
             Request::RefreshUrl { .. } => Some("change where a download fetches from"),
             Request::ResumeFromHistory { .. } => Some("restart a download from History"),
 

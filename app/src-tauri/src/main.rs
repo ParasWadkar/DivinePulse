@@ -693,6 +693,12 @@ async fn cancel_job(state: State<'_, AppState>, id: u64) -> Result<(), String> {
     }
 }
 
+/// Takes a failed download off the list without touching what it has.
+#[tauri::command]
+async fn dismiss_job(state: State<'_, AppState>, id: u64) -> Result<(), String> {
+    state.simple(Request::Dismiss { id: JobId(id) }).await
+}
+
 #[tauri::command]
 async fn approve_pairing(state: State<'_, AppState>, request_id: String) -> Result<(), String> {
     state.simple(Request::ApprovePairing { request_id }).await
@@ -1055,6 +1061,7 @@ fn main() {
             snapshot,
             add_download,
             cancel_job,
+            dismiss_job,
             resume_job,
             resume_from_history,
             pause_job,

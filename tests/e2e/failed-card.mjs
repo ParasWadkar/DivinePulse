@@ -95,6 +95,10 @@ check(
   "the dismissed set is window state, declared in app.js",
 );
 check(
+  app.includes('invoke("dismiss_job", { id: job.id })'),
+  "the engine is told, or the row would be back after a restart",
+);
+check(
   /if \(!failing\.has\(id\)\) dismissed\.delete\(id\)/.test(app),
   "an id that is no longer failing is dropped, so a retry brings the row back",
 );

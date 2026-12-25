@@ -116,6 +116,9 @@ Object.assign(window.__REPLIES__, {
   pause_job: ({ id }) => (find(id).state = "paused"),
   resume_job: ({ id }) => (find(id).state = "queued"),
   cancel_job: ({ id }) => (find(id).state = "cancelled"),
+  dismiss_job: ({ id }) => {
+    snapshot.jobs = snapshot.jobs.filter((one) => one.id !== id);
+  },
 });
 
 window.scenario = { snapshot, emit, find, files, job, GB, MB };

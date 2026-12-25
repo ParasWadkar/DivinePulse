@@ -63,6 +63,11 @@ struct JobRecord {
     last_progress: std::time::Instant,
     /// What it is busy with, for whatever is thinking of interrupting it.
     stage: Stage,
+    /// Failed, read, and waved off the list.
+    ///
+    /// Hidden rather than removed, so asking for the same address again
+    /// carries on with the bytes it has instead of starting a second copy.
+    dismissed: bool,
     /// Stopped, waiting to be told which files of a torrent to fetch.
     ///
     /// Deliberately not a [`JobState`]: nothing has gone wrong and nothing
@@ -783,6 +788,7 @@ impl Engine {
                 attempts: 0,
                 last_progress: std::time::Instant::now(),
                 stage: Stage::Idle,
+                dismissed: false,
                 picking: false,
                 pick_by: None,
                 torrent_files: None,
@@ -905,6 +911,7 @@ impl Engine {
                     // whatever it decided last time is not evidence now.
                     job.status.note = None;
                     job.waiting = true;
+                    job.dismissed = false;
                     true
                 }
             }
@@ -920,10 +927,10 @@ impl Engine {
     /// Starts a failed download again from its History row.
     ///
     /// `resume` above only ever finds the job in `self.inner.jobs`, which is
-    /// rebuilt empty on every start from `unfinished_jobs()` alone -- a
-    /// `Failed` job is deliberately excluded from that list, so once the
-    /// engine that failed it has restarted, there is nothing left in memory
-    /// for `resume` to find. The `.idmpart` and its journal are still on
+    /// rebuilt on every start from `jobs_to_restore()` alone. A failure
+    /// somebody dismissed is not in that, nor is anything cancelled, so once
+    /// the engine that stopped it has restarted there is nothing left in
+    /// memory for `resume` to find. The `.idmpart` and its journal are still on
     /// disk regardless, exactly as they are for a paused download, so this
     /// rebuilds the same in-memory record `restore_interrupted` would have
     /// built, directly from the row, and hands it a fresh id.
@@ -942,11 +949,29 @@ impl Engine {
             return Response::Rejected { reason: "there is no download history".into() };
         };
 
-        // Already live under some id -- the ordinary Resume covers that
-        // case, and starting a second copy from the same row would race it
-        // for the same bytes.
-        if self.inner.rows.lock().await.values().any(|&existing| existing == row_id) {
-            return Response::Rejected { reason: "that download is already going".into() };
+        // Already live under some id. Starting a second copy from the same
+        // row would race it for the same bytes, so a failed one still on the
+        // Downloads list is started where it stands, and anything else is
+        // already going.
+        let live = {
+            let rows = self.inner.rows.lock().await;
+            rows.iter().find(|&(_, &row)| row == row_id).map(|(id, _)| *id)
+        };
+        if let Some(id) = live {
+            let failed = self
+                .inner
+                .jobs
+                .lock()
+                .await
+                .get(&id)
+                .is_some_and(|job| job.status.state == JobState::Failed);
+            return match fresh_url {
+                _ if !failed => {
+                    Response::Rejected { reason: "that download is already going".into() }
+                }
+                Some(url) => self.refresh_url(id, url, None, None).await,
+                None => self.resume(id).await,
+            };
         }
 
         let row = match store.job(row_id) {
@@ -1055,6 +1080,7 @@ impl Engine {
                 attempts: 0,
                 last_progress: std::time::Instant::now(),
                 stage: Stage::Idle,
+                dismissed: false,
                 picking: false,
                 pick_by: None,
                 // Whatever was chosen the first time. Asking again would be
@@ -1082,11 +1108,15 @@ impl Engine {
     /// so retrying it would produce a refusal from the server and an error
     /// the user has no way to connect to anything they did. Saying so is
     /// more useful than failing.
+    ///
+    /// A download that failed comes back as failed, with what it said at the
+    /// time, and never starts on its own: it is waiting for an answer. It is
+    /// not in the count, which is of the ones that were interrupted.
     pub async fn restore_interrupted(&self) -> usize {
         let Some(store) = self.inner.store.clone() else {
             return 0;
         };
-        let rows = match store.unfinished_jobs() {
+        let rows = match store.jobs_to_restore() {
             Ok(rows) => rows,
             Err(error) => {
                 tracing::warn!(%error, "could not read interrupted downloads");
@@ -1124,6 +1154,9 @@ impl Engine {
                 .map(|store| store as Arc<dyn idm_core::sched::ProfileStore>);
 
             let blocked = row.needs_browser_auth;
+            let failed = row.state == idm_store::JobState::Failed;
+            let by_browser =
+                || "this download was authorised by your browser; start it there again".to_owned();
             let status = JobStatus {
                 id,
                 url: row.url.clone(),
@@ -1131,17 +1164,26 @@ impl Engine {
                 output_dir: row.output_dir.clone(),
                 // Queued only when it is actually going to start; otherwise
                 // paused, which is what it is.
-                state: if auto && !blocked { JobState::Queued } else { JobState::Paused },
+                state: match (failed, auto && !blocked) {
+                    (true, _) => JobState::Failed,
+                    (_, true) => JobState::Queued,
+                    (_, false) => JobState::Paused,
+                },
                 downloaded: row.downloaded,
                 total: row.total,
                 bytes_per_sec: 0.0,
                 connections: 0,
-                error: blocked.then(|| {
-                    "this download was authorised by your browser; start it there again".to_owned()
-                }),
+                error: if failed {
+                    // Rows from before the short form have only the long one.
+                    row.error_summary.clone().or_else(|| row.error.clone())
+                } else {
+                    blocked.then(by_browser)
+                },
                 retry_in_secs: None,
-                note: None,
-                error_kind: None,
+                // Beside the reason it failed rather than over it: trying
+                // again will fail too, for this reason and not for that one.
+                note: (failed && blocked).then(by_browser),
+                error_kind: if failed { row.error_kind.clone() } else { None },
                 queue: row.queue_id,
                 queue_name: None,
                 // Whatever cap it was under before the restart.
@@ -1154,24 +1196,26 @@ impl Engine {
 
             // The destination it was already using, so a new download
             // cannot be given the same name while this one is paused.
-            self.inner
-                .claimed
-                .lock()
-                .await
-                .insert(PathBuf::from(&row.output_dir).join(&row.filename));
+            // Nor be given the name of a failed one that got somewhere.
+            let destination = PathBuf::from(&row.output_dir).join(&row.filename);
+            let claimed = (!failed || has_part_file(&destination)).then_some(destination);
+            if let Some(path) = &claimed {
+                self.inner.claimed.lock().await.insert(path.clone());
+            }
             self.inner.rows.lock().await.insert(id, row.id);
             self.join_the_list(
                 id,
                 JobRecord {
                     status,
                     abort: None,
-                    claimed: Some(PathBuf::from(&row.output_dir).join(&row.filename)),
+                    claimed,
                     config: Box::new(config),
-                    waiting: true,
+                    waiting: !failed,
                     queue: row.queue_id,
                     attempts: 0,
                     last_progress: std::time::Instant::now(),
                     stage: Stage::Idle,
+                    dismissed: false,
                     picking: false,
                     pick_by: None,
                     // Whatever was chosen before the restart, so a resumed
@@ -1181,7 +1225,7 @@ impl Engine {
                 },
             )
             .await;
-            restored += 1;
+            restored += usize::from(!failed);
         }
 
         if auto {
@@ -1199,7 +1243,9 @@ impl Engine {
         let jobs = self.inner.jobs.lock().await;
         let mut listed: Vec<JobStatus> = match id {
             Some(wanted) => jobs.get(&wanted).map(|job| job.status.clone()).into_iter().collect(),
-            None => jobs.values().map(|job| job.status.clone()).collect(),
+            None => {
+                jobs.values().filter(|job| !job.dismissed).map(|job| job.status.clone()).collect()
+            }
         };
         // They come out of a map, whose order is nobody's and can change
         // between two calls. The order they start in is the one that means
@@ -1342,6 +1388,7 @@ impl Engine {
             return Response::Rejected { reason };
         }
 
+        let mut address = String::new();
         {
             let mut jobs = self.inner.jobs.lock().await;
             match jobs.get_mut(&id) {
@@ -1354,6 +1401,7 @@ impl Engine {
                         abort.abort();
                     }
                     job.config.url = url.clone();
+                    address.clone_from(&url);
                     // Only what was actually given. A caller that pasted an
                     // address and nothing else means "the headers are still
                     // good", and clearing them would turn one expired thing
@@ -1373,12 +1421,37 @@ impl Engine {
                     job.status.note = None;
                     job.waiting = true;
                     job.attempts = 0;
+                    job.dismissed = false;
                 }
             }
         }
 
+        // Kept with the row as well, or a restart would bring the download
+        // back pointing at the address that had already stopped working.
+        if let Some((store, row)) = row_of(&self.inner, id).await
+            && let Err(error) = store.set_job_url(row, &address)
+        {
+            tracing::warn!(%error, "could not record the new address");
+        }
         write_state(&self.inner, id, JobState::Queued, None).await;
         pump(Arc::clone(&self.inner)).await;
+        Response::Accepted { id }
+    }
+
+    /// Takes a failed download off the list, for good.
+    async fn dismiss(&self, id: JobId) -> Response {
+        match self.inner.jobs.lock().await.get_mut(&id) {
+            None => return Response::Rejected { reason: format!("no such job: {id}") },
+            Some(job) if job.status.state != JobState::Failed => {
+                return Response::Rejected { reason: "that download has not failed".into() };
+            }
+            Some(job) => job.dismissed = true,
+        }
+        if let Some((store, row)) = row_of(&self.inner, id).await
+            && let Err(error) = store.unlist_job(row)
+        {
+            tracing::warn!(%error, "could not record that a failure was dismissed");
+        }
         Response::Accepted { id }
     }
 
@@ -1917,6 +1990,40 @@ async fn release_claim(inner: &Arc<Inner>, id: JobId) {
     }
 }
 
+/// Whether a download to this path left something behind to carry on from.
+fn has_part_file(destination: &std::path::Path) -> bool {
+    let mut part = destination.as_os_str().to_owned();
+    part.push(".idmpart");
+    std::path::Path::new(&part).exists()
+}
+
+/// Drops what a job no longer needs, now that its task is ending.
+///
+/// Only one that is over lets go of its row. This used to happen whenever a
+/// task ended, the ones ending in a retry or a failure included, and from
+/// then on nothing the download did was written down: it could go on to
+/// finish and History would still say it had not, and a restart would fetch
+/// the whole of it again.
+async fn let_go(inner: &Arc<Inner>, id: JobId) {
+    let ended = {
+        let jobs = inner.jobs.lock().await;
+        jobs.get(&id).map(|job| (job.status.state, job.claimed.clone()))
+    };
+    match ended {
+        None | Some((JobState::Completed | JobState::Cancelled, _)) => {
+            forget_row(inner, id).await;
+            release_claim(inner, id).await;
+        }
+        // The name is kept for one that has something on disk under it, and
+        // given back by one that never got that far: whoever gives up on a
+        // dead link and adds a working one wants the file called the same.
+        Some((JobState::Failed, Some(path))) if !has_part_file(&path) => {
+            release_claim(inner, id).await;
+        }
+        Some(_) => {}
+    }
+}
+
 /// `report.pdf` and 2 becomes `report (2).pdf`.
 ///
 /// The counter goes before the extension, because a name ending in
@@ -2087,7 +2194,7 @@ async fn torrent_session(
 /// one more launch of the old behaviour is much the cheaper mistake.
 async fn sweep_old_torrents(inner: &Arc<Inner>, session: &idm_torrent::Torrents) {
     let Some(store) = inner.store.clone() else { return };
-    let Ok(rows) = store.unfinished_jobs() else { return };
+    let Ok(rows) = store.jobs_to_restore() else { return };
 
     let mut claimed = std::collections::HashSet::new();
     for row in &rows {
@@ -2105,6 +2212,10 @@ async fn sweep_old_torrents(inner: &Arc<Inner>, session: &idm_torrent::Torrents)
                     tracing::warn!(%error, "could not record which torrent a job is");
                 }
             }
+            // One that failed without ever learning its own hash never got as
+            // far as having anything to forget, and must not hold this up
+            // for as long as it sits on the list.
+            None if row.state == idm_store::JobState::Failed => {}
             None => {
                 tracing::info!(
                     job = row.id,
@@ -3041,8 +3152,7 @@ async fn start(inner: &Arc<Inner>, id: JobId, config: DownloadConfig) {
                     }
                 }
             }
-            forget_row(&inner, id).await;
-            release_claim(&inner, id).await;
+            let_go(&inner, id).await;
 
             // A slot has just opened, so whatever is next can begin.
             pump(Arc::clone(&inner)).await;
@@ -3115,8 +3225,8 @@ fn outcome_of(failure: &Failure) -> idm_store::Outcome<'_> {
     }
 }
 
-/// Drops the mapping once a job has finished, so the table does not grow for
-/// the life of the process. The row itself stays; it is the history.
+/// Drops the mapping once a job is over, so the table does not grow for the
+/// life of the process. The row itself stays; it is the history.
 async fn forget_row(inner: &Inner, id: JobId) {
     inner.rows.lock().await.remove(&id);
 }
@@ -4297,7 +4407,12 @@ async fn maybe_arm(inner: &Arc<Inner>) -> Option<(ArmedAction, bool)> {
     if busy {
         return None;
     }
-    let all_succeeded = jobs.values().all(|job| job.status.state == JobState::Completed);
+    // Of the ones this run had anything to do with. A failure left on the
+    // list since last week is not a reason to leave the machine on tonight.
+    let all_succeeded = jobs
+        .values()
+        .filter(|job| job.stage != Stage::Idle || job.status.state != JobState::Failed)
+        .all(|job| job.status.state == JobState::Completed);
     drop(jobs);
 
     let armed = ArmedAction::new(
@@ -4524,6 +4639,7 @@ impl Handler for Engine {
             Request::Enqueue(req) => self.enqueue_batch(client, req).await,
             Request::Status { id } => self.status(id).await,
             Request::Cancel { id } => self.cancel(id).await,
+            Request::Dismiss { id } => self.dismiss(id).await,
             Request::Resume { id } => self.resume(id).await,
             Request::ResumeFromHistory { row_id, url } => self.resume_history(row_id, url).await,
             Request::Pause { id } => self.pause(id).await,
@@ -4697,6 +4813,7 @@ mod tests {
             attempts: 0,
             last_progress: std::time::Instant::now() - quiet_for,
             stage: Stage::of(url),
+            dismissed: false,
             picking: false,
             pick_by: None,
             torrent_files: None,
@@ -7060,6 +7177,176 @@ mod tests {
         assert_eq!(jobs[0].downloaded, 512 << 20, "progress should come back with it");
     }
 
+    /// Waits for a download to end one way or the other.
+    async fn ended(engine: &Arc<Engine>, id: JobId) -> JobStatus {
+        for _ in 0..400 {
+            let Response::Status { jobs } = engine.status(Some(id)).await else { panic!() };
+            if matches!(jobs[0].state, JobState::Failed | JobState::Completed) {
+                // The row is written a moment after the list says so.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                return jobs[0].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("it never ended");
+    }
+
+    /// A server on this machine that answers everything with `reply`.
+    async fn always(reply: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut asked = [0u8; 4096];
+                    let _ = socket.read(&mut asked).await;
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    const GONE: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const HERE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+
+    async fn on_the_list(engine: &Arc<Engine>) -> Vec<JobStatus> {
+        let Response::Status { jobs } = engine.status(None).await else { panic!() };
+        jobs
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_is_still_on_the_list_after_a_restart() {
+        // It used to be there until the app closed and gone when it opened,
+        // taking the error and the New link button with it.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+        let first = engine_with_store(dir.path(), Arc::clone(&store));
+        let base = always(GONE).await;
+        let reply = first.enqueue(&desktop(), request(&format!("{base}/gone.bin"))).await;
+        let Response::Accepted { id } = reply else { panic!("{reply:?}") };
+        let before = ended(&first, id).await;
+        assert_eq!(before.state, JobState::Failed);
+
+        let second = engine_with_store(dir.path(), Arc::clone(&store));
+        set_resume_on_start(&second, true).await;
+        assert_eq!(second.restore_interrupted().await, 0, "it was not interrupted");
+        let after = on_the_list(&second).await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].state, JobState::Failed, "nor is it started again unasked");
+        assert_eq!(after[0].error, before.error);
+        assert_eq!(after[0].error_kind.as_deref(), Some("http.not_found"));
+
+        // And a working address finishes it, under the row it always had.
+        let base = always(HERE).await;
+        let fresh = format!("{base}/moved.bin");
+        let reply = second.refresh_url(after[0].id, fresh.clone(), None, None).await;
+        assert!(matches!(reply, Response::Accepted { .. }), "{reply:?}");
+        assert_eq!(ended(&second, after[0].id).await.state, JobState::Completed);
+        let rows = store.history(10).unwrap();
+        assert_eq!(rows.len(), 1, "one download, one line in History");
+        assert_eq!(rows[0].state, idm_store::JobState::Completed);
+        assert_eq!(rows[0].url, fresh);
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_failure_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+        let base = always(GONE).await;
+        let url = format!("{base}/gone.bin");
+        let Response::Accepted { id } = engine.enqueue(&desktop(), request(&url)).await else {
+            panic!()
+        };
+        ended(&engine, id).await;
+
+        let reply = engine.handle(&desktop(), Request::Dismiss { id }).await;
+        assert!(matches!(reply, Response::Accepted { .. }), "{reply:?}");
+        assert!(on_the_list(&engine).await.is_empty());
+        assert_eq!(store.history(10).unwrap()[0].state, idm_store::JobState::Failed);
+
+        let restarted = engine_with_store(dir.path(), Arc::clone(&store));
+        restarted.restore_interrupted().await;
+        assert!(on_the_list(&restarted).await.is_empty(), "it was dealt with");
+
+        // Asked for again, it is the same download and back in sight.
+        let again = engine.enqueue(&desktop(), request(&url)).await;
+        assert!(matches!(again, Response::Accepted { id: same } if same == id), "{again:?}");
+        assert_eq!(on_the_list(&engine).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn history_starts_the_failed_download_that_is_on_the_list() {
+        // Not a second one beside it, and not a refusal for being "already
+        // going", which is what keeping the row would otherwise have meant.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+        let base = always(GONE).await;
+        let reply = engine.enqueue(&desktop(), request(&format!("{base}/gone.bin"))).await;
+        let Response::Accepted { id } = reply else { panic!("{reply:?}") };
+        ended(&engine, id).await;
+
+        let row = store.history(10).unwrap()[0].id;
+        let reply = engine.resume_history(row, None).await;
+        assert!(matches!(reply, Response::Accepted { id: same } if same == id), "{reply:?}");
+        assert_eq!(on_the_list(&engine).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_needed_a_retry_is_still_written_down() {
+        // The row was let go of when the first attempt ended, so one dropped
+        // connection meant the ending was never recorded: finished on disk,
+        // "incomplete" in History, and fetched again after a restart.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+
+        // Taken and let go, so that nothing answers there -- until it does.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let request = request(&format!("http://{address}/late.bin"));
+        let Response::Accepted { id } = engine.enqueue(&desktop(), request).await else { panic!() };
+        for _ in 0..400 {
+            if on_the_list(&engine).await[0].state == JobState::Reconnecting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(on_the_list(&engine).await[0].state, JobState::Reconnecting);
+
+        let base = always(HERE).await;
+        engine.refresh_url(id, format!("{base}/late.bin"), None, None).await;
+        assert_eq!(ended(&engine, id).await.state, JobState::Completed);
+        assert_eq!(store.history(10).unwrap()[0].state, idm_store::JobState::Completed);
+    }
+
+    #[tokio::test]
+    async fn an_old_failure_does_not_stop_the_computer_being_switched_off() {
+        let (_dir, engine) = engine();
+        let settings = Settings { post_action: PostActionSetting::Sleep, ..Default::default() };
+        *engine.inner.settings.lock().await = settings;
+        let ended_as = |state, stage| {
+            let mut job = gone_quiet("https://files.example.invalid/a.bin", ZERO);
+            job.status.state = state;
+            job.stage = stage;
+            job
+        };
+
+        let mut jobs = engine.inner.jobs.lock().await;
+        jobs.insert(JobId(1), ended_as(JobState::Failed, Stage::Idle));
+        jobs.insert(JobId(2), ended_as(JobState::Completed, Stage::Finishing));
+        drop(jobs);
+        assert!(maybe_arm(&engine.inner).await.unwrap().1, "tonight's download arrived");
+
+        let failed_tonight = ended_as(JobState::Failed, Stage::Fetching);
+        engine.inner.jobs.lock().await.insert(JobId(3), failed_tonight);
+        assert!(!maybe_arm(&engine.inner).await.unwrap().1, "and this one did not");
+    }
+
     #[tokio::test]
     async fn a_restored_download_can_be_resumed() {
         let dir = tempfile::tempdir().unwrap();
@@ -7330,6 +7617,7 @@ mod tests {
                 // address and the program a finished download runs.
                 Request::GetSettings,
                 Request::CancelPostAction,
+                Request::Dismiss { id: JobId(1) },
             ]
         };
 
