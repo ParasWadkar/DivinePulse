@@ -190,6 +190,16 @@ pub struct Listing {
     peers: Vec<std::net::SocketAddr>,
 }
 
+impl Listing {
+    /// Whether this is one bare file rather than a folder of them.
+    ///
+    /// Not the same as holding one file: a torrent can be a folder with a
+    /// single file inside, and that one is still a folder.
+    pub fn is_one_file(&self) -> bool {
+        matches!(self.files.as_slice(), [only] if only.path == self.name)
+    }
+}
+
 impl std::fmt::Debug for Listing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Listing")
@@ -616,6 +626,11 @@ impl Torrents {
     /// `only_files` names which of [`Listing::files`] to fetch, by index.
     /// `None` takes the torrent whole, which is what happens when nobody is
     /// asked.
+    ///
+    /// Files go directly into `output_dir`, with no folder made for the
+    /// torrent: librqbit adds one only when it is left to pick the place
+    /// itself. A caller with a torrent of several files wants to have named
+    /// one -- see [`Listing::is_one_file`].
     pub async fn start_listed(
         &self,
         listing: &Listing,
@@ -1575,6 +1590,30 @@ mod tests {
         torrent.stop_seeding().await;
         torrent.stop_seeding().await;
         assert!(torrent.handle.is_paused());
+        session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_folder_holding_one_file_is_still_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap();
+        let folder = torrent_of(dir.path(), "Some.Release", "film.mkv", 20_000).await;
+        let source = Source::parse(folder.to_str().unwrap()).unwrap();
+        assert!(!session.inspect(&source).await.unwrap().is_one_file());
+
+        let film = dir.path().join("film.mkv");
+        std::fs::write(&film, vec![b'x'; 20_000]).unwrap();
+        let made = librqbit::create_torrent(
+            &film,
+            librqbit::CreateTorrentOptions::default(),
+            &librqbit::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let bare = dir.path().join("bare.torrent");
+        std::fs::write(&bare, made.as_bytes().unwrap()).unwrap();
+        let source = Source::parse(bare.to_str().unwrap()).unwrap();
+        assert!(session.inspect(&source).await.unwrap().is_one_file());
         session.stop().await;
     }
 

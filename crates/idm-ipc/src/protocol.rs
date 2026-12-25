@@ -1310,6 +1310,9 @@ pub struct TorrentView {
 /// The parts of a torrent worth a pane of their own.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TorrentDetails {
+    /// The folder `files` are relative to, once the torrent has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     pub files: Vec<TorrentFile>,
     /// Whether `files` carries progress. Not while the files on disk are
     /// being checked, when the honest figure is "unknown" and not zero.

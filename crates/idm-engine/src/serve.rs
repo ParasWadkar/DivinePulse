@@ -2108,7 +2108,12 @@ async fn run_torrent(
             let cap = inner.jobs.lock().await.get(&id).map_or(0, |job| job.status.speed_limit);
             let torrent = Arc::new(
                 session
-                    .start_listed(&listing, &output_dir, chosen.as_deref(), cap)
+                    .start_listed(
+                        &listing,
+                        &folder_for(&listing, &output_dir),
+                        chosen.as_deref(),
+                        cap,
+                    )
                     .await
                     .map_err(Failure::from_transport)?,
             );
@@ -2429,6 +2434,21 @@ async fn place_torrent(
     // would fail less clearly.
     std::fs::create_dir_all(&chosen).map_err(Failure::from_transport)?;
     Ok(chosen)
+}
+
+/// Where a torrent's own files go, inside the folder chosen for it.
+///
+/// A folder of its own for anything that is more than one bare file. Until
+/// 0.5.0 there was none, so a season of episodes was poured loose into the
+/// Video folder among everything else there -- and the row, which has always
+/// said the torrent is called after its folder, pointed Open folder at one
+/// that did not exist.
+fn folder_for(listing: &idm_torrent::Listing, dir: &Path) -> PathBuf {
+    if listing.is_one_file() {
+        return dir.to_owned();
+    }
+    // The same name the row is given, so the two agree about where it is.
+    sanitise_filename(&listing.name).map_or_else(|| dir.to_owned(), |name| dir.join(name))
 }
 
 /// A download folder with any category folder taken back off.
@@ -3401,6 +3421,9 @@ impl Engine {
 
         Response::TorrentDetails {
             details: idm_ipc::TorrentDetails {
+                folder: torrent
+                    .as_ref()
+                    .map(|torrent| torrent.output_folder().display().to_string()),
                 // Nothing measured yet, or nothing there: only the first of
                 // those is worth telling apart, and only while it runs.
                 files_measured: torrent
@@ -4688,6 +4711,33 @@ mod tests {
         record_torrent(&engine.inner, id, &torrent.progress());
         engine.inner.live_torrents.lock().await.insert(id, torrent);
         (id, listing.files.iter().map(|file| file.index).collect())
+    }
+
+    #[tokio::test]
+    async fn a_torrent_of_several_files_gets_a_folder_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = parked_session(dir.path()).await;
+        let listing_of = async |body: &str| {
+            let file = dir.path().join("t.torrent");
+            std::fs::write(&file, body).unwrap();
+            let source = idm_torrent::Source::parse(file.to_str().unwrap()).unwrap();
+            session.inspect(&source).await.unwrap()
+        };
+        let video = Path::new("D:\\Downloads\\Video");
+
+        let season = listing_of(
+            "d4:infod5:filesld6:lengthi10e4:pathl5:a.mkveed6:lengthi10e4:pathl5:b.mkveee\
+             4:name6:Season12:piece lengthi16384e6:pieces20:00000000000000000000ee",
+        )
+        .await;
+        assert_eq!(folder_for(&season, video), video.join("Season"));
+
+        let film = listing_of(
+            "d4:infod6:lengthi10e4:name8:film.mkv12:piece lengthi16384e\
+             6:pieces20:00000000000000000000ee",
+        )
+        .await;
+        assert_eq!(folder_for(&film, video), video, "one file needs no folder around it");
     }
 
     #[tokio::test(flavor = "multi_thread")]
