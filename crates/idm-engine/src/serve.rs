@@ -4187,6 +4187,108 @@ mod tests {
 
     const ZERO: std::time::Duration = std::time::Duration::ZERO;
 
+    /// Progress of the shape a torrent reports.
+    fn torrent_progress(downloaded: u64) -> idm_torrent::Progress {
+        idm_torrent::Progress {
+            phase: idm_torrent::Phase::Running,
+            downloaded,
+            total: Some(1 << 30),
+            bytes_per_sec: 1_000_000.0,
+            uploaded: 0,
+            upload_bytes_per_sec: 0.0,
+            peers: 7,
+            seeders: 4,
+            leechers: 3,
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_from_a_torrent_counts_as_progress() {
+        // The other half of the stall fix. `last_progress` is the engine's
+        // answer to "when did bytes last land", and for the whole of this
+        // app's life a torrent never touched it -- the HTTP callback was the
+        // only writer, so a torrent's timestamp stayed at whatever the job
+        // was born with. The watchdog leaves torrents alone now regardless,
+        // but a field that claims to mean something has to mean it.
+        let (dir, engine) = engine();
+        let _ = dir;
+        let id = JobId(1);
+        engine.inner.jobs.lock().await.insert(
+            id,
+            gone_quiet(
+                "magnet:?xt=urn:btih:a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                STALL_AFTER * 4,
+            ),
+        );
+
+        // A lap that fetched nothing changes nothing: the figure is about
+        // bytes landing, not about the poll having run.
+        record_torrent(&engine.inner, id, &torrent_progress(0));
+        {
+            let jobs = engine.inner.jobs.lock().await;
+            let job = jobs.get(&id).unwrap();
+            assert!(
+                job.last_progress.elapsed() >= STALL_AFTER,
+                "no bytes arrived, so nothing should have been called progress"
+            );
+        }
+
+        // A lap that did fetch something moves it, and clears the backoff
+        // for the same reason the HTTP side does.
+        record_torrent(&engine.inner, id, &torrent_progress(4 << 20));
+        let jobs = engine.inner.jobs.lock().await;
+        let job = jobs.get(&id).unwrap();
+        assert!(
+            job.last_progress.elapsed() < STALL_AFTER,
+            "verified bytes arriving is progress and must say so"
+        );
+        assert_eq!(job.attempts, 0);
+        assert_eq!(job.status.downloaded, 4 << 20);
+        // Peers, on the field every other download uses for connections.
+        assert_eq!(job.status.connections, 7);
+    }
+
+    #[tokio::test]
+    async fn a_restored_torrent_keeps_its_hash() {
+        // Which torrent a download is holding has to outlive the process,
+        // because the startup sweep runs before that download has done
+        // anything: it forgets every torrent no unfinished row claims, and a
+        // row that forgot its hash across a restart would have its torrent
+        // swept out from under it and re-hashed from scratch.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::open(&dir.path().join("state.sqlite3")).unwrap());
+        let hash = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
+        let row = store
+            .add_job(&idm_store::NewJob {
+                url: "magnet:?xt=urn:btih:a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into(),
+                filename: "Some.Release".into(),
+                output_dir: dir.path().join("downloads").display().to_string(),
+                total: Some(1 << 30),
+                ..Default::default()
+            })
+            .unwrap();
+        store.set_torrent_hash(row, hash).unwrap();
+        store.set_job_state(row, idm_store::JobState::Running, None).unwrap();
+
+        // The engine stops with that torrent still going.
+        store.mark_interrupted_as_paused().unwrap();
+
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+        let _ = &engine;
+
+        let unfinished = store.unfinished_jobs().unwrap();
+        let restored = unfinished
+            .iter()
+            .find(|job| job.id == row)
+            .expect("an unfinished torrent should come back");
+        assert_eq!(
+            restored.torrent_hash.as_deref(),
+            Some(hash),
+            "the sweep reads this to decide what to keep; losing it costs a full re-hash"
+        );
+    }
+
     /// Enqueues one download and hands back its id.
     async fn one_job(engine: &Arc<Engine>, url: &str) -> JobId {
         let request = DownloadRequest { url: url.into(), ..Default::default() };
