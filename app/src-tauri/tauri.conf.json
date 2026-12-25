@@ -10,6 +10,7 @@
     "windows": [
       {
         "title": "DivinePulse",
+        "create": false,
         "width": 1040,
         "height": 680,
         "minWidth": 720,

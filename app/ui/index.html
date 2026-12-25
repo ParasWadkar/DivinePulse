@@ -4,6 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DivinePulse</title>
+    <!-- Before the stylesheet has anything to draw, and not a module: a
+         module waits for the page, and the window would open in one theme
+         and change to another. -->
+    <script src="look.js"></script>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -105,9 +109,15 @@
                  placed by eye from that edge landed on top of it. -->
             <span class="add-field">
               <svg class="add-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.1.1l3-3a5 5 0 0 0-7.1-7.1L11.3 4.7" /><path d="M14 11a5 5 0 0 0-7.1-.1l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7" /></svg>
+              <!-- Not type="url". That has the browser refuse anything which
+                   is not one before the form is ever submitted, and a
+                   .torrent's path is not: Download did nothing at all, and
+                   said nothing about it. The engine decides what it is. -->
               <input
                 id="url"
-                type="url"
+                type="text"
+                inputmode="url"
+                aria-label="Address to download"
                 placeholder="Paste a URL, or drop a file here…"
                 spellcheck="false"
                 autocomplete="off"
@@ -301,13 +311,16 @@
                   <input id="search" type="search" placeholder="Search downloads…" autocomplete="off" />
                   <span class="sr-only">Search downloads</span>
                 </label>
-                <label class="sort">
+                <label class="sort" title="Drag a download to change what starts next, or press Alt with an arrow key while on one of its buttons.">
                   <span class="sort-label">Sort</span>
                   <select id="sort">
                     <option value="recent">Recent</option>
                     <option value="name">Name</option>
                     <option value="size">Size</option>
                     <option value="progress">Progress</option>
+                    <!-- The order downloads start in. Dragging a row
+                         chooses it, whatever was chosen before. -->
+                    <option value="custom">Custom</option>
                   </select>
                 </label>
                 <!-- A list, not a session. Export writes what is still to
@@ -326,6 +339,7 @@
             </div>
 
             <div id="jobs" class="jobs"></div>
+            <p id="jobs-none" class="empty" hidden>Nothing running goes by that name.</p>
 
             <div id="dropzone" class="dropzone">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11" /><path d="m7 11 5 5 5-5" /><path d="M5 20h14" /></svg>
@@ -460,7 +474,7 @@
             <h2>Downloads</h2>
             <label
               class="row switch"
-              title="Enforced by the engine, not the extension, so it holds even if an extension is out of date or compromised."
+              data-help="Enforced by the engine, not the extension, so it holds even if an extension is out of date or compromised."
             >
               <input type="checkbox" id="integration" />
               <span>Take over downloads from the browser</span>
@@ -480,7 +494,7 @@
 
             <label
               class="row"
-              title="Each download opens its own fan of connections, so more at once is the same bandwidth split more ways, not more speed."
+              data-help="Each download opens its own fan of connections, so more at once is the same bandwidth split more ways, not more speed."
             >
               <span>Download at most</span>
               <select id="max-concurrent">
@@ -499,12 +513,12 @@
                 <small id="folder-path" class="path-small"></small>
               </span>
               <button id="choose-folder" class="ghost">Choose…</button>
-              <button id="reset-folder" class="ghost" title="Go back to your Downloads folder">Default</button>
+              <button id="reset-folder" class="ghost" data-help="Go back to your Downloads folder">Default</button>
             </div>
 
             <label
               class="row switch"
-              title="Video, Audio, Documents, Programs, Archives and Images. Anything else stays in the download folder."
+              data-help="Video, Audio, Documents, Programs, Archives and Images. Anything else stays in the download folder."
             >
               <input type="checkbox" id="sort-into-folders" />
               <span>Sort downloads into folders by type</span>
@@ -512,7 +526,7 @@
 
             <label
               class="row switch"
-              title="Windows Defender is asked about each finished file. Nothing is ever deleted or quarantined: a detection fails the download and leaves the file where it is."
+              data-help="Windows Defender is asked about each finished file. Nothing is ever deleted or quarantined: a detection fails the download and leaves the file where it is."
             >
               <input type="checkbox" id="scan-downloads" />
               <span>Have Windows Defender check finished downloads</span>
@@ -520,7 +534,7 @@
 
             <label
               class="row switch"
-              title="A finished .zip is unpacked into a folder of the same name beside it. The archive is kept. Entries with a name that points outside that folder are skipped rather than written."
+              data-help="A finished .zip is unpacked into a folder of the same name beside it. The archive is kept. Entries with a name that points outside that folder are skipped rather than written."
             >
               <input type="checkbox" id="extract-zips" />
               <span>Unpack a finished .zip into a folder beside it</span>
@@ -534,7 +548,7 @@
                  cmd.exe, which brings the parser back. -->
             <label
               class="row"
-              title="The full path to a .exe. Nothing else can be run: a .bat, .cmd or .ps1 is read by another program that would treat the file name as part of a command. It cannot live in a download folder either, because a download could then replace it."
+              data-help="The full path to a .exe. Nothing else can be run: a .bat, .cmd or .ps1 is read by another program that would treat the file name as part of a command. It cannot live in a download folder either, because a download could then replace it."
             >
               <span>Run this program when a download finishes</span>
               <input
@@ -548,7 +562,7 @@
 
             <label
               class="row"
-              title="One argument per line, each passed as one argument. {path} is the finished file, {name} just its name, and {folder} the folder it is in."
+              data-help="One argument per line, each passed as one argument. {path} is the finished file, {name} just its name, and {folder} the folder it is in."
             >
               <span>…with these arguments, one per line</span>
               <textarea id="hook-arguments" class="text-input" rows="3" spellcheck="false" placeholder="--file={path}"></textarea>
@@ -556,7 +570,7 @@
 
             <label
               class="row"
-              title="Shared by every download, and applied to downloads already running, so the connection stays usable for everything else."
+              data-help="Shared by every download, and applied to downloads already running, so the connection stays usable for everything else."
             >
               <span>Limit the total download speed to</span>
               <select id="speed-limit">
@@ -572,12 +586,66 @@
               </select>
             </label>
 
-            <div class="row" title="Toggle between bits per second (Mbps) and bytes per second (MB/s).">
-              <span>Display speed as</span>
-              <button type="button" id="speed-in-bits" class="toggle-btn" aria-pressed="false">
-                <span class="toggle-label">MB/s</span>
-              </button>
-            </div>
+            <!-- This window's own, kept here and never sent to the engine: it
+                 also serves the command line, the extension and the web
+                 interface, and none of them has a theme. See look.js. -->
+            <h2>Appearance</h2>
+
+            <label class="row">
+              <span>Theme</span>
+              <select id="look-theme">
+                <option value="windows">Follow Windows</option>
+                <option value="dark">Dark</option>
+                <option value="light">Light</option>
+              </select>
+            </label>
+
+            <label class="row">
+              <span>Accent colour</span>
+              <select id="look-accent">
+                <option value="blue">Blue</option>
+                <option value="violet">Violet</option>
+                <option value="green">Green</option>
+                <option value="amber">Amber</option>
+                <option value="rose">Rose</option>
+              </select>
+            </label>
+
+            <label class="row" data-help="Compact fits about half as many downloads again in the same space.">
+              <span>Spacing</span>
+              <select id="look-density">
+                <option value="comfortable">Comfortable</option>
+                <option value="compact">Compact</option>
+              </select>
+            </label>
+
+            <label class="row" data-help="A connection is usually sold in megabits and a file measured in megabytes. Eight of the first make one of the second.">
+              <span>Show speeds in</span>
+              <select id="look-speed">
+                <option value="bytes">Megabytes (MB/s)</option>
+                <option value="bits">Megabits (Mbps)</option>
+              </select>
+            </label>
+
+            <label class="row switch" data-help="Rows slide to their new places, and the speed runs to its next figure instead of jumping. Always off when Windows is set to show fewer animations.">
+              <input type="checkbox" id="look-motion" />
+              <span>Animate changes</span>
+            </label>
+
+            <label class="row" data-help="The bar that sweeps back and forth when nobody has said how big a file is.">
+              <span>Sweep on a download of unknown size</span>
+              <select id="look-sweep">
+                <option value="off">Off</option>
+                <option value="slow">Slow</option>
+                <option value="medium">Medium</option>
+                <option value="fast">Fast</option>
+              </select>
+            </label>
+
+            <label class="row switch" data-help="Lets a tint of your desktop through, as Windows 11's own apps do. Needs Windows 11, and takes effect the next time DivinePulse is started.">
+              <input type="checkbox" id="look-mica" />
+              <span>Translucent window (Mica)</span>
+            </label>
 
             <h2>Torrents</h2>
 
@@ -594,7 +662,7 @@
                  admission the speed limit already carries. -->
             <label
               class="row"
-              title="Peers need a door to knock on. A number that holds still rather than a new one each time, because a port that moves cannot be forwarded by hand."
+              data-help="Peers need a door to knock on. A number that holds still rather than a new one each time, because a port that moves cannot be forwarded by hand. If another program already has it, any free one is used instead. Takes effect at the next torrent after a quiet minute."
             >
               <span>Listen for peers on port</span>
               <input
@@ -607,19 +675,19 @@
               />
             </label>
 
-            <!-- Shown rather than assumed. Every way of opening a port can
-                 fail quietly -- the port may be taken, and UPnP can be
-                 answered by a router that says yes and forwards nothing --
-                 so a setting that claims to have worked is worse than no
-                 setting at all. -->
+            <!-- What was opened, which may not be what was asked for: another
+                 program can have the port already. It does not say the port
+                 can be reached from outside, because that is up to the
+                 router and nothing here can ask it. When a peer does get
+                 through, this says so. -->
             <div class="row" id="torrent-listening-row">
-              <span>Peers can reach this PC on</span>
+              <span>Listening for peers on</span>
               <span class="row-value" id="torrent-listening">not started yet</span>
             </div>
 
             <label
               class="row switch"
-              title="A door on this PC is not a door on the internet while a router sits in between, which domestically it always does. Leave this on unless you forward the port yourself."
+              data-help="A door on this PC is not a door on the internet while a router sits in between, which domestically it always does. Leave this on unless you forward the port yourself."
             >
               <input type="checkbox" id="torrent-forward-port" />
               <span>Ask my router to open it (UPnP)</span>
@@ -627,7 +695,7 @@
 
             <label
               class="row switch"
-              title="uTP carries BitTorrent over UDP and gets out of the way of other traffic. More peers, and a gentler neighbour on a shared line. Turn it off if torrents misbehave in a way nothing else explains."
+              data-help="uTP carries BitTorrent over UDP and gets out of the way of other traffic. More peers, and a gentler neighbour on a shared line. Turn it off if torrents misbehave in a way nothing else explains."
             >
               <input type="checkbox" id="torrent-utp" />
               <span>Also connect to peers over uTP</span>
@@ -635,7 +703,7 @@
 
             <label
               class="row"
-              title="One address per line. Added to public torrents only — a private torrent's trackers are left exactly as they came, so this cannot announce one to the world."
+              data-help="One address per line. Added to public torrents only — a private torrent's trackers are left exactly as they came, so this cannot announce one to the world."
             >
               <span>Extra trackers for public torrents</span>
               <textarea
@@ -653,7 +721,7 @@
                  refused to do it unasked, and this is the asking. -->
             <label
               class="row switch"
-              title="A finished torrent keeps giving its bytes back to the swarm until one of the targets below is reached."
+              data-help="A finished torrent keeps giving its bytes back to the swarm until one of the targets below is reached."
             >
               <input type="checkbox" id="seed-after" />
               <span>Keep seeding after a torrent finishes</span>
@@ -661,7 +729,7 @@
 
             <label
               class="row"
-              title="Stop once this much has been given back. A torrent nobody else wants may never reach it, which is what the time limit is for."
+              data-help="Stop once this much has been given back. A torrent nobody else wants may never reach it, which is what the time limit is for."
             >
               <span>Seed until this share is returned</span>
               <select id="seed-ratio">
@@ -676,7 +744,7 @@
 
             <label
               class="row"
-              title="Stop after this long, whatever the share. Whichever target is reached first ends it."
+              data-help="Stop after this long, whatever the share. Whichever target is reached first ends it."
             >
               <span>Or stop seeding after</span>
               <select id="seed-minutes">
@@ -691,7 +759,7 @@
 
             <label
               class="row"
-              title="Applies only once a torrent has finished. While it is still downloading the upload is left alone, because BitTorrent gives back in proportion to what it receives."
+              data-help="Applies only once a torrent has finished. While it is still downloading the upload is left alone, because BitTorrent gives back in proportion to what it receives."
             >
               <span>Upload at most, while seeding</span>
               <select id="seed-upload-limit">
@@ -712,13 +780,13 @@
                  there is no route for anything else. -->
             <label
               class="row switch"
-              title="Watch downloads from a phone or another PC on the same network. It can pause, resume and cancel; it cannot add a download, change a setting or see a saved password."
+              data-help="Watch downloads from a phone or another PC on the same network. It can pause, resume and cancel; it cannot add a download, change a setting or see a saved password."
             >
               <input type="checkbox" id="web-interface" />
               <span>Let other devices on this network watch downloads</span>
             </label>
 
-            <label class="row" id="web-port-row" hidden title="Pick another port if something else on this PC already has this one.">
+            <label class="row" id="web-port-row" hidden data-help="Pick another port if something else on this PC already has this one.">
               <span>On port</span>
               <input type="number" id="web-port" class="text-input" min="1024" max="65535" step="1" />
             </label>
@@ -745,13 +813,13 @@
                  here and why there is no option to change that. -->
             <label
               class="row switch"
-              title="Lets tools written for aria2 — AriaNg, Motrix, browser add-ons, scripts — drive DivinePulse instead. Listens on this PC only."
+              data-help="Lets tools written for aria2 — AriaNg, Motrix, browser add-ons, scripts — drive DivinePulse instead. Listens on this PC only."
             >
               <input type="checkbox" id="rpc-interface" />
               <span>Let aria2-compatible tools on this PC control downloads</span>
             </label>
 
-            <label class="row" id="rpc-port-row" hidden title="aria2's usual port. Change it if you also run aria2 itself.">
+            <label class="row" id="rpc-port-row" hidden data-help="aria2's usual port. Change it if you also run aria2 itself.">
               <span>On port</span>
               <input type="number" id="rpc-port" class="text-input" min="1024" max="65535" step="1" />
             </label>
@@ -777,7 +845,7 @@
                  no way to ask for a plain connection. -->
             <label
               class="row"
-              title="Applies to downloads, to the request that asks a server what a file is called, and to looking up a published hash. Torrents and FTP go their own way."
+              data-help="Applies to downloads, to the request that asks a server what a file is called, and to looking up a published hash. Torrents and FTP go their own way."
             >
               <span>Send requests</span>
               <select id="proxy-mode">
@@ -813,13 +881,13 @@
             </p>
 
             <h2>Starting up</h2>
-            <label class="row switch" title="Comes up in the tray, not as a window.">
+            <label class="row switch" data-help="Comes up in the tray, not as a window.">
               <input type="checkbox" id="start-with-windows" />
               <span>Start DivinePulse when I sign in</span>
             </label>
             <label
               class="row switch"
-              title="Anything authorised by your browser is listed but not restarted, because its cookies were never stored."
+              data-help="Anything authorised by your browser is listed but not restarted, because its cookies were never stored."
             >
               <input type="checkbox" id="resume-on-start" />
               <span>Pick up interrupted downloads</span>
@@ -887,7 +955,7 @@
                    video is fetched anyway rather than refused. -->
               <label
                 class="row"
-                title="Only applies to a video fetched from a page by yt-dlp. A file downloaded straight from a link has one version — the one at that address — and there is nothing to choose between."
+                data-help="Only applies to a video fetched from a page by yt-dlp. A file downloaded straight from a link has one version — the one at that address — and there is nothing to choose between."
               >
                 <span>Fetch video at</span>
                 <select id="video-quality">
@@ -1026,22 +1094,45 @@
          torrent has its metadata and has fetched nothing: it is holding a
          swarm connection open until this is answered, which is why the note
          says what happens if it is not. -->
-    <div id="pick-modal" class="modal-overlay" hidden>
+    <div
+      id="pick-modal"
+      class="modal-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="pick-message"
+      aria-describedby="pick-left"
+      hidden
+    >
       <div class="modal modal-wide">
-        <p id="pick-message">Which files to fetch</p>
+        <h2 id="pick-message" class="modal-title">Which files to fetch</h2>
+        <div class="links-head">
+          <input
+            id="pick-search"
+            class="pane-search"
+            type="search"
+            placeholder="Find a file…"
+            aria-label="Find a file"
+            autocomplete="off"
+          />
+          <label class="sort">
+            <span class="sort-label">Sort</span>
+            <select id="pick-sort">
+              <option value="torrent">As in the torrent</option>
+              <option value="name">Name</option>
+              <option value="size">Largest first</option>
+            </select>
+          </label>
+        </div>
         <div class="links-head">
           <label class="links-every">
             <input type="checkbox" id="pick-every" />
-            <span>Tick everything</span>
+            <span>Tick everything shown</span>
           </label>
           <span class="spacer"></span>
           <small id="pick-total"></small>
         </div>
         <div id="pick-list" class="links-list"></div>
-        <p class="note">
-          Nothing is fetched until this is answered. Left too long it gives up
-          rather than guessing, and starting the download again asks again.
-        </p>
+        <p id="pick-left" class="note"></p>
         <div class="modal-actions">
           <button id="pick-cancel" class="ghost">Not now</button>
           <button id="pick-ok">Fetch the ticked ones</button>
@@ -1153,6 +1244,9 @@
         </div>
       </div>
     </div>
+
+    <!-- The explanation of whichever setting is being looked at. -->
+    <div id="help" class="help-bubble" role="tooltip" hidden></div>
 
     <script type="module" src="app.js"></script>
   </body>

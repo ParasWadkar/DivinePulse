@@ -31,6 +31,7 @@ mod state;
 mod taskbar;
 mod update;
 mod verify;
+mod window;
 use state::AppState;
 
 /// How often the window is sent a fresh snapshot.
@@ -583,6 +584,18 @@ fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), S
     window.set_theme(theme).map_err(|error| error.to_string())
 }
 
+/// Whether the window was asked to be made of Mica.
+#[tauri::command]
+fn window_mica(shape: State<'_, window::Shape>) -> bool {
+    shape.get().mica
+}
+
+/// Asks for it, or not, from the next start. See `window::open`.
+#[tauri::command]
+fn set_window_mica(shape: State<'_, window::Shape>, on: bool) {
+    shape.set_mica(on);
+}
+
 /// Stops a finished torrent giving its bytes away.
 #[tauri::command]
 async fn stop_seeding(state: State<'_, AppState>, id: u64) -> Result<serde_json::Value, String> {
@@ -1037,6 +1050,7 @@ fn main() {
             reveal_window(app);
         }))
         .manage(AppState::new())
+        .manage(window::Shape::load())
         .invoke_handler(tauri::generate_handler![
             snapshot,
             add_download,
@@ -1090,6 +1104,8 @@ fn main() {
             fetch_in_order,
             reorder_jobs,
             set_window_theme,
+            window_mica,
+            set_window_mica,
             stop_seeding,
             set_job_limit,
             set_queue_limit,
@@ -1098,6 +1114,11 @@ fn main() {
             quit,
         ])
         .setup(|app| {
+            // Started by the Run key at sign-in: come up in the tray rather
+            // than throwing a window at someone who has just logged in.
+            let hidden = std::env::args().any(|argument| argument == "--hidden");
+            // First, because half of what follows looks for it.
+            window::open(app.handle(), hidden)?;
             build_tray(app.handle())?;
             session::watch(app.handle());
             start_ticker(app.handle().clone());
@@ -1105,14 +1126,6 @@ fn main() {
             start_web(app.handle().clone());
             start_rpc(app.handle().clone());
             start_update_checks(app.handle().clone());
-
-            // Started by the Run key at sign-in: come up in the tray rather
-            // than throwing a window at someone who has just logged in.
-            if std::env::args().any(|argument| argument == "--hidden")
-                && let Some(window) = app.get_webview_window("main")
-            {
-                let _ = window.hide();
-            }
 
             // A cold start from a double-click: the file is in this launch's
             // own arguments. A file means the user wants to see something
@@ -1127,7 +1140,11 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::Resized(_) | WindowEvent::Moved(_) = event {
+                window.state::<window::Shape>().note(window);
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
+                window.state::<window::Shape>().save();
                 // Hide rather than exit: downloads are still running, and a
                 // window close is not a request to abandon them. The tray is
                 // where quitting lives, and it says so.
@@ -1147,6 +1164,7 @@ fn main() {
         .run(|app, event| {
             if let RunEvent::Exit = event {
                 app.state::<AppState>().engine.checkpoint();
+                app.state::<window::Shape>().save();
             }
         });
 }

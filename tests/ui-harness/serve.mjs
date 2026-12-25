@@ -85,6 +85,7 @@ window.__REPLIES__ = {
     torrent_port: null,
   },
   app_version: "0.0.0-harness",
+  window_mica: false,
   opened_files: [],
   history: [],
   queues: [],
@@ -109,6 +110,10 @@ window.__TAURI__ = {
   core: {
     invoke: async (name, args) => {
       window.__TAURI_CALLS__.push({ name, args });
+      // A reply may be a function of what was asked, for the few places
+      // where the page depends on the engine having done something.
+      const reply = window.__REPLIES__[name];
+      if (typeof reply === "function") return reply(args);
       // Unanswered commands come back as null rather than throwing, so that
       // one the harness has not been taught about does not stop the page.
       return name in window.__REPLIES__ ? window.__REPLIES__[name] : null;
@@ -128,9 +133,11 @@ window.__TAURI__ = {
 createServer((request, response) => {
   const path = (request.url ?? "/").split("?")[0];
   const name = path === "/" ? "/index.html" : path;
-  // Only inside app/ui: a harness is not a file server.
-  const file = resolve(join(UI, name));
-  if (!file.startsWith(UI) || !existsSync(file)) {
+  // Only inside app/ui, and the one scenario beside this file: a harness is
+  // not a file server.
+  const scenario = name === "/harness/scenario.js";
+  const file = scenario ? join(HERE, "scenario.js") : resolve(join(UI, name));
+  if (!(scenario || file.startsWith(UI)) || !existsSync(file)) {
     response.writeHead(404, { "Content-Length": "0" }).end();
     return;
   }

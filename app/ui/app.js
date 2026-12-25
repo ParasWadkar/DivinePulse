@@ -26,8 +26,13 @@ let downloadDir = "";
 // one would un-hide everything whenever any other setting was changed.
 let hiddenBrowsers = [];
 
-// Display speed in bits/s (Mbps) instead of bytes/s (MB/s)
-let showSpeedInBits = false;
+/** How this window looks. Kept and applied by look.js; see there for why. */
+let look = window.appearance.read();
+
+const wantsStillness = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+/** Whether things may move: asked for here, and not declined in Windows. */
+const motion = () => look.motion && !wantsStillness.matches;
 
 // What the browser list was last built from, so it is rebuilt only when that
 // changes.
@@ -60,7 +65,7 @@ function bits(value) {
   return `${scaled >= 100 || power === 0 ? Math.round(scaled) : scaled.toFixed(1)} ${units[power]}`;
 }
 
-const rate = (value) => showSpeedInBits ? `${bits(value)}/s` : `${bytes(value)}/s`;
+const rate = (value) => (look.speed === "bits" ? bits(value) : `${bytes(value)}/s`);
 
 function duration(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return "\u2014";
@@ -243,8 +248,12 @@ const CATEGORIES = [
 
 function categoryOf(filename) {
   const extension = filename.includes(".") ? filename.split(".").pop().toLowerCase() : "";
-  if (!extension) return { category: "other", extension: "file" };
   const found = CATEGORIES.find(([, list]) => list.split(" ").includes(extension));
+  // A torrent is often named after a folder, and "A.Show.S01.1080p" does not
+  // end in an extension however much it looks like one.
+  if (!extension || (!found && /^\d+p$|[^a-z0-9]/.test(extension))) {
+    return { category: "other", extension: "file" };
+  }
   return { category: found ? found[0] : "other", extension };
 }
 
@@ -299,8 +308,9 @@ function askShellForIcon(extension) {
         .getContext("2d")
         .putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
       shellIcons.set(extension, canvas.toDataURL());
-      // The next snapshot is along in under a second and rebuilds the list
-      // anyway, so there is nothing to redraw by hand.
+      // Rows are only rebuilt when something about them changes, and this
+      // is one of those things. See `cardShape`.
+      renderJobs(latest.jobs ?? []);
     })
     .catch(() => shellIcons.set(extension, null));
 }
@@ -324,7 +334,7 @@ function render(snapshot) {
 
   renderArmed(snapshot.armed ?? null);
   renderUpdate(snapshot.update_available ?? null);
-  renderListening(snapshot.torrent_port ?? null, snapshot.jobs ?? []);
+  renderListening(snapshot);
 
   const all = snapshot.jobs ?? [];
   const running = all.filter((job) => job.state === "running");
@@ -335,7 +345,7 @@ function render(snapshot) {
   // down. A seeding torrent's upload is shown on its own row instead: up
   // here it would read 0 B/s almost always, and a meter pinned at zero
   // reads as broken rather than as idle.
-  $("speed-now").textContent = rate(total);
+  showSpeed(total);
   $("speed-conns").textContent = String(connections);
   $("stat-active").textContent = String(all.filter((job) => !settled(job)).length);
   $("stat-done").textContent = String(all.filter((job) => job.state === "completed").length);
@@ -451,6 +461,12 @@ function stateLabel(job) {
 function swarmLabel(torrent) {
   const seeders = torrent.seeders ?? 0;
   const leechers = torrent.leechers ?? 0;
+  // Nobody at all has two very different causes, and which one it is says
+  // whether waiting will help: nobody found, or people found and none of
+  // them answering.
+  if (!seeders && !leechers) {
+    return torrent.known ? `none of ${torrent.known} peers answering yet` : "looking for peers";
+  }
   return `${seeders} seeding, ${leechers} leeching`;
 }
 
@@ -516,6 +532,22 @@ const RECENT_DONE = 5;
 /** What the list is filtered and ordered by. A view, so the window owns it. */
 let listFilter = "";
 let listOrder = "recent";
+try {
+  listOrder = localStorage.getItem("list-order") ?? listOrder;
+} catch {
+  // Nothing kept, so nothing to restore.
+}
+
+/** Changes how the list is ordered, for good. */
+function setListOrder(order) {
+  listOrder = order;
+  $("sort").value = order;
+  try {
+    localStorage.setItem("list-order", order);
+  } catch {
+    // It holds until the window closes.
+  }
+}
 
 /**
  * Failed rows that have been read and waved away.
@@ -548,20 +580,199 @@ const NEEDS_NEW_LINK = new Set(["url.expired", "http.not_found", "http.forbidden
 
 const matchesFilter = (job) => !listFilter || job.filename.toLowerCase().includes(listFilter);
 
+/**
+ * The order just asked for, until the engine confirms it.
+ *
+ * A snapshot already on its way when a row is dropped still carries the old
+ * order, and drawing it would send the row back where it came from for half
+ * a second.
+ */
+let pendingOrder = null;
+
+/** Where a download stands in the order they are started in. */
+const placeOf = (job) =>
+  pendingOrder
+    ? (pendingOrder.get(job.id) ?? pendingOrder.size + (job.position ?? 0))
+    : (job.position ?? 0);
+
 function ordered(jobs) {
   const list = [...jobs];
   const share = (job) => (job.total > 0 ? job.downloaded / job.total : 0);
-  if (listOrder === "name") list.sort((a, b) => a.filename.localeCompare(b.filename));
-  else if (listOrder === "size") list.sort((a, b) => (b.total ?? 0) - (a.total ?? 0));
-  else if (listOrder === "progress") list.sort((a, b) => share(b) - share(a));
-  // "recent" is the order the engine hands them over in already.
+  // Ids are handed out in order, so they settle every tie the same way each
+  // time. Without that, two rows of equal size would be free to swap places
+  // between one snapshot and the next.
+  const newest = (a, b) => b.id - a.id;
+  if (listOrder === "custom") {
+    list.sort((a, b) => placeOf(a) - placeOf(b) || a.id - b.id);
+  } else if (listOrder === "name") {
+    list.sort((a, b) => a.filename.localeCompare(b.filename) || newest(a, b));
+  } else if (listOrder === "size") {
+    list.sort((a, b) => (b.total ?? 0) - (a.total ?? 0) || newest(a, b));
+  } else if (listOrder === "progress") {
+    list.sort((a, b) => share(b) - share(a) || newest(a, b));
+  } else {
+    list.sort(newest);
+  }
   return list;
 }
 
-function jobCard(job) {
-  const card = document.createElement("div");
-  card.className = "job";
-  card.append(fileTile(job.filename));
+// ------------------------------------------------------- rows that stay put
+
+/**
+ * The row on screen for each download, by id.
+ *
+ * Kept and repainted rather than rebuilt. A snapshot arrives twice a second,
+ * and rebuilding the list on each one closed any dropdown that was open in
+ * it, dropped the keyboard's place, and left nothing for a row to be dragged
+ * or slid by. `shape` is what the row was last built from and `paint` puts
+ * the figures that move into it.
+ */
+const cards = new Map();
+
+/** Whether a download is a torrent, before and after its metadata arrives. */
+const torrentish = (job) => Boolean(job.torrent) || isTorrent(job.url);
+
+/**
+ * Everything that decides which controls a row has.
+ *
+ * Not the figures: those change on every tick and are painted. If something
+ * here changes, the row is built again.
+ */
+function cardShape(job) {
+  return JSON.stringify([
+    job.state,
+    job.filename,
+    job.url,
+    job.error,
+    job.error_kind,
+    job.note,
+    job.queue,
+    job.speed_limit,
+    job.torrent?.choosing,
+    job.torrent?.seeding,
+    job.torrent?.file_count,
+    Boolean(job.torrent),
+    pane?.id === job.id,
+    pickerSignature,
+    look.speed,
+    Boolean(shellIcons.get(categoryOf(job.filename).extension)),
+  ]);
+}
+
+/** The row for a download, up to date. */
+function cardFor(job) {
+  let card = cards.get(job.id);
+  if (!card) {
+    card = { el: document.createElement("div"), shape: null, paint: null };
+    card.el.className = "job";
+    card.el.dataset.id = String(job.id);
+    cards.set(job.id, card);
+  }
+  const shape = cardShape(job);
+  // A dropdown in use is left alone until it is let go of. Whatever changed
+  // will still have changed on the next tick.
+  const busy = document.activeElement?.tagName === "SELECT" && card.el.contains(document.activeElement);
+  if (shape !== card.shape && !(busy && card.shape)) {
+    // The control being used is replaced by its successor, not lost:
+    // pressing Pause turns the button into Resume, and somebody working
+    // from the keyboard should still be on it.
+    const held = card.el.contains(document.activeElement)
+      ? document.activeElement.dataset.key
+      : undefined;
+    card.paint = fillCard(card.el, job);
+    card.shape = shape;
+    if (held) card.el.querySelector(`[data-key="${held}"]`)?.focus({ preventScroll: true });
+  }
+  card.paint(job);
+  return card.el;
+}
+
+/** A small button for the foot of a row. */
+function jobButton(key, text, title, onclick) {
+  const button = document.createElement("button");
+  button.className = "job-act";
+  button.dataset.key = key;
+  button.textContent = text;
+  button.title = title;
+  button.onclick = onclick;
+  return button;
+}
+
+/**
+ * The figures for the foot of a row, as they stand.
+ *
+ * While it runs, the things that are moving. While it does not, the one
+ * thing that matters is why -- so the same place carries the state word
+ * instead, rather than figures frozen at their last value.
+ */
+function jobFacts(job) {
+  const torrent = job.torrent ?? null;
+  const stateWord = (tone) => {
+    const state = document.createElement("span");
+    state.className = `job-state ${tone}`;
+    state.textContent = stateLabel(job);
+    return state;
+  };
+  if (torrent?.seeding) {
+    // The mirror image of a running download: bytes out rather than in, and
+    // the one figure that decides whether to keep going -- how much has been
+    // given back -- said in bytes rather than as a ratio, because a ratio
+    // means nothing without the size of the torrent beside it.
+    const facts = [
+      stateWord("seeding"),
+      fact("upload", rate(torrent.upload_bytes_per_sec)),
+      fact("check", `${bytes(torrent.uploaded)} given back`),
+      fact("link", swarmLabel(torrent)),
+    ];
+    if (typeof torrent.seed_stops_in_secs === "number") {
+      facts.push(fact("clock", `stops in ${duration(torrent.seed_stops_in_secs)}`));
+    }
+    return facts;
+  }
+  if (torrent?.choosing) {
+    const facts = [stateWord("running")];
+    if (typeof torrent.choose_within_secs === "number") {
+      facts.push(fact("clock", `${duration(torrent.choose_within_secs)} to answer`));
+    }
+    return facts;
+  }
+  // Running in the engine's sense and fetching nothing: checking bytes it
+  // already has. "0 B/s" with no time remaining would read as a stall.
+  if (job.state !== "running" || hasEveryByte(job)) return [stateWord(job.state)];
+
+  const facts = [fact("speed", rate(job.bytes_per_sec))];
+  // The torrent engine's own estimate where there is one. It is smoothed
+  // over the swarm; one worked out here from the last half second would
+  // jump about with every peer that came or went.
+  const left =
+    typeof torrent?.eta_secs === "number"
+      ? torrent.eta_secs
+      : job.total > 0 && job.bytes_per_sec > 0
+        ? (job.total - job.downloaded) / job.bytes_per_sec
+        : null;
+  if (left !== null) facts.push(fact("clock", `${duration(left)} remaining`));
+  // A torrent knows who is on the other end; an HTTP download only knows
+  // how many sockets it opened. Not the same quantity, so not the same
+  // words: "connections" would suggest a setting governs the number, and
+  // for a swarm nothing on this side chose it.
+  if (torrent) facts.push(fact("link", swarmLabel(torrent)));
+  else if (job.connections) facts.push(fact("link", `${job.connections} connection${job.connections === 1 ? "" : "s"}`));
+  if (torrent && job.speed_limit > 0) facts.push(fact("speed", `held to ${rate(job.speed_limit)}`));
+  return facts;
+}
+
+/**
+ * Builds the inside of a row, and returns what keeps its figures current.
+ *
+ * Handlers ask `jobNow` for anything that moves: `job` here is the download
+ * as it was when the row was built, which may be some time ago.
+ */
+function fillCard(card, job) {
+  const failed = job.state === "failed";
+  const seeding = job.torrent?.seeding === true;
+  const choosing = job.torrent?.choosing === true;
+  const going = job.state === "running" || job.state === "queued";
+  const now = () => jobNow(job.id) ?? job;
 
   const main = document.createElement("div");
   main.className = "job-main";
@@ -571,88 +782,22 @@ function jobCard(job) {
   name.textContent = job.filename;
   name.title = job.url;
 
-  const failed = job.state === "failed";
-
-  // An unknown total means the server never told us; a moving indeterminate
-  // bar is honest where a percentage would be invented.
-  const known = typeof job.total === "number" && job.total > 0;
-  const fraction = known ? Math.min(job.downloaded / job.total, 1) : 0;
-
   const progress = document.createElement("div");
   progress.className = "job-progress";
-
   const size = document.createElement("span");
   size.className = "job-size";
-  size.textContent = known ? `${bytes(job.downloaded)} / ${bytes(job.total)}` : bytes(job.downloaded);
-
-  // Nothing is moving once it has failed, so nor is the bar. A sweep on a
-  // stopped download is the one thing that could make a row which now stays
-  // put look like a row still trying -- which was the whole objection to
-  // keeping it.
   const bar = document.createElement("div");
-  bar.className = known || failed ? "bar" : "bar indeterminate";
-  const fill = document.createElement("span");
-  fill.style.width = `${(fraction * 100).toFixed(1)}%`;
-  bar.append(fill);
-
+  const filled = document.createElement("span");
+  bar.append(filled);
   const pct = document.createElement("span");
   pct.className = "job-pct";
-  pct.textContent = known ? `${Math.floor(fraction * 100)}%` : "";
-
   progress.append(size, bar, pct);
-
-  // While it runs, the three things that are moving. While it does not, the
-  // one thing that matters is why -- so the same row carries the state word
-  // instead, rather than three figures frozen at their last value.
-  const torrent = job.torrent ?? null;
-  const seeding = torrent?.seeding === true;
-  const choosing = torrent?.choosing === true;
 
   const foot = document.createElement("div");
   foot.className = "job-foot";
-  const stateWord = (tone) => {
-    const state = document.createElement("span");
-    state.className = `job-state ${tone}`;
-    state.textContent = stateLabel(job);
-    return state;
-  };
-  if (seeding) {
-    // The mirror image of a running download: bytes out rather than in, and
-    // the one figure that decides whether to keep going -- how much has been
-    // given back -- said in bytes rather than as a ratio, because a ratio
-    // means nothing without the size of the torrent beside it.
-    foot.append(stateWord("seeding"));
-    foot.append(fact("upload", rate(torrent.upload_bytes_per_sec)));
-    foot.append(fact("check", `${bytes(torrent.uploaded)} given back`));
-    foot.append(fact("link", swarmLabel(torrent)));
-    if (typeof torrent.seed_stops_in_secs === "number") {
-      foot.append(fact("clock", `stops in ${duration(torrent.seed_stops_in_secs)}`));
-    }
-  } else if (choosing || (job.state === "running" && hasEveryByte(job))) {
-    // Running in the engine's sense and fetching nothing -- held on a
-    // question, or checking bytes it already has. Either way the three
-    // moving figures are not moving, and "0 B/s" with no time remaining
-    // reads as a download that has stalled.
-    foot.append(stateWord("running"));
-  } else if (job.state === "running") {
-    foot.append(fact("speed", rate(job.bytes_per_sec)));
-    if (known && job.bytes_per_sec > 0) {
-      const left = (job.total - job.downloaded) / job.bytes_per_sec;
-      foot.append(fact("clock", `${duration(left)} remaining`));
-    }
-    // A torrent knows who is on the other end; an HTTP download only knows
-    // how many sockets it opened. Not the same quantity, so not the same
-    // words: "connections" would suggest a setting governs the number, and
-    // for a swarm nothing on this side chose it.
-    if (torrent) {
-      foot.append(fact("link", swarmLabel(torrent)));
-    } else if (job.connections) {
-      const unit = isTorrent(job.url) ? "peers" : "connections";
-      foot.append(fact("link", `${job.connections} ${unit}`));
-    }
-  } else {
-    foot.append(stateWord(job.state));
-  }
+  const facts = document.createElement("span");
+  facts.className = "job-facts";
+  foot.append(facts);
 
   // Both the answer to "which queue is this in" and the way to change it.
   // One control rather than a chip plus a menu: the chip would have to be
@@ -662,6 +807,7 @@ function jobCard(job) {
   if (queues.length > 0 && !seeding) {
     const pick = document.createElement("select");
     pick.className = "job-queue";
+    pick.dataset.key = "queue";
     pick.title = "Which queue holds this download";
     fillQueueOptions(pick, job.queue ?? null);
     pick.onchange = () =>
@@ -672,56 +818,72 @@ function jobCard(job) {
     foot.append(pick);
   }
 
-  // Not for a torrent: the per-download limiter is the one the HTTP, FTP and
-  // SFTP transports read, and librqbit's rate limit is session-wide -- a
-  // control here would be a dial attached to nothing. The address test is
-  // rough, so a torrent may show it for the tick before its metadata lands;
-  // after that `job.torrent` settles the question properly.
-  if (!seeding && !choosing && !job.torrent && !isTorrent(job.url)) {
-    foot.append(limitPicker(job));
+  // The torrent engine takes a torrent's cap as it adds the torrent and
+  // never again, so for one of those this is offered only until then. A
+  // control that was refused every time would be worse than none.
+  const torrent = torrentish(job);
+  const settable =
+    !torrent || choosing || (job.state === "queued" && !job.torrent?.file_count);
+  if (!seeding && settable) {
+    const pick = limitPicker(
+      job,
+      torrent
+        ? "Hold this torrent to a speed. It has to be set before the torrent starts, and restarting the app lifts it."
+        : "Hold this one download to a speed. The app-wide limit still applies.",
+    );
+    pick.dataset.key = "limit";
+    foot.append(pick);
   }
 
   const spacer = document.createElement("span");
   spacer.className = "spacer";
   foot.append(spacer);
 
-  const going = job.state === "running" || job.state === "queued";
-
   // The way back into a dialog that was closed without answering. The
   // engine is still holding the download on the question, and without this
   // the only way back to it would be to let it time out and start again.
   if (choosing) {
-    const choose = document.createElement("button");
-    choose.className = "job-act is-wanted";
-    choose.textContent = "Choose files";
-    // The freshest copy, not this card's: a magnet's file list can arrive
-    // after the row was drawn, and a dialog built from the old one would
-    // offer a shorter list than the torrent has.
-    choose.onclick = () => showPicker(jobNow(job.id) ?? job);
+    const choose = jobButton("choose", "Choose files", "Say which files to fetch", () =>
+      showPicker(now()),
+    );
+    choose.classList.add("is-wanted");
     foot.append(choose);
+  } else if (job.torrent?.file_count) {
+    const open = pane?.id === job.id;
+    const details = jobButton(
+      "details",
+      open ? "Hide details" : "Details",
+      "The files in this torrent, who it is connected to, and its trackers",
+      () => (pane?.id === job.id ? closePane() : openPane(job.id)),
+    );
+    details.setAttribute("aria-expanded", String(open));
+    foot.append(details);
   }
 
   // Seeding is the one thing in this app that spends the upload, so the way
-  // to stop it sits on the row doing the spending rather than in Settings
-  // -- which governs the next torrent, not this one.
+  // to stop it sits on the row doing the spending as well as in Settings.
   if (seeding) {
-    const stop = document.createElement("button");
-    stop.className = "job-act";
-    stop.textContent = "Stop seeding";
-    stop.title = "Stop giving this torrent's bytes away. The files stay.";
-    stop.onclick = () => act("stop_seeding", { id: job.id });
-    foot.append(stop);
+    foot.append(
+      jobButton(
+        "stop-seeding",
+        "Stop seeding",
+        "Stop giving this torrent's bytes away. The files stay.",
+        () => act("stop_seeding", { id: job.id }),
+      ),
+    );
   }
 
   // A site asking for a password wants one, not a fresh address. Ahead of
   // New link when that is the reason, and matched on the kind for the same
   // reason New link is matched on it.
   if (failed && job.error_kind === "auth.required") {
-    const signIn = document.createElement("button");
-    signIn.className = "job-act is-wanted";
-    signIn.textContent = "Sign in";
-    signIn.title = "Save a password for this site, then try again";
-    signIn.onclick = () => signInFor(jobNow(job.id) ?? job);
+    const signIn = jobButton(
+      "sign-in",
+      "Sign in",
+      "Save a password for this site, then try again",
+      () => signInFor(now()),
+    );
+    signIn.classList.add("is-wanted");
     foot.append(signIn);
   }
 
@@ -738,40 +900,17 @@ function jobCard(job) {
   // same as knowing it would not help.
   const vague = !job.error_kind || job.error_kind === "unknown.unclassified";
   if (!going && !seeding && (!failed || vague || NEEDS_NEW_LINK.has(job.error_kind))) {
-    const refresh = document.createElement("button");
-    refresh.className = "job-act";
+    const refresh = jobButton(
+      "new-link",
+      "New link",
+      "Paste a fresh address and carry on from here",
+      () => askForNewLink(now()),
+    );
     // On a failure a fresh address is known to fix, this is the answer
     // rather than one of several things worth trying -- so it is the one
     // thing in a row of grey that is not grey. On a paused download it is
     // an offer, and stays grey.
     if (failed && NEEDS_NEW_LINK.has(job.error_kind)) refresh.classList.add("is-wanted");
-    refresh.textContent = "New link";
-    refresh.title = "Paste a fresh address and carry on from here";
-    refresh.onclick = async () => {
-      // Not window.prompt: the webview draws that one itself, titled
-      // "tauri.localhost says", in the system's light colours -- the app
-      // looking for a moment like a web page that got loose.
-      const answer = await askFor(`A fresh address for ${job.filename}:`, {
-        value: job.url,
-        placeholder: "https://…",
-        confirm: "Use this address",
-        // Offered, not demanded. A link that merely timed out needs no new
-        // cookie, but a signed one usually expires together with the
-        // cookie that authorised it -- and replacing only the address then
-        // earns the same refusal a moment later.
-        extra: {
-          label: "Fresh cookies, if the old ones expired too",
-          placeholder: "name=value; name=value",
-        },
-      });
-      if (answer?.value) {
-        await act("refresh_link", {
-          id: job.id,
-          url: answer.value,
-          cookies: answer.extra,
-        });
-      }
-    };
     foot.append(refresh);
   }
 
@@ -780,15 +919,17 @@ function jobCard(job) {
   // down as cancelled; this writes nothing, because nothing happened to the
   // download. It was read.
   if (failed) {
-    const hide = document.createElement("button");
-    hide.className = "job-act";
-    hide.textContent = "Dismiss";
-    hide.title = "Take this off the list. It stays in History, bytes and all.";
-    hide.onclick = () => {
-      dismissed.add(job.id);
-      renderJobs(latest?.jobs ?? []);
-    };
-    foot.append(hide);
+    foot.append(
+      jobButton(
+        "dismiss",
+        "Dismiss",
+        "Take this off the list. It stays in History, bytes and all.",
+        () => {
+          dismissed.add(job.id);
+          renderJobs(latest?.jobs ?? []);
+        },
+      ),
+    );
   }
 
   main.append(name, progress, foot);
@@ -813,24 +954,6 @@ function jobCard(job) {
   const controls = document.createElement("div");
   controls.className = "job-controls";
 
-  const cancel = iconButton("close", "Cancel", { quiet: true });
-  // It cannot be undone, and the tooltip saying so is invisible until a
-  // mouse happens to rest on it -- while clearing history, which deletes no
-  // file at all, has always asked first.
-  cancel.title = "Stop and delete what has been downloaded";
-  cancel.onclick = async () => {
-    const sure = await confirmDialog(
-      // A seeding torrent has already finished, so pointing at Pause would
-      // be pointing at a button the engine refuses. Stop seeding is the one
-      // that keeps the file, and it is on the row.
-      seeding
-        ? `Delete ${job.filename}, all ${bytes(job.downloaded)} of it? “Stop seeding” keeps the files.`
-        : `Stop ${job.filename} and delete the ${bytes(job.downloaded)} downloaded so far? Pausing keeps it.`,
-      { confirm: "Stop and delete", rememberKey: "skip-cancel-download-confirm" },
-    );
-    if (sure) act("cancel_job", { id: job.id });
-  };
-
   // No pause for a torrent that is only seeding: the download is over, and
   // the engine refuses both Pause and Resume for a finished job -- a button
   // whose only outcome is a refusal is worse than no button.
@@ -841,12 +964,82 @@ function jobCard(job) {
     // History has called it Try again for as long as it has had a menu.
     const word = going ? "Pause" : failed ? "Try again" : "Resume";
     const toggle = iconButton(going ? "pause" : "play", word);
+    toggle.dataset.key = "toggle";
     toggle.onclick = () => act(going ? "pause_job" : "resume_job", { id: job.id });
     controls.append(toggle);
   }
+
+  const cancel = iconButton("close", "Cancel", { quiet: true });
+  cancel.dataset.key = "cancel";
+  // It cannot be undone, and the tooltip saying so is invisible until a
+  // mouse happens to rest on it -- while clearing history, which deletes no
+  // file at all, has always asked first.
+  cancel.title = torrent
+    ? "Stop this torrent and take it off the list. Its files stay."
+    : "Stop and delete what has been downloaded";
+  cancel.onclick = async () => {
+    // The two are not the same act. An ordinary download's half-written file
+    // is scratch and goes; a torrent writes its real files in their real
+    // place, and the engine leaves them there.
+    const sure = await confirmDialog(
+      torrent
+        ? `Stop ${job.filename}? What has been downloaded stays in its folder.`
+        : `Stop ${job.filename} and delete the ${bytes(now().downloaded)} downloaded so far? Pausing keeps it.`,
+      {
+        confirm: torrent ? "Stop it" : "Stop and delete",
+        rememberKey: torrent ? "skip-cancel-torrent-confirm" : "skip-cancel-download-confirm",
+      },
+    );
+    if (sure) act("cancel_job", { id: job.id });
+  };
   controls.append(cancel);
-  card.append(main, controls);
-  return card;
+
+  card.replaceChildren(fileTile(job.filename), main, controls);
+  if (pane?.id === job.id) card.append(pane.el);
+
+  let said = "";
+  return (job) => {
+    // An unknown total means the server never told us; a moving
+    // indeterminate bar is honest where a percentage would be invented. But
+    // nothing is moving once it has failed, so nor is the bar.
+    const known = typeof job.total === "number" && job.total > 0;
+    const fraction = known ? Math.min(job.downloaded / job.total, 1) : 0;
+    size.textContent = known
+      ? `${bytes(job.downloaded)} / ${bytes(job.total)}`
+      : bytes(job.downloaded);
+    bar.className = known || failed ? "bar" : "bar indeterminate";
+    filled.style.width = `${(fraction * 100).toFixed(1)}%`;
+    pct.textContent = known ? `${Math.floor(fraction * 100)}%` : "";
+
+    const fresh = jobFacts(job);
+    const text = fresh.map((part) => part.textContent).join("|");
+    if (text !== said) {
+      said = text;
+      facts.replaceChildren(...fresh);
+    }
+  };
+}
+
+async function askForNewLink(job) {
+  // Not window.prompt: the webview draws that one itself, titled
+  // "tauri.localhost says", in the system's light colours -- the app
+  // looking for a moment like a web page that got loose.
+  const answer = await askFor(`A fresh address for ${job.filename}:`, {
+    value: job.url,
+    placeholder: "https://…",
+    confirm: "Use this address",
+    // Offered, not demanded. A link that merely timed out needs no new
+    // cookie, but a signed one usually expires together with the
+    // cookie that authorised it -- and replacing only the address then
+    // earns the same refusal a moment later.
+    extra: {
+      label: "Fresh cookies, if the old ones expired too",
+      placeholder: "name=value; name=value",
+    },
+  });
+  if (answer?.value) {
+    await act("refresh_link", { id: job.id, url: answer.value, cookies: answer.extra });
+  }
 }
 
 /** The caps a download or a queue can be held to, as Settings lists them. */
@@ -875,10 +1068,10 @@ const amountSteps = (current) =>
  * the two limiters, so a per-download cap above the global one buys nothing,
  * and this control cannot be used to escape a limit somebody else set.
  */
-function limitPicker(job) {
+function limitPicker(job, title) {
   const pick = document.createElement("select");
   pick.className = "job-queue job-limit";
-  pick.title = "Hold this one download to a speed. The app-wide limit still applies.";
+  pick.title = title;
 
   const current = job.speed_limit ?? 0;
   for (const step of amountSteps(current)) {
@@ -925,16 +1118,19 @@ function doneRow(job) {
   return row;
 }
 
-function renderJobs(jobs) {
-  // Not while a dropdown in the list is open. Each row is rebuilt from
-  // scratch, and replacing a `<select>` closes its popup -- which at two
-  // ticks a second means the only way to use one is to be faster than the
-  // engine. Everything else on the panel keeps moving; the real fix is to
-  // stop rebuilding rows that have not changed, and that is a larger change
-  // than one guard.
-  const open = document.activeElement;
-  if (open?.tagName === "SELECT" && $("jobs").contains(open)) return;
+/**
+ * The order downloads landed in, as far as this window has seen.
+ *
+ * The engine lists them in the order they were to be started, which says
+ * nothing about which finished last.
+ */
+const landedAt = new Map();
 
+/** What the finished strip was last built from, and which rows were in it. */
+let doneSignature = "";
+let doneIds = null;
+
+function renderJobs(jobs) {
   // A row waved away comes back if the same download fails again, and an id
   // the engine has stopped mentioning should not sit in here for the life of
   // the window. Both fall out of one pass: anything in the set that is not
@@ -952,29 +1148,611 @@ function renderJobs(jobs) {
   const live = ordered(
     jobs.filter((job) => working(job) && !dismissed.has(job.id)).filter(matchesFilter),
   );
-  const landed = jobs
-    .filter((job) => job.state === "completed" && !working(job))
-    .filter(matchesFilter);
+
+  if (dragging) {
+    // The rows are where the drag has put them. Their figures go on moving;
+    // which rows there are, and in what order, waits for the drop.
+    for (const job of live) if (cards.has(job.id)) cardFor(job);
+    return;
+  }
+
+  if (pane && !live.some((job) => job.id === pane.id)) closePane({ redraw: false });
+
+  arrange(live.map(cardFor));
+  for (const id of cards.keys()) {
+    if (!live.some((job) => job.id === id)) cards.delete(id);
+  }
 
   // With nothing running, the panel below already says to drop a file or
   // paste a URL, so saying it again here would be the same sentence twice.
   // A search that found nothing is the one case it cannot explain.
-  $("jobs").replaceChildren(
-    ...(live.length
-      ? live.map(jobCard)
-      : listFilter
-        ? [empty("Nothing running goes by that name.")]
-        : []),
-  );
+  $("jobs-none").hidden = live.length > 0 || !listFilter;
   $("active-count").textContent = live.length ? `(${live.length})` : "";
+  $("jobs").classList.toggle("can-drag", live.length > 1 && !listFilter);
 
-  // The last few that landed, where you were already looking. History keeps
-  // the whole record, so repeating all of it here would make two lists of
-  // one thing.
-  const recent = landed.slice(-RECENT_DONE).reverse();
+  renderLanded(jobs);
+}
+
+/**
+ * The last few that landed, where you were already looking.
+ *
+ * History keeps the whole record, so repeating all of it here would make two
+ * lists of one thing.
+ */
+function renderLanded(jobs) {
+  const all = jobs.filter((job) => job.state === "completed" && !working(job));
+  for (const job of all) if (!landedAt.has(job.id)) landedAt.set(job.id, landedAt.size);
+  const recent = all
+    .filter(matchesFilter)
+    .sort((a, b) => landedAt.get(b.id) - landedAt.get(a.id))
+    .slice(0, RECENT_DONE);
+
+  const signature = JSON.stringify(recent.map((job) => [job.id, job.filename, job.downloaded]));
+  if (signature === doneSignature) return;
+  doneSignature = signature;
+
   $("done-wrap").hidden = recent.length === 0;
   $("done-count").textContent = `(${recent.length})`;
   $("done-list").replaceChildren(...recent.map(doneRow));
+
+  // One that has just arrived is lit for a moment, so the eye can follow it
+  // from the list it left. Not on the first look, when everything is new.
+  if (doneIds && motion()) {
+    recent.forEach((job, index) => {
+      if (doneIds.has(job.id)) return;
+      $("done-list").children[index].animate(
+        [{ boxShadow: "inset 0 0 0 99px var(--accent-soft)" }, { boxShadow: "inset 0 0 0 99px transparent" }],
+        { duration: 1200, easing: "ease-out" },
+      );
+    });
+  }
+  doneIds = new Set(all.map((job) => job.id));
+}
+
+// --------------------------------------------------------- moving the rows
+
+/** Whether the list has been drawn once. The first drawing is not an event. */
+let listDrawn = false;
+
+/** Puts the rows in this order, moving only what is not already there. */
+function arrange(wanted) {
+  const box = $("jobs");
+  const before = [...box.children];
+  if (before.length === wanted.length && before.every((el, at) => el === wanted[at])) return;
+
+  const staying = new Set(wanted);
+  const move = () => {
+    for (const el of before) if (!staying.has(el)) el.remove();
+    wanted.forEach((el, at) => {
+      if (box.children[at] !== el) box.insertBefore(el, box.children[at] ?? null);
+    });
+  };
+  if (!motion() || !listDrawn) {
+    move();
+    listDrawn = true;
+    return;
+  }
+
+  for (const el of before) if (!staying.has(el)) fadeAway(el);
+  glide(before.filter((el) => staying.has(el)), move);
+  const known = new Set(before);
+  for (const el of wanted) {
+    if (known.has(el)) continue;
+    el.animate(
+      [{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }],
+      { duration: 200, easing: "ease-out" },
+    );
+  }
+}
+
+/**
+ * Makes a change, and slides each row from where it was to where it is.
+ *
+ * Measured before and after rather than worked out, so it does not matter
+ * what the change was -- and measured wherever a row happens to be, so one
+ * that is already sliding carries on from there.
+ */
+function glide(rows, change) {
+  const was = new Map(rows.map((el) => [el, el.getBoundingClientRect().top]));
+  change();
+  for (const [el, top] of was) {
+    const moved = top - el.getBoundingClientRect().top;
+    if (!moved) continue;
+    el.animate([{ transform: `translateY(${moved}px)` }, { transform: "none" }], {
+      duration: 180,
+      easing: "ease",
+    });
+  }
+}
+
+/** Leaves a picture of a row fading where it was, while the rest close up. */
+function fadeAway(el) {
+  const { top, left, width } = el.getBoundingClientRect();
+  const ghost = el.cloneNode(true);
+  ghost.classList.add("is-leaving");
+  ghost.inert = true;
+  Object.assign(ghost.style, { top: `${top}px`, left: `${left}px`, width: `${width}px` });
+  document.body.append(ghost);
+  ghost
+    .animate([{ opacity: 1 }, { opacity: 0 }], { duration: 180, easing: "ease-out", fill: "forwards" })
+    .finished.finally(() => ghost.remove());
+}
+
+// ------------------------------------------------------- dragging the rows
+
+/**
+ * Where in a list something dropped at `y` belongs.
+ *
+ * `middles` are the middles of the other rows, top to bottom, as they stood
+ * when the drag began. Never measured during it: they are moving out of the
+ * way, and asking a moving row where it is gives an answer that changes
+ * because it was asked.
+ */
+function insertionIndex(middles, y) {
+  return middles.filter((middle) => middle < y).length;
+}
+
+/** The list with one item taken out and put back at another place. */
+function reordered(list, from, to) {
+  const next = [...list];
+  next.splice(to, 0, ...next.splice(from, 1));
+  return next;
+}
+
+/** The drag in progress, or null. Set once a press has become one. */
+let dragging = null;
+
+/**
+ * Tells the engine the order on screen, and shows it straight away.
+ *
+ * All of it rather than the one that moved: the list may have been sorted by
+ * name until now, and what somebody was looking at when they let go is what
+ * they meant.
+ */
+async function commitOrder(ids) {
+  const mine = new Map(ids.map((id, at) => [id, at]));
+  pendingOrder = mine;
+  setListOrder("custom");
+  renderJobs(latest.jobs ?? []);
+  try {
+    await invoke("reorder_jobs", { order: ids });
+  } catch (error) {
+    toast(String(error), true);
+  }
+  // Unless another drag has finished in the meantime, whose order it is now.
+  if (pendingOrder !== mine) return;
+  await refresh();
+  if (pendingOrder === mine) pendingOrder = null;
+}
+
+const idOf = (el) => Number(el.dataset.id);
+
+// Pointer events rather than the browser's own drag and drop. That one
+// belongs to dropping links and files on the window: its handlers take any
+// drop anywhere and try to download it, and it draws a ghost of the row
+// that cannot be styled. Preventing the default press means it never starts.
+$("jobs").addEventListener("pointerdown", (press) => {
+  const row = press.target.closest(".job");
+  if (press.button !== 0 || !row || !$("jobs").classList.contains("can-drag")) return;
+  // Things in a row that are for something else, text to be copied included.
+  if (press.target.closest("button, select, input, a, .job-error, .job-note, .job-pane")) return;
+  press.preventDefault();
+
+  const scroller = $("jobs").closest("main");
+  const startScroll = scroller.scrollTop;
+  let pointer = press.clientY;
+  let frame = 0;
+
+  // How far the row has been carried, counting what scrolled past beneath.
+  const carried = () => pointer - press.clientY + (scroller.scrollTop - startScroll);
+
+  const lift = () => {
+    const rows = [...$("jobs").children];
+    const from = rows.indexOf(row);
+    const boxes = rows.map((el) => el.getBoundingClientRect());
+    const others = boxes.filter((_, at) => at !== from);
+    dragging = {
+      rows,
+      from,
+      to: from,
+      middle: boxes[from].top + boxes[from].height / 2,
+      middles: others.map((box) => box.top + box.height / 2),
+      // What the rest shift by: this row, and the gap that goes with it.
+      room: boxes[from].height + (parseFloat(getComputedStyle($("jobs")).rowGap) || 0),
+    };
+    row.classList.add("is-lifted");
+    $("jobs").classList.add("is-sorting");
+    $("jobs").classList.toggle("is-still", !motion());
+    follow();
+  };
+
+  const place = () => {
+    const { rows, from, middle, middles, room } = dragging;
+    row.style.transform = `translateY(${carried()}px)`;
+    dragging.to = insertionIndex(middles, middle + carried());
+    let at = 0;
+    for (const el of rows) {
+      if (el === row) continue;
+      // Rows between where it was and where it would go close up behind it
+      // and open in front of it. The gap is where it will land.
+      const shift = at >= dragging.to && at < from ? room : at < dragging.to && at >= from ? -room : 0;
+      el.style.transform = shift ? `translateY(${shift}px)` : "";
+      at += 1;
+    }
+  };
+
+  // Every frame rather than on each movement, so holding the row at the edge
+  // of the list goes on scrolling while the hand is still.
+  const follow = () => {
+    const { top, bottom } = scroller.getBoundingClientRect();
+    if (pointer < top + 48) scroller.scrollTop -= 9;
+    else if (pointer > bottom - 48) scroller.scrollTop += 9;
+    place();
+    frame = requestAnimationFrame(follow);
+  };
+
+  const onMove = (event) => {
+    pointer = event.clientY;
+    // A few pixels first, so that a click with an unsteady hand is a click.
+    if (!dragging && Math.abs(event.clientY - press.clientY) > 5) lift();
+  };
+  const stop = (keep) => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onCancel);
+    window.removeEventListener("keydown", onKey, true);
+    cancelAnimationFrame(frame);
+    if (!dragging) return;
+
+    const { rows, from, to } = dragging;
+    dragging = null;
+    const order = keep && to !== from ? reordered(rows, from, to) : rows;
+    const settle = () => {
+      $("jobs").classList.remove("is-sorting", "is-still");
+      row.classList.remove("is-lifted");
+      for (const el of rows) el.style.transform = "";
+      for (const el of order) $("jobs").append(el);
+    };
+    // From wherever each row is being shown now to where it belongs.
+    if (motion()) glide(rows, settle);
+    else settle();
+    if (order === rows) renderJobs(latest.jobs ?? []);
+    else commitOrder(order.map(idOf));
+  };
+  const onUp = () => stop(true);
+  const onCancel = () => stop(false);
+  const onKey = (event) => {
+    if (event.key !== "Escape" || !dragging) return;
+    event.preventDefault();
+    event.stopPropagation();
+    stop(false);
+  };
+
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", onCancel);
+  window.addEventListener("keydown", onKey, true);
+});
+
+// The same thing without a mouse: Alt and an arrow, from anything in the row.
+$("jobs").addEventListener("keydown", (event) => {
+  const row = event.target.closest(".job");
+  const by = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+  if (!event.altKey || !by || !row || !$("jobs").classList.contains("can-drag")) return;
+  event.preventDefault();
+  const rows = [...$("jobs").children];
+  const from = rows.indexOf(row);
+  const to = from + by;
+  if (to < 0 || to >= rows.length) return;
+  const held = event.target;
+  commitOrder(reordered(rows, from, to).map(idOf));
+  // Moving an element in the page takes the keyboard off it.
+  held.focus({ preventScroll: true });
+  row.scrollIntoView({ block: "nearest" });
+});
+
+// --------------------------------------------------------- inside a torrent
+
+/**
+ * The torrent whose details are open, or null. One at a time.
+ *
+ * Its figures are asked for only while it is open and in view: a torrent can
+ * hold thousands of files, every one with a number that moves.
+ */
+let pane = null;
+
+const PANE_EVERY = 1000;
+
+function openPane(id) {
+  if (pane) closePane({ redraw: false });
+  const el = document.createElement("div");
+  el.className = "job-pane";
+  pane = { id, el, tab: "files", data: null, rows: new Map(), search: "", sending: false, timer: 0 };
+  pane.timer = setInterval(() => {
+    if (!$("panel-active").hidden && !document.hidden) refreshPane();
+  }, PANE_EVERY);
+  renderJobs(latest.jobs ?? []);
+  drawPane();
+  refreshPane();
+}
+
+function closePane({ redraw = true } = {}) {
+  if (!pane) return;
+  clearInterval(pane.timer);
+  pane.el.remove();
+  pane = null;
+  if (redraw) renderJobs(latest.jobs ?? []);
+}
+
+async function refreshPane() {
+  const asked = pane;
+  if (!asked) return;
+  try {
+    const data = await invoke("torrent_details", { id: asked.id });
+    // Closed, or opened on another torrent, while the answer was coming.
+    if (pane !== asked) return;
+    pane.data = data;
+    pane.trouble = "";
+  } catch (error) {
+    if (pane !== asked) return;
+    pane.trouble = String(error);
+  }
+  drawPane();
+}
+
+const PANE_TABS = [
+  ["files", "Files"],
+  ["peers", "Peers"],
+  ["trackers", "Trackers"],
+];
+
+/** Draws the pane, keeping whatever is already there and still right. */
+function drawPane() {
+  const { el, data, tab } = pane;
+  if (!el.firstChild) {
+    const tabs = document.createElement("div");
+    tabs.className = "pane-tabs";
+    for (const [key, label] of PANE_TABS) {
+      const button = document.createElement("button");
+      button.className = "pane-tab";
+      button.dataset.tab = key;
+      button.textContent = label;
+      button.onclick = () => {
+        pane.tab = key;
+        drawPane();
+      };
+      tabs.append(button);
+    }
+    const summary = document.createElement("small");
+    summary.className = "pane-summary";
+    tabs.append(summary);
+    const body = document.createElement("div");
+    body.className = "pane-body";
+    el.append(tabs, body);
+  }
+  for (const button of el.querySelectorAll(".pane-tab")) {
+    button.setAttribute("aria-pressed", String(button.dataset.tab === tab));
+  }
+
+  // The answer to "why is this slow", which is what brings most people here.
+  const torrent = jobNow(pane.id)?.torrent;
+  const connected = (torrent?.seeders ?? 0) + (torrent?.leechers ?? 0);
+  el.querySelector(".pane-summary").textContent =
+    `${connected} connected of ${torrent?.known ?? 0} known` +
+    (torrent?.connecting ? `, trying ${torrent.connecting} more` : "");
+
+  const body = el.querySelector(".pane-body");
+  if (body.dataset.tab !== tab) {
+    body.dataset.tab = tab;
+    body.replaceChildren();
+    pane.rows.clear();
+  }
+  if (!data) {
+    body.replaceChildren(empty(pane.trouble || "Asking the torrent engine…"));
+    return;
+  }
+  if (tab === "files") drawFiles(body, data);
+  else if (tab === "peers") drawPeers(body, data);
+  else drawTrackers(body, data);
+}
+
+/** Kinds of file worth opening before all of it is here. */
+const PLAYABLE = new Set(["Video", "Audio"]);
+
+function drawFiles(body, data) {
+  const files = data.files.filter((file) => !file.padding);
+  if (!pane.rows.size) {
+    const list = document.createElement("div");
+    list.className = "pane-files";
+    for (const file of files) {
+      const row = paneFileRow(file, files.length > 1);
+      pane.rows.set(file.index, row);
+      list.append(row.el);
+    }
+    // Only once there are enough of them to get lost among.
+    if (files.length > 12) {
+      const search = document.createElement("input");
+      search.type = "search";
+      search.className = "pane-search";
+      search.placeholder = "Find a file…";
+      search.setAttribute("aria-label", "Find a file");
+      search.addEventListener("input", () => {
+        const wanted = search.value.trim().toLowerCase();
+        for (const file of files) {
+          pane.rows.get(file.index).el.hidden = !file.path.toLowerCase().includes(wanted);
+        }
+      });
+      body.replaceChildren(search, list);
+    } else {
+      body.replaceChildren(list);
+    }
+  }
+  for (const file of files) pane.rows.get(file.index)?.paint(file, data);
+}
+
+/** One file of a torrent: whether it is wanted, and how much of it is here. */
+function paneFileRow(file, choosable) {
+  const el = document.createElement("div");
+  el.className = "pane-file";
+
+  const label = document.createElement("label");
+  const tick = document.createElement("input");
+  tick.type = "checkbox";
+  // One file is not a choice.
+  tick.hidden = !choosable;
+  tick.addEventListener("change", () => sendChoice(tick));
+  const name = document.createElement("span");
+  name.className = "pane-name";
+  name.textContent = file.path;
+  label.append(tick, name);
+
+  const bar = document.createElement("div");
+  bar.className = "bar";
+  const filled = document.createElement("span");
+  bar.append(filled);
+  const size = document.createElement("span");
+  size.className = "pane-size";
+
+  const order = document.createElement("button");
+  order.className = "job-act";
+  order.onclick = () => {
+    const stop = order.getAttribute("aria-pressed") === "true";
+    paneAct("fetch_in_order", { id: pane.id, file: stop ? null : file.index });
+  };
+  const play = document.createElement("button");
+  play.className = "job-act";
+  play.textContent = "Open";
+  play.title = "Open what there is of it so far";
+  play.onclick = () =>
+    // A torrent writes its paths with forward slashes, and Explorer does not
+    // read them.
+    invoke("open_file", {
+      path: `${pane.data.folder}\\${file.path.replaceAll("/", "\\")}`,
+    }).catch((error) =>
+      toast(String(error), true),
+    );
+
+  // A column of its own whether or not it holds anything, so that the sizes
+  // stay one above another.
+  const acts = document.createElement("span");
+  acts.className = "pane-acts";
+  acts.append(play, order);
+  el.append(label, bar, size, acts);
+  const paint = (file, data) => {
+    const whole = file.length > 0 && file.downloaded >= file.length;
+    const ordered = data.in_order === file.index;
+    if (!pane.sending) tick.checked = file.chosen;
+    el.classList.toggle("is-left-out", !file.chosen);
+    filled.style.width = `${file.length ? Math.min((file.downloaded / file.length) * 100, 100) : 0}%`;
+    size.textContent = !data.files_measured
+      ? "checking…"
+      : whole
+        ? bytes(file.length)
+        : `${bytes(file.downloaded)} / ${bytes(file.length)}`;
+    order.hidden = whole || !file.chosen;
+    order.textContent = ordered ? "Any order" : "In order";
+    order.title = ordered
+      ? "Let the torrent pick the order again, which gets everything sooner"
+      : "Fetch this file from the beginning, so it can be opened before it is finished";
+    order.setAttribute("aria-pressed", String(ordered));
+    play.hidden = !(
+      data.folder &&
+      file.downloaded > 0 &&
+      (whole || ordered) &&
+      PLAYABLE.has(categoryOf(file.path).category)
+    );
+  };
+  return { el, tick, index: file.index, paint };
+}
+
+/** Sends the boxes as they are now ticked. */
+async function sendChoice(changed) {
+  const files = [...pane.rows.values()].filter((row) => row.tick.checked).map((row) => row.index);
+  if (!files.length) {
+    changed.checked = true;
+    toast("At least one file has to be fetched. Cancel stops the whole torrent.", true);
+    return;
+  }
+  // Until this is answered the engine's list is the old one, and painting
+  // from it would untick the box that has just been ticked.
+  const mine = pane;
+  mine.sending = true;
+  try {
+    await invoke("choose_torrent_files", { id: mine.id, files });
+  } catch (error) {
+    toast(String(error), true);
+  }
+  mine.sending = false;
+  if (pane === mine) refreshPane();
+}
+
+async function paneAct(command, args) {
+  const mine = pane;
+  try {
+    const data = await invoke(command, args);
+    if (pane !== mine) return;
+    pane.data = data;
+    drawPane();
+  } catch (error) {
+    toast(String(error), true);
+  }
+}
+
+function drawPeers(body, data) {
+  if (!data.peers.length) {
+    body.replaceChildren(empty("Nobody is connected right now."));
+    return;
+  }
+  const table = document.createElement("table");
+  table.className = "pane-peers";
+  const line = (kind, cells) => {
+    const row = document.createElement("tr");
+    for (const text of cells) {
+      const cell = document.createElement(kind);
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  };
+  const head = document.createElement("thead");
+  head.append(line("th", ["Address", "Program", "Over", "Got from it", "Given to it"]));
+  const rows = document.createElement("tbody");
+  // Biggest suppliers first, as the engine sends them. Past a hundred nobody
+  // is reading, and the rest have given next to nothing.
+  for (const peer of data.peers.slice(0, 100)) {
+    rows.append(
+      line("td", [
+        // A stranger arriving is worth marking: it is the only sign there is
+        // that the port can be reached from outside.
+        peer.incoming ? `${peer.address} (came to us)` : peer.address,
+        peer.client ?? "\u2014",
+        peer.transport ?? "\u2014",
+        bytes(peer.fetched),
+        bytes(peer.uploaded),
+      ]),
+    );
+  }
+  table.append(head, rows);
+  body.replaceChildren(table);
+}
+
+function drawTrackers(body, data) {
+  if (!data.trackers.length) {
+    body.replaceChildren(empty("It has no trackers. Peers are found through the DHT and each other."));
+    return;
+  }
+  const list = document.createElement("ul");
+  list.className = "pane-trackers";
+  for (const tracker of data.trackers) {
+    const item = document.createElement("li");
+    item.textContent = tracker;
+    list.append(item);
+  }
+  const note = document.createElement("p");
+  note.className = "note";
+  note.textContent =
+    "A torrent's trackers are fixed when it is added. Ones named in Settings are added to public torrents from then on.";
+  body.replaceChildren(list, note);
 }
 
 function showFolder() {
@@ -1013,6 +1791,7 @@ function renderSettings(settings, force = false) {
   $("seed-ratio").value = String(settings.seed_ratio_percent ?? 100);
   $("seed-minutes").value = String(settings.seed_minutes ?? 0);
   $("seed-upload-limit").value = String(settings.seed_upload_limit_bytes_per_sec ?? 0);
+  showSeedTargets();
   $("sort-into-folders").checked = settings.sort_into_folders ?? true;
   $("scan-downloads").checked = settings.scan_downloads ?? true;
   $("extract-zips").checked = settings.extract_zips ?? false;
@@ -1026,7 +1805,6 @@ function renderSettings(settings, force = false) {
   // One per line, because each element is one argument and a line is
   // the only separator that cannot appear inside one.
   $("hook-arguments").value = (settings.hook_arguments ?? []).join("\n");
-  // Don't reset speed-in-bits: it's UI-only state, not persisted
   $("start-with-windows").checked = settings.start_with_windows;
   $("resume-on-start").checked = settings.resume_on_start;
   $("post-action").value = settings.post_action;
@@ -1037,6 +1815,20 @@ function renderSettings(settings, force = false) {
   showProxyAddress();
   showFolder();
 }
+
+/**
+ * The seeding targets, only while there is seeding for them to govern.
+ *
+ * Greyed rather than hidden, so that what switching it on would involve can
+ * be read before switching it on.
+ */
+function showSeedTargets() {
+  for (const id of ["seed-ratio", "seed-minutes", "seed-upload-limit"]) {
+    $(id).disabled = !$("seed-after").checked;
+    $(id).closest(".row").classList.toggle("is-off", $(id).disabled);
+  }
+}
+$("seed-after").addEventListener("change", showSeedTargets);
 
 /**
  * Shows the port and the link only while the interface is switched on.
@@ -1202,13 +1994,15 @@ function drawGraph() {
   fill.lineTo(width, height);
   fill.closePath();
 
+  // From the stylesheet, so the line follows the theme and the accent.
+  const colour = getComputedStyle(canvas).color;
   const gradient = context.createLinearGradient(0, 0, 0, height);
-  gradient.addColorStop(0, "rgba(120, 190, 255, 0.35)");
-  gradient.addColorStop(1, "rgba(120, 190, 255, 0)");
+  gradient.addColorStop(0, `color-mix(in srgb, ${colour} 35%, transparent)`);
+  gradient.addColorStop(1, `color-mix(in srgb, ${colour} 0%, transparent)`);
   context.fillStyle = gradient;
   context.fill(fill);
 
-  context.strokeStyle = "#78beff";
+  context.strokeStyle = colour;
   context.lineWidth = 1.5;
   context.lineJoin = "round";
   context.stroke(line);
@@ -1766,7 +2560,6 @@ async function saveSettings(overrides = {}) {
     proxy_address: $("proxy-address").value.trim(),
     ...overrides,
   };
-  showSpeedInBits = $("speed-in-bits").getAttribute("aria-pressed") === "true";
   try {
     await invoke("save_settings", { settings });
     // Only once the engine has accepted it. A folder it refused must not
@@ -2766,7 +3559,7 @@ function showArchive(url, inside) {
  */
 const asked = new Set();
 
-/** The torrent the open picker belongs to, or null when none is open. */
+/** The open picker -- whose it is, and how to close it -- or null. */
 let picking = null;
 
 /** Everything in a torrent that is somebody's to choose. */
@@ -2777,9 +3570,16 @@ function updatePicker(jobs) {
   for (const id of [...asked]) {
     if (!waiting.some((job) => job.id === id)) asked.delete(id);
   }
+  if (picking) {
+    // The time ran out, or it was stopped from somewhere else. A question
+    // nobody is waiting on would only refuse the answer.
+    const still = waiting.find((job) => job.id === picking.id);
+    if (still) showTimeLeft(still);
+    else picking.close();
+  }
   // One at a time. Two of these stacked would mean the second was answered
   // by somebody who believed they were still looking at the first.
-  if (picking !== null) return;
+  if (picking) return;
   const next = waiting.find((job) => !asked.has(job.id));
   if (next) {
     asked.add(next.id);
@@ -2787,29 +3587,146 @@ function updatePicker(jobs) {
   }
 }
 
+function showTimeLeft(job) {
+  const left = job.torrent?.choose_within_secs;
+  $("pick-left").textContent =
+    typeof left === "number"
+      ? `Nothing is fetched until this is answered. It gives up in ${duration(left)}, and starting the download again asks again.`
+      : "Nothing is fetched until this is answered.";
+}
+
+/** A torrent's path taken apart: the folder, and the file in it. */
+function splitPath(path) {
+  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  return cut < 0 ? ["", path] : [path.slice(0, cut), path.slice(cut + 1)];
+}
+
 /**
  * Asks which files of a torrent to fetch, and tells the engine.
  *
- * Everything starts ticked: that is what the engine did before it learned to
- * ask, so somebody who wants the lot is still one button from it, and the
- * untickers are the ones with a reason to be here.
+ * Starts from what the link suggested, or from everything, which is what the
+ * engine did before it learned to ask: somebody who wants the lot is still
+ * one button from it.
  */
 function showPicker(job) {
+  if (picking) picking.close();
   const files = offerable(job);
-  const chosen = new Set(files.map((file) => file.index));
-  picking = job.id;
+  const chosen = new Set(files.filter((file) => file.chosen).map((file) => file.index));
 
   const list = $("pick-list");
   const every = $("pick-every");
+  const search = $("pick-search");
+  const sort = $("pick-sort");
   const ok = $("pick-ok");
   const cancel = $("pick-cancel");
-  const ticks = [];
+
+  // Built once and moved about after that, so that sorting or searching a
+  // torrent of thousands does not make thousands of rows again.
+  const rows = files.map((file) => {
+    const [folder, name] = splitPath(file.path);
+    const el = document.createElement("label");
+    el.className = "link-row";
+    const tick = document.createElement("input");
+    tick.type = "checkbox";
+    tick.checked = chosen.has(file.index);
+    tick.addEventListener("change", () => {
+      if (tick.checked) chosen.add(file.index);
+      else chosen.delete(file.index);
+      paint();
+    });
+    const what = document.createElement("span");
+    what.className = "link-what";
+    const text = document.createElement("span");
+    text.className = "link-text";
+    text.textContent = name;
+    what.append(text);
+    const size = document.createElement("small");
+    size.className = "link-kind";
+    size.textContent = bytes(file.length);
+    el.append(tick, what, size);
+    return { file, folder, name, el, tick };
+  });
+
+  // A heading for each folder, which is what tells two files called 01.mkv
+  // apart, and a box to take or leave the whole of it.
+  const folders = new Map();
+  for (const row of rows) {
+    if (!folders.has(row.folder)) folders.set(row.folder, { rows: [], open: true });
+    folders.get(row.folder).rows.push(row);
+  }
+  const grouped = folders.size > 1 || !folders.has("");
+  for (const [folder, group] of folders) {
+    const el = document.createElement("div");
+    el.className = "pick-folder";
+    const tick = document.createElement("input");
+    tick.type = "checkbox";
+    tick.setAttribute("aria-label", `Everything in ${folder || "the top folder"}`);
+    tick.addEventListener("change", () => setAll(group.rows.filter(shown), tick.checked));
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "pick-fold";
+    toggle.addEventListener("click", () => {
+      group.open = !group.open;
+      arrangeRows();
+    });
+    const count = document.createElement("small");
+    count.className = "link-kind";
+    el.append(tick, toggle, count);
+    Object.assign(group, { el, tick, toggle, count, name: folder || "Top folder" });
+    // A long torrent opens as a list of its folders, which is one that can
+    // be read.
+    group.open = files.length <= 100 || folders.size === 1;
+  }
+
+  const shown = (row) => row.file.path.toLowerCase().includes(search.value.trim().toLowerCase());
+  const setAll = (some, on) => {
+    for (const row of some) {
+      row.tick.checked = on;
+      if (on) chosen.add(row.file.index);
+      else chosen.delete(row.file.index);
+    }
+    paint();
+  };
+
+  const arrangeRows = () => {
+    const by = {
+      torrent: (a, b) => a.file.index - b.file.index,
+      name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }),
+      size: (a, b) => b.file.length - a.file.length,
+    }[sort.value];
+    const out = [];
+    for (const group of folders.values()) {
+      const seen = group.rows.filter(shown).sort(by);
+      if (!seen.length) continue;
+      if (grouped) out.push(group.el);
+      // A search looks inside folders that are closed: finding something
+      // and then hiding it would be no answer.
+      const open = !grouped || group.open || search.value.trim() !== "";
+      group.toggle.textContent = `${open ? "\u25be" : "\u25b8"} ${group.name}`;
+      group.toggle.setAttribute("aria-expanded", String(open));
+      if (open) out.push(...seen.map((row) => row.el));
+    }
+    list.replaceChildren(...(out.length ? out : [empty("No file goes by that name.")]));
+    paint();
+  };
+
+  /** Ticked, empty, or in between. */
+  const paintTick = (tick, some) => {
+    const on = some.filter((row) => chosen.has(row.file.index)).length;
+    tick.checked = some.length > 0 && on === some.length;
+    tick.indeterminate = on > 0 && on < some.length;
+  };
 
   const paint = () => {
     const picked = files.filter((file) => chosen.has(file.index));
     const size = picked.reduce((sum, file) => sum + file.length, 0);
     $("pick-total").textContent = `${picked.length} of ${files.length} — ${bytes(size)}`;
-    every.checked = picked.length === files.length;
+    paintTick(every, rows.filter(shown));
+    for (const group of folders.values()) {
+      paintTick(group.tick, group.rows.filter(shown));
+      const total = group.rows.reduce((sum, row) => sum + row.file.length, 0);
+      group.count.textContent = `${group.rows.length} files, ${bytes(total)}`;
+    }
     // Nothing ticked is not a choice the engine accepts, so the button that
     // would send it says so by being unavailable rather than by refusing.
     ok.disabled = picked.length === 0;
@@ -2817,78 +3734,51 @@ function showPicker(job) {
       picked.length === files.length ? "Fetch all of them" : `Fetch ${picked.length}`;
   };
 
-  list.replaceChildren(
-    ...files.map((file) => {
-      const row = document.createElement("label");
-      row.className = "link-row";
-
-      const tick = document.createElement("input");
-      tick.type = "checkbox";
-      tick.checked = true;
-      tick.addEventListener("change", () => {
-        if (tick.checked) chosen.add(file.index);
-        else chosen.delete(file.index);
-        paint();
-      });
-      ticks.push(tick);
-
-      const what = document.createElement("span");
-      what.className = "link-what";
-      const text = document.createElement("span");
-      text.className = "link-text";
-      // The path as the torrent spells it, folders and all: two files called
-      // `01.mkv` in different folders are told apart by nothing else.
-      text.textContent = file.path;
-      what.append(text);
-
-      const size = document.createElement("small");
-      size.className = "link-kind";
-      size.textContent = bytes(file.length);
-
-      row.append(tick, what, size);
-      return row;
-    }),
-  );
-
   $("pick-message").textContent = `${job.filename} holds ${files.length} files.`;
-  paint();
+  search.value = "";
+  sort.value = "torrent";
+  // Not worth the room for a handful.
+  search.closest(".links-head").hidden = files.length < 8;
+  showTimeLeft(job);
+  arrangeRows();
 
   const overlay = $("pick-modal");
-  const finish = () => {
+  const before = document.activeElement;
+  const listeners = new AbortController();
+  const close = () => {
     picking = null;
+    listeners.abort();
     overlay.hidden = true;
-    every.removeEventListener("change", onEvery);
-    ok.removeEventListener("click", onOk);
-    cancel.removeEventListener("click", onCancel);
-    overlay.removeEventListener("keydown", onKey);
+    document.querySelector(".shell").inert = false;
+    before?.focus?.({ preventScroll: true });
   };
-  const onEvery = () => {
-    for (const tick of ticks) tick.checked = every.checked;
-    chosen.clear();
-    if (every.checked) for (const file of files) chosen.add(file.index);
-    paint();
-  };
-  const onOk = () => {
+  picking = { id: job.id, close };
+
+  const on = (target, event, handler) =>
+    target.addEventListener(event, handler, { signal: listeners.signal });
+  on(every, "change", () => setAll(rows.filter(shown), every.checked));
+  on(search, "input", arrangeRows);
+  on(sort, "change", arrangeRows);
+  on(ok, "click", () => {
     // Sorted and by the torrent's own index, which is what the engine
     // validates against -- padding keeps its number, so a count of the rows
     // shown here would name different files than the ones ticked.
     const answer = [...chosen].sort((a, b) => a - b);
-    finish();
+    close();
     act("choose_torrent_files", { id: job.id, files: answer });
-  };
+  });
   // Closing answers nothing, deliberately: the engine is holding the
   // download on this question and inventing an answer to tidy the screen up
   // is how somebody ends up with a hundred gigabytes they were about to
   // untick. The card keeps the way back in.
-  const onCancel = () => finish();
-  const onKey = (event) => {
-    if (event.key === "Escape") onCancel();
-  };
+  on(cancel, "click", close);
+  on(overlay, "keydown", (event) => {
+    if (event.key === "Escape") close();
+  });
 
-  every.addEventListener("change", onEvery);
-  ok.addEventListener("click", onOk);
-  cancel.addEventListener("click", onCancel);
-  overlay.addEventListener("keydown", onKey);
+  // Everything behind it is out of reach while it is up, for the keyboard
+  // and a screen reader as much as for the mouse.
+  document.querySelector(".shell").inert = true;
   overlay.hidden = false;
   ok.focus();
 }
@@ -3029,7 +3919,8 @@ async function keepLogin(url, advanced) {
 $("add").addEventListener("submit", async (event) => {
   event.preventDefault();
   const field = $("url");
-  const url = field.value.trim();
+  // Without the quotes Explorer's "Copy as path" puts round a file's name.
+  const url = field.value.trim().replace(/^"(.*)"$/, "$1");
   if (!url) return;
   const box = $("mirrors");
   const mirrors = box.value
@@ -3122,8 +4013,9 @@ $("search").addEventListener("input", (event) => {
   renderJobs(latest.jobs ?? []);
 });
 
+$("sort").value = listOrder;
 $("sort").addEventListener("change", (event) => {
-  listOrder = event.target.value;
+  setListOrder(event.target.value);
   renderJobs(latest.jobs ?? []);
 });
 
@@ -3292,13 +4184,144 @@ $("choose-folder").addEventListener("click", async () => {
 
 $("reset-folder").addEventListener("click", () => saveSettings({ download_dir: "" }));
 
-$("speed-in-bits").addEventListener("click", () => {
-  const btn = $("speed-in-bits");
-  const isPressed = btn.getAttribute("aria-pressed") === "true";
-  btn.setAttribute("aria-pressed", !isPressed);
-  btn.querySelector(".toggle-label").textContent = isPressed ? "MB/s" : "Mbps";
-  showSpeedInBits = !isPressed;
-  saveSettings();
+// ---------------------------------------------------------------------------
+// Appearance
+// ---------------------------------------------------------------------------
+
+// Each control and the part of `look` it sets. These are this window's own
+// and never reach the engine, so they are not in `saveSettings`: see look.js.
+const LOOKS = {
+  "look-theme": "theme",
+  "look-accent": "accent",
+  "look-density": "density",
+  "look-speed": "speed",
+  "look-sweep": "sweep",
+};
+
+function changeLook(change) {
+  look = { ...look, ...change };
+  window.appearance.save(look);
+  lookChanged();
+}
+
+/** Redraws what the stylesheet cannot reach by itself. */
+function lookChanged() {
+  invoke("set_window_theme", { theme: look.theme }).catch(() => {
+    // The title bar keeps the colour it had. The window is otherwise right.
+  });
+  showSpeed(speedAimed, { jump: true });
+  drawGraph();
+  renderJobs(latest.jobs ?? []);
+}
+
+for (const [id, part] of Object.entries(LOOKS)) {
+  $(id).value = look[part];
+  $(id).addEventListener("change", () => changeLook({ [part]: $(id).value }));
+}
+$("look-motion").checked = look.motion;
+$("look-motion").addEventListener("change", () => changeLook({ motion: $("look-motion").checked }));
+window.addEventListener("look", lookChanged);
+
+// Mica is part of how the window itself is made, so it is the app that
+// remembers it, and what is showing now is what it was when this one opened.
+(async () => {
+  const mica = await invoke("window_mica").catch(() => false);
+  $("look-mica").checked = Boolean(mica);
+  document.documentElement.dataset.mica = mica ? "on" : "off";
+})();
+$("look-mica").addEventListener("change", async () => {
+  try {
+    await invoke("set_window_mica", { on: $("look-mica").checked });
+    toast("That takes effect the next time DivinePulse is started.");
+  } catch (error) {
+    toast(String(error), true);
+  }
+});
+
+// ------------------------------------------------------------ the big number
+
+/** The speed on screen, and the one it is on its way to. */
+let speedShown = 0;
+let speedAimed = 0;
+let speedFrame = 0;
+
+/**
+ * Moves the headline speed to a new figure.
+ *
+ * Over most of the half second until the next one, so it runs rather than
+ * jumps. What it ends on is always what the engine measured.
+ */
+function showSpeed(speed, { jump = false } = {}) {
+  const from = speedShown;
+  speedAimed = speed;
+  cancelAnimationFrame(speedFrame);
+  const write = (value) => {
+    speedShown = value;
+    $("speed-now").textContent = rate(value);
+  };
+  if (jump || !motion() || document.hidden || from === speed) return write(speed);
+
+  const began = performance.now();
+  const step = (time) => {
+    const done = Math.min((time - began) / 400, 1);
+    write(done === 1 ? speed : from + (speed - from) * (1 - (1 - done) ** 3));
+    if (done < 1) speedFrame = requestAnimationFrame(step);
+  };
+  speedFrame = requestAnimationFrame(step);
+}
+
+// ------------------------------------------------------------- the help text
+
+// One bubble for every setting's explanation, in place of the browser's own
+// tooltip: that one is a single slow grey line however long the text, and it
+// never appears at all for somebody using the keyboard.
+const help = $("help");
+let helpTimer = 0;
+let helpFor = null;
+
+function showHelp(row) {
+  clearTimeout(helpTimer);
+  helpFor = row;
+  help.textContent = row.dataset.help;
+  help.hidden = false;
+
+  // Under the row, or above it where there is no room, and never off the
+  // side of the window.
+  const at = row.getBoundingClientRect();
+  const { offsetWidth: width, offsetHeight: height } = help;
+  const above = at.bottom + height + 14 > window.innerHeight && at.top > height + 14;
+  help.classList.toggle("is-above", above);
+  help.style.top = `${above ? at.top - height - 8 : at.bottom + 8}px`;
+  help.style.left = `${Math.max(12, Math.min(at.left + 14, window.innerWidth - width - 12))}px`;
+  row.querySelector("input, select, textarea, button")?.setAttribute("aria-describedby", "help");
+}
+
+function hideHelp() {
+  clearTimeout(helpTimer);
+  if (!helpFor) return;
+  helpFor.querySelector('[aria-describedby="help"]')?.removeAttribute("aria-describedby");
+  helpFor = null;
+  help.hidden = true;
+}
+
+document.addEventListener("pointerover", (event) => {
+  const row = event.target.closest?.("[data-help]");
+  if (row === helpFor) return;
+  hideHelp();
+  // A moment first, so that crossing the panel does not set off every row.
+  if (row) helpTimer = setTimeout(() => showHelp(row), 250);
+});
+document.addEventListener("focusin", (event) => {
+  const row = event.target.closest?.("[data-help]");
+  // Only from the keyboard: a click already has a mouse resting on the row.
+  if (row && event.target.matches(":focus-visible")) showHelp(row);
+  else hideHelp();
+});
+document.addEventListener("focusout", hideHelp);
+document.addEventListener("pointerdown", hideHelp);
+document.addEventListener("scroll", hideHelp, true);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") hideHelp();
 });
 
 // ---------------------------------------------------------------------------
@@ -3497,31 +4520,34 @@ async function verifyDownload(job) {
  * show a number that disagrees with what actually happens.
  */
 /**
- * Says whether peers can actually reach this PC, and on which port.
+ * Says which port torrents are listening on, and whether that is known to
+ * work.
  *
- * The one row in Settings that reports rather than asks, and it has to be
- * there: every way of opening a port can fail quietly. The port may be
- * taken, the bind may be refused, and UPnP is routinely answered by a
- * router that says yes and forwards nothing. A port setting that simply
- * echoed the number somebody typed would look identical in all four cases.
+ * Two answers, kept apart. The first is a fact about this PC: the port that
+ * was opened, which is not always the one asked for. The second depends on
+ * the router, which nothing here can ask, so it is only ever said once a
+ * peer from outside has actually dialled in. Its absence is not bad news --
+ * a quiet torrent gives nobody a reason to call.
  *
- * Nothing listening is only news once the engine has had a reason to start
- * -- it is not built until the first torrent, deliberately, so that a
- * machine nobody torrents with never joins a swarm. Until then the honest
- * answer is that the question has not been asked yet, which is why this
- * reads the job list rather than the port alone.
+ * Nothing listening is only worth colouring once there is a torrent, because
+ * the engine deliberately does not start until the first one.
  */
-function renderListening(port, jobs) {
+function renderListening(snapshot) {
   const where = $("torrent-listening");
+  const port = snapshot.torrent_port ?? null;
   if (port) {
-    where.textContent = `port ${port}`;
+    const asked = snapshot.settings?.torrent_port;
+    const said = [`port ${port}`];
+    if (asked && asked !== port) said.push(`${asked} was already in use`);
+    if (snapshot.torrent_reached) said.push("peers are getting through");
+    where.textContent = said.join(" \u2014 ");
     where.classList.remove("is-bad");
     return;
   }
 
-  // A torrent that has started is a torrent that built the session, so a
-  // missing port now is a real failure rather than a question not yet put.
-  const torrenting = jobs.some((job) => job.torrent || isTorrent(job.url));
+  const torrenting = (snapshot.jobs ?? []).some(
+    (job) => job.state === "running" && job.torrent?.file_count,
+  );
   where.textContent = torrenting ? "nothing is listening" : "not started yet";
   where.classList.toggle("is-bad", torrenting);
 }
