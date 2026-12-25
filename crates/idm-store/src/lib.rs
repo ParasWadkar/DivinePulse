@@ -112,7 +112,57 @@ impl Store {
 
         let store = Self { connection: Mutex::new(connection) };
         schema::migrate(&store.conn())?;
+        // After migrating, so a database from a newer build has already been
+        // refused and is never written to here.
+        store.rebuild_stale_indexes();
         Ok(store)
+    }
+
+    /// Rebuilds the indexes if they no longer agree with the tables.
+    ///
+    /// SQLite answers a query from an index without looking back at the row,
+    /// so an index left behind does not raise an error -- it gives wrong
+    /// answers. Seen for real: every row of a history was intact, but the
+    /// index on `state` still had finished downloads under `paused`, so each
+    /// start put them back in the list as work to do, and one that had been
+    /// `running` could never be found to be marked otherwise. It takes two
+    /// processes writing the file without sharing its log, which SQLite cannot
+    /// prevent and this app cannot rule out.
+    ///
+    /// `integrity_check` rather than the cheaper `quick_check`, because the
+    /// one thing the quick one leaves out is comparing indexes with tables.
+    /// The database is a few hundred kilobytes, so it costs milliseconds.
+    ///
+    /// Never fails the open. A rebuild only rewrites what is derived from the
+    /// rows, and if it cannot be done the database is no worse than it was;
+    /// refusing it would cost the user their whole history over a list in the
+    /// wrong order.
+    fn rebuild_stale_indexes(&self) {
+        let conn = self.conn();
+        let problems = |conn: &Connection| -> rusqlite::Result<Vec<String>> {
+            conn.prepare("PRAGMA integrity_check")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter(|line| !matches!(line, Ok(line) if line == "ok"))
+                .collect()
+        };
+
+        let found = match problems(&conn) {
+            Ok(found) if found.is_empty() => return,
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "could not check the database");
+                return;
+            }
+        };
+        tracing::warn!(problems = found.len(), first = %found[0], "rebuilding database indexes");
+
+        match conn.execute_batch("REINDEX").and_then(|()| problems(&conn)) {
+            Ok(left) if left.is_empty() => tracing::info!("database indexes rebuilt"),
+            Ok(left) => {
+                tracing::warn!(problems = left.len(), first = %left[0], "the database is still damaged");
+            }
+            Err(error) => tracing::warn!(%error, "could not rebuild the database indexes"),
+        }
     }
 
     /// Folds the write-ahead log back into the database file.
@@ -230,6 +280,72 @@ mod tests {
         if log.exists() {
             assert_eq!(std::fs::metadata(&log).unwrap().len(), 0, "the log should be truncated");
         }
+    }
+
+    /// Runs `change` while SQLite has forgotten the index on `state`, then
+    /// gives the index back as it was: exactly the damage two processes with
+    /// separate logs leave, where the rows moved on and the index did not.
+    fn behind_the_index(store: &Store, change: &str) {
+        let conn = store.conn();
+        let (root, sql): (i64, String) = conn
+            .query_row(
+                "SELECT rootpage, sql FROM sqlite_schema WHERE name = 'jobs_by_state'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             DELETE FROM sqlite_schema WHERE name = 'jobs_by_state';
+             PRAGMA writable_schema = RESET;",
+        )
+        .unwrap();
+        conn.execute_batch(change).unwrap();
+        conn.execute_batch("PRAGMA writable_schema = ON;").unwrap();
+        conn.execute(
+            "INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql)
+             VALUES ('index', 'jobs_by_state', 'jobs', ?1, ?2)",
+            rusqlite::params![root, sql],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA writable_schema = RESET;").unwrap();
+    }
+
+    #[test]
+    fn a_finished_download_does_not_come_back_because_an_index_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            for name in ["finished.bin", "interrupted.bin"] {
+                store
+                    .add_job(&NewJob {
+                        url: format!("https://example.invalid/{name}"),
+                        filename: name.into(),
+                        output_dir: "D:/downloads".into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            behind_the_index(
+                &store,
+                "UPDATE jobs SET state = 'completed' WHERE filename = 'finished.bin';
+                 UPDATE jobs SET state = 'running' WHERE filename = 'interrupted.bin';",
+            );
+            // The damage has to be real, or the assertions below would pass
+            // against a database that was never wrong.
+            assert_eq!(store.unfinished_jobs().unwrap().len(), 2);
+            assert_eq!(store.mark_interrupted_as_paused().unwrap(), 0);
+        }
+
+        let store = Store::open(&path).unwrap();
+        // The other half of the same fault: a job stuck on `running`,
+        // because the update that should move it on looked it up by state.
+        assert_eq!(store.mark_interrupted_as_paused().unwrap(), 1);
+        let unfinished = store.unfinished_jobs().unwrap();
+        assert_eq!(unfinished.len(), 1);
+        assert_eq!(unfinished[0].filename, "interrupted.bin");
+        assert_eq!(store.history(10).unwrap().len(), 2, "no row should be lost to the repair");
     }
 
     #[test]

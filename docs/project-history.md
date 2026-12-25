@@ -52,7 +52,7 @@ Roughly 190 commits over nine working days, spread across two months.
 | **Oct 31 – Nov 16** | 0.2.x: queues, schedule, history, the browser-integration card, post-download actions. 0.2.1 installed and verified. |
 | **Nov 20–27** | 0.2.2 fixes (drag-and-drop, the activity graph, the update check) and 0.3.x: torrent file picker, seeding, per-download and per-queue limits, Advanced login fields. |
 | **Dec 10** | 0.4.0 — the torrent connectivity work. |
-| **Dec 25** | 0.6.0 — what a torrent is doing and control over it (planned as 0.5.0), an order set by hand, and Appearance. |
+| **Dec 25** | 0.6.0 — what a torrent is doing and control over it (planned as 0.5.0), an order set by hand, and Appearance. 0.6.1 the same day — a database whose indexes have fallen behind is repaired when it is opened. |
 
 Releases are in the log: `a7fb2a8` 0.3.0, `add2ca8` 0.3.2, `e141856` 0.4.0.
 There was never a 0.5.0: its work and 0.6.0's touched the same list, so they
@@ -180,7 +180,18 @@ broken, check whether the same command works from a normal PowerShell window.
 messaging host not found"* for roughly two hours and a dozen rounds. The
 registration was being written into the redirected hive, where Chrome never looks.
 Running `register-browser.ps1` **from a normal PowerShell window** fixed it
-immediately. Debugging that left five junk registrations behind
+immediately. It applies to installing as well: an installer started from inside
+Claude puts the app in the redirected folder and registers the connector where no
+browser looks, so the copy that runs is one the browsers cannot find. Run the
+installer from a normal window too.
+
+**It can damage the database.** A copy of the app started from inside Claude and
+one started from Windows open the same `state.sqlite3` with two different logs
+beside it. That is the likeliest way one machine ended up with every row intact
+and two indexes out of date, which brought finished downloads back into the list
+at each start. 0.6.1 repairs that on opening, but do not start the app from here.
+
+Debugging the registration left five junk registrations behind
 (`com.divine.idm8`, `com.divine.x`, `com.example.divine`, `com.paras.downloader`,
 `com.paras.idm`); they were removed, but check for strays if it misbehaves again.
 
@@ -229,7 +240,7 @@ Live questions, not finished work. None has been withdrawn.
   parallelise — and the diagnostic questions were never answered. 1.1 MB/s is about
   9 Mbps, so the gap is real and unexplained. The benchmark harness built later
   (`tests/bench/`) can shape a server deliberately and would settle it.
-- **0.6.0 is not published.** The newest release on GitHub is `v0.4.0`, with its
+- **0.6.0 and 0.6.1 are not published.** The newest release on GitHub is `v0.4.0`, with its
   installer, and it carries the faults described under *What 0.4.0 got
   wrong*. Releasing is a decision, not a gap to close quietly.
 - **Whether 0.4.0 made real torrents faster was never measured.** The plan asked
