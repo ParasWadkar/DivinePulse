@@ -368,7 +368,26 @@ async function handOver(item) {
 // Listeners, registered at the top level so they survive a worker restart
 // ---------------------------------------------------------------------------
 
-api.downloads.onCreated.addListener(async (item) => {
+/** Decides about one download, and says whether DivinePulse now has it. */
+async function decide(item) {
+  return (await shouldTakeOver(item, await getSettings())) && (await handOver(item));
+}
+
+// Chromium asks extensions what to call a file, and until they have answered
+// it neither finishes the download nor asks anybody where to put it. That is
+// the moment to decide. Going by `onCreated`, the browser's own "wants to
+// save" box came up beside the download DivinePulse had already taken, and it
+// comes up for everybody in Brave, where asking is the default.
+api.downloads.onDeterminingFilename?.addListener((item, suggest) => {
+  decide(item)
+    .catch((error) => console.warn("DivinePulse: could not decide", item.id, error))
+    // Always answered, taken or not: a browser left waiting never finishes.
+    .finally(() => suggest());
+  return true; // the answer comes later
+});
+
+/** The same for Firefox, which has no such question to answer. */
+async function decideWhilePaused(item) {
   // Pause before doing anything else, including reading settings.
   //
   // Handing over means asking the engine and only cancelling the browser's
@@ -395,10 +414,7 @@ api.downloads.onCreated.addListener(async (item) => {
 
   let taken = false;
   try {
-    const settings = await getSettings();
-    if (await shouldTakeOver(item, settings)) {
-      taken = await handOver(item);
-    }
+    taken = await decide(item);
   } finally {
     // Anything we paused and did not take must be let go again, including
     // when the decision threw. A download left paused by a failure here
@@ -422,7 +438,11 @@ api.downloads.onCreated.addListener(async (item) => {
       await withPausedIds((ids) => ids.delete(item.id));
     }
   }
-});
+}
+
+if (!api.downloads.onDeterminingFilename) {
+  api.downloads.onCreated.addListener(decideWhilePaused);
+}
 
 api.runtime.onInstalled.addListener(() => {
   greet();

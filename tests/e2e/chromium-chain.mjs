@@ -245,6 +245,15 @@ async function main() {
       console.log(said.join(""), filesIn(downloads), filesIn(browserDownloads));
     };
 
+    // Pausing is what has to be done when it is too late to be first. By then
+    // the browser is already asking where to save the file, in a box that
+    // stays up beside the download DivinePulse has taken. No window here to
+    // see that box in, so this looks for the pause.
+    const watch = await devtools.open(popup);
+    await sleep(500);
+    await watch(`{ window.pauses = 0; chrome.downloads.onChanged.addListener((change) => {
+                     if (change.paused?.current) window.pauses += 1; }); }`);
+
     await click(`/honest?size=${SIZE}`);
     const taken = await until(() =>
       filesIn(downloads).find((path) => !/\.idm/.test(path) && statSync(path).size === SIZE),
@@ -255,11 +264,15 @@ async function main() {
     const kept = filesIn(browserDownloads);
     check("and the browser does not keep a second copy", kept.length === 0, kept.join(", "));
 
+    check("it is decided before the browser asks where to save it", (await watch("pauses")) === 0);
+
     // Under the size the popup is set to: the browser keeps it, and it must
     // not be left paused by having been considered.
     await click("/honest?size=300000");
     const small = await until(() =>
-      filesIn(browserDownloads).find((path) => statSync(path).size === 300000),
+      // Under its own name: it is all there as a .tmp while the browser is
+      // still waiting to be told where it goes.
+      filesIn(browserDownloads).find((path) => !/\.(tmp|crdownload)$/.test(path) && statSync(path).size === 300000),
     );
     check("a small one is left to the browser, which finishes it", Boolean(small));
     if (!small) await explain();
