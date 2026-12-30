@@ -278,6 +278,16 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
+/// What [`Engine::restore_interrupted`] brought back.
+#[derive(Debug, Default)]
+pub struct Restored {
+    /// Every download now on the list that was there before, so that whoever
+    /// announces new ones can tell these are not.
+    pub ids: Vec<JobId>,
+    /// How many of them are still to be finished; the rest had failed.
+    pub unfinished: usize,
+}
+
 impl Engine {
     /// Opens the store and starts the engine, its background tasks included.
     ///
@@ -299,7 +309,7 @@ impl Engine {
             // Anything still marked running belongs to an engine that is no
             // longer there. Left alone it would show the user a download
             // that looks live and will never move again.
-            if let Err(error) = store.mark_interrupted_as_paused() {
+            if let Err(error) = store.requeue_interrupted() {
                 tracing::warn!(%error, "could not tidy interrupted downloads");
             }
         }
@@ -447,12 +457,16 @@ impl Engine {
 
         // A suggested name goes through the same sanitiser as a
         // Content-Disposition header, because both are untrusted input.
-        let name = request
-            .filename
-            .as_deref()
-            .and_then(sanitise_filename)
-            .unwrap_or_else(|| name_from_url(&request.url));
-        Ok(name)
+        let given = request.filename.as_deref().and_then(sanitise_filename);
+
+        // A stream is named for the video and not for its playlist. The name
+        // is what is reserved, sorted by, scanned and opened afterwards, and
+        // no file called `master.m3u8` is ever written: they all looked for
+        // something that was not there.
+        if manifest {
+            return Ok(idm_net::stream::output_name(&request.url, given.as_deref()));
+        }
+        Ok(given.unwrap_or_else(|| name_from_url(&request.url)))
     }
 
     /// Queues a request, expanding a `[1-100]` range into one job each.
@@ -1095,9 +1109,12 @@ impl Engine {
     ///
     /// The bytes and the journal beside them already survive a crash; this
     /// is only the decision to act on that. Anything that was running when
-    /// the engine stopped has been marked paused by the store, so what is
-    /// restored here is a list of jobs the user can see and resume, with
+    /// the engine stopped has been put back in the queue by the store, so what
+    /// is restored here is a list of jobs the user can see and resume, with
     /// their progress intact.
+    ///
+    /// One the user paused comes back paused, whatever the setting says. The
+    /// setting is about what was interrupted, and that one was not.
     ///
     /// A download that was authorised by browser cookies is restored but
     /// never started automatically. The cookies were deliberately not kept,
@@ -1108,23 +1125,20 @@ impl Engine {
     /// A download that failed comes back as failed, with what it said at the
     /// time, and never starts on its own: it is waiting for an answer. It is
     /// not in the count, which is of the ones that were interrupted.
-    pub async fn restore_interrupted(&self) -> usize {
+    pub async fn restore_interrupted(&self) -> Restored {
         let Some(store) = self.inner.store.clone() else {
-            return 0;
+            return Restored::default();
         };
         let rows = match store.jobs_to_restore() {
             Ok(rows) => rows,
             Err(error) => {
                 tracing::warn!(%error, "could not read interrupted downloads");
-                return 0;
+                return Restored::default();
             }
         };
-        if rows.is_empty() {
-            return 0;
-        }
 
         let auto = self.inner.settings.lock().await.resume_on_start;
-        let mut restored = 0;
+        let mut restored = Restored::default();
 
         for row in rows {
             let id = JobId(self.inner.next_id.fetch_add(1, Ordering::SeqCst));
@@ -1151,6 +1165,8 @@ impl Engine {
 
             let blocked = row.needs_browser_auth;
             let failed = row.state == idm_store::JobState::Failed;
+            let held = row.state == idm_store::JobState::Paused;
+            let starts = auto && !blocked && !held;
             let by_browser =
                 || "this download was authorised by your browser; start it there again".to_owned();
             let status = JobStatus {
@@ -1160,7 +1176,7 @@ impl Engine {
                 output_dir: row.output_dir.clone(),
                 // Queued only when it is actually going to start; otherwise
                 // paused, which is what it is.
-                state: match (failed, auto && !blocked) {
+                state: match (failed, starts) {
                     (true, _) => JobState::Failed,
                     (_, true) => JobState::Queued,
                     (_, false) => JobState::Paused,
@@ -1221,13 +1237,23 @@ impl Engine {
                 },
             )
             .await;
-            restored += usize::from(!failed);
+            // Now that it is standing still until somebody says otherwise, it
+            // is paused in the database too, where History looks for it.
+            if !failed
+                && !starts
+                && !held
+                && let Err(error) = store.set_job_state(row.id, idm_store::JobState::Paused, None)
+            {
+                tracing::warn!(%error, "could not record a download as paused");
+            }
+            restored.ids.push(id);
+            restored.unfinished += usize::from(!failed);
         }
 
         if auto {
             pump(Arc::clone(&self.inner)).await;
         }
-        tracing::info!(restored, auto, "restored interrupted downloads");
+        tracing::info!(unfinished = restored.unfinished, auto, "restored downloads");
         restored
     }
 
@@ -2974,24 +3000,32 @@ async fn run_video(
 
     // The name comes from the video's title, so the one guessed from the
     // address at enqueue is wrong by the time this finishes -- and it is
-    // the name every later step uses to find the file. In the stored row
-    // too, or History keeps "watch" and cannot open what it lists.
-    if let Some(name) = fetched.path.file_name().and_then(|n| n.to_str()) {
-        let dir = fetched.path.parent().unwrap_or(&wanted.output_dir).display().to_string();
-        if let Some((store, row)) = row_of(inner, id).await
-            && let Err(error) = store.set_job_destination(row, name, &dir)
-        {
-            tracing::warn!(%error, "could not record where a video went");
-        }
-        let mut jobs = inner.jobs.lock().await;
-        if let Some(record) = jobs.get_mut(&id) {
-            record.status.filename = name.to_owned();
-            record.status.output_dir = dir;
-            record.status.downloaded = fetched.bytes;
-            record.status.total = Some(fetched.bytes);
-        }
-    }
+    // the name every later step uses to find the file.
+    went_to(inner, id, &fetched.path, fetched.bytes).await;
     Ok(Some(fetched.bytes))
+}
+
+/// Records the file a video really became.
+///
+/// In the stored row as well as the live one, or History keeps the name that
+/// was guessed at the start and cannot open what it lists.
+async fn went_to(inner: &Inner, id: JobId, path: &std::path::Path, bytes: u64) {
+    let (Some(name), Some(dir)) = (path.file_name().and_then(|name| name.to_str()), path.parent())
+    else {
+        return;
+    };
+    let dir = dir.display().to_string();
+    if let Some((store, row)) = row_of(inner, id).await
+        && let Err(error) = store.set_job_destination(row, name, &dir)
+    {
+        tracing::warn!(%error, "could not record where a video went");
+    }
+    if let Some(record) = inner.jobs.lock().await.get_mut(&id) {
+        record.status.filename = name.to_owned();
+        record.status.output_dir = dir;
+        record.status.downloaded = bytes;
+        record.status.total = Some(bytes);
+    }
 }
 
 async fn run_stream(
@@ -3029,6 +3063,7 @@ async fn run_stream(
     if let Some(note) = &report.note {
         eprintln!("note: {note}");
     }
+    went_to(inner, id, &report.path, report.bytes).await;
     Ok(Some(report.bytes))
 }
 
@@ -3278,10 +3313,11 @@ async fn write_state(
     let stored = match state {
         JobState::Queued => idm_store::JobState::Queued,
         JobState::Running => idm_store::JobState::Running,
-        // Stored as paused: to anything reading this later -- a restart, the
-        // history -- a download waiting for the network and one the user
-        // held are the same thing, bytes on disk and nothing running.
-        JobState::Paused | JobState::Reconnecting => idm_store::JobState::Paused,
+        // Only ever what somebody asked for, so that it holds across a
+        // restart. A download waiting for the network is still going, as far
+        // as anyone reading this later is concerned.
+        JobState::Paused => idm_store::JobState::Paused,
+        JobState::Reconnecting => idm_store::JobState::Running,
         JobState::Completed => idm_store::JobState::Completed,
         JobState::Failed => idm_store::JobState::Failed,
         JobState::Cancelled => idm_store::JobState::Cancelled,
@@ -4805,7 +4841,7 @@ pub async fn run(output_dir: PathBuf, max_connections: u32) -> Result<(), String
     let runtime = tokio::runtime::Handle::current();
     let engine = Engine::new(output_dir.clone(), max_connections, &runtime);
 
-    let restored = engine.restore_interrupted().await;
+    let restored = engine.restore_interrupted().await.unfinished;
     if restored > 0 {
         eprintln!("picked up {restored} interrupted download(s)");
     }
@@ -5399,7 +5435,7 @@ mod tests {
         store.set_job_state(row, idm_store::JobState::Running, None).unwrap();
 
         // The engine stops with that torrent still going.
-        store.mark_interrupted_as_paused().unwrap();
+        store.requeue_interrupted().unwrap();
 
         let engine = engine_with_store(dir.path(), Arc::clone(&store));
         let _ = &engine;
@@ -7297,7 +7333,7 @@ mod tests {
         store.set_job_state(row, idm_store::JobState::Running, None).unwrap();
 
         // The engine stops. Nothing is working on that row any more.
-        store.mark_interrupted_as_paused().unwrap();
+        store.requeue_interrupted().unwrap();
 
         let engine = engine_with_store(dir.path(), Arc::clone(&store));
         set_limit(&engine, 1).await;
@@ -7305,7 +7341,7 @@ mod tests {
         // back rather than about a download racing it.
         set_resume_on_start(&engine, false).await;
 
-        assert_eq!(engine.restore_interrupted().await, 1);
+        assert_eq!(engine.restore_interrupted().await.unfinished, 1);
 
         let Response::Status { jobs } = engine.status(None).await else {
             panic!("expected a listing");
@@ -7370,7 +7406,7 @@ mod tests {
 
         let second = engine_with_store(dir.path(), Arc::clone(&store));
         set_resume_on_start(&second, true).await;
-        assert_eq!(second.restore_interrupted().await, 0, "it was not interrupted");
+        assert_eq!(second.restore_interrupted().await.unfinished, 0, "it was not interrupted");
         let after = on_the_list(&second).await;
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].state, JobState::Failed, "nor is it started again unasked");
@@ -7487,6 +7523,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_download_somebody_paused_is_still_paused_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::open(&dir.path().join("state.sqlite3")).unwrap());
+        let first = engine_with_store(dir.path(), Arc::clone(&store));
+        let mut ids = Vec::new();
+        for name in ["held", "going"] {
+            let one = request(&format!("http://127.0.0.1:9/{name}.bin"));
+            let Response::Accepted { id } = first.enqueue(&desktop(), one).await else {
+                panic!("expected it to be taken");
+            };
+            ids.push(id);
+        }
+        first.pause(ids[0]).await;
+
+        // Restarted twice, because the first time through is what used to
+        // decide the second.
+        for _ in 0..2 {
+            store.requeue_interrupted().unwrap();
+            let again = engine_with_store(dir.path(), Arc::clone(&store));
+            set_resume_on_start(&again, true).await;
+            let restored = again.restore_interrupted().await;
+            assert_eq!((restored.ids.len(), restored.unfinished), (2, 2));
+
+            let Response::Status { jobs } = again.status(None).await else {
+                panic!("expected a listing");
+            };
+            let state = |name: &str| jobs.iter().find(|job| job.filename == name).unwrap().state;
+            assert_eq!(state("held.bin"), JobState::Paused, "nobody asked for it to go on");
+            assert_ne!(state("going.bin"), JobState::Paused, "this one was only interrupted");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_listed_under_the_name_its_video_will_have() {
+        let (_dir, engine) = engine();
+        let one = request("http://127.0.0.1:9/the-talk/master.m3u8");
+        let Response::Accepted { id } = engine.enqueue(&desktop(), one).await else {
+            panic!("expected it to be taken");
+        };
+        let Response::Status { jobs } = engine.status(Some(id)).await else {
+            panic!("expected a listing");
+        };
+        assert_eq!(jobs[0].filename, "the-talk.mp4");
+    }
+
+    #[tokio::test]
     async fn a_restored_download_can_be_resumed() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(idm_store::Store::open(&dir.path().join("state.sqlite3")).unwrap());
@@ -7499,7 +7581,7 @@ mod tests {
             })
             .unwrap();
         store.set_job_state(row, idm_store::JobState::Running, None).unwrap();
-        store.mark_interrupted_as_paused().unwrap();
+        store.requeue_interrupted().unwrap();
 
         let engine = engine_with_store(dir.path(), Arc::clone(&store));
         set_resume_on_start(&engine, false).await;
@@ -7532,7 +7614,7 @@ mod tests {
             })
             .unwrap();
         store.set_job_state(row, idm_store::JobState::Running, None).unwrap();
-        store.mark_interrupted_as_paused().unwrap();
+        store.requeue_interrupted().unwrap();
 
         let engine = engine_with_store(dir.path(), Arc::clone(&store));
         set_resume_on_start(&engine, false).await;
@@ -7644,7 +7726,7 @@ mod tests {
             })
             .unwrap();
         store.set_job_state(row, idm_store::JobState::Running, None).unwrap();
-        store.mark_interrupted_as_paused().unwrap();
+        store.requeue_interrupted().unwrap();
 
         let engine = engine_with_store(dir.path(), Arc::clone(&store));
         // Even with automatic resume asked for.

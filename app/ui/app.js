@@ -369,7 +369,7 @@ function render(snapshot) {
   }
   seenSettled = new Set(nowSettled);
 
-  notifyOnStateChange(snapshot.jobs ?? []);
+  sayWhatFailed(snapshot.jobs ?? []);
 }
 
 /** Which jobs had already finished at the last snapshot. */
@@ -484,9 +484,9 @@ const jobNow = (id) => (latest?.jobs ?? []).find((job) => job.id === id);
  *
  * Worked out from the two numbers the bar is drawn from, rather than read
  * off a word from the engine, because the engine has no word for it:
- * `restore_interrupted` sets a restored job's state from `resume_on_start`
- * alone and never looks at what is on disk, so a torrent that wants for
- * nothing comes back indistinguishable from one that has not started.
+ * `restore_interrupted` goes by `resume_on_start` and whether it was paused,
+ * and never looks at what is on disk, so a torrent that wants for nothing
+ * comes back indistinguishable from one that has not started.
  */
 const hasEveryByte = (job) =>
   typeof job.total === "number" && job.total > 0 && job.downloaded >= job.total;
@@ -2261,13 +2261,16 @@ function sayIfUpdated(version) {
 }
 
 // ---------------------------------------------------------------------------
-// Desktop notifications
+// Saying that a download failed
+//
+// Only inside the window. Windows' own notifications come from `notices.rs`,
+// because nothing here runs while the window is hidden.
 // ---------------------------------------------------------------------------
 
 // What each job's state was on the previous snapshot, so a transition can be
 // told apart from "still finished from before" on every tick -- otherwise a
 // download that was already finished when the window opened would fire a
-// notification for something that happened before anyone was watching.
+// message for something that happened before anyone was watching.
 const lastJobState = new Map();
 
 /**
@@ -2279,14 +2282,7 @@ const lastJobState = new Map();
  */
 let snapshotsSeen = false;
 
-function requestNotificationPermission() {
-  if (typeof Notification === "undefined") return;
-  if (Notification.permission === "default") Notification.requestPermission();
-}
-
-function notifyOnStateChange(jobs) {
-  const canNotify = typeof Notification !== "undefined" && Notification.permission === "granted";
-
+function sayWhatFailed(jobs) {
   const seen = new Set();
   for (const job of jobs) {
     seen.add(job.id);
@@ -2295,13 +2291,8 @@ function notifyOnStateChange(jobs) {
     const fresh = was === undefined;
     if (was === job.state) continue;
 
-    // Not conditional on desktop notifications being allowed. It used to be
-    // the only word the window gave at all -- a failed download was dropped
-    // from the list above the instant it failed, so a pasted link that was
-    // refused looked like a link that had never been taken. The row stays
-    // now, which means the toast is no longer carrying that alone; it is
-    // kept unconditional anyway, because the person may be on History or in
-    // Settings when it happens and the row would go unseen.
+    // The row says it too, but the person may be on History or in Settings
+    // when it happens and the row would go unseen.
     //
     // A job seen for the first time already failed counts. A link that is
     // refused outright fails well inside the half second between snapshots,
@@ -2310,21 +2301,6 @@ function notifyOnStateChange(jobs) {
     // snapshot is it held back, where it would be old news.
     if (job.state === "failed" && (!fresh || snapshotsSeen)) {
       toast(`${job.filename} — ${job.error ?? "stopped unexpectedly"}`, true);
-    }
-
-    if (!canNotify || fresh) continue;
-
-    if (job.state === "completed") {
-      new Notification("Download finished", {
-        body: `${job.filename} — ${bytes(job.total ?? job.downloaded)}`,
-      });
-    } else if (job.state === "failed") {
-      // Cancelling is something the person just chose to do, so it is not
-      // news -- and it no longer has to be recognised by the word in the
-      // error field, because it is a state of its own now.
-      new Notification("Download stopped", {
-        body: `${job.filename} — ${job.error ?? "stopped unexpectedly"}`,
-      });
     }
   }
 
@@ -5654,7 +5630,6 @@ collectOpenedFiles();
   }
 })();
 
-requestNotificationPermission();
 refresh();
 // Read at startup, not only when the panel is opened: the picker in the add
 // form and the select on every job card both need the list before anybody

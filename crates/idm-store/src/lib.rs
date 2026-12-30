@@ -335,17 +335,19 @@ mod tests {
             // The damage has to be real, or the assertions below would pass
             // against a database that was never wrong.
             assert_eq!(store.unfinished_jobs().unwrap().len(), 2);
-            assert_eq!(store.mark_interrupted_as_paused().unwrap(), 0);
+            assert_eq!(store.requeue_interrupted().unwrap(), 0);
         }
 
         let store = Store::open(&path).unwrap();
         // The other half of the same fault: a job stuck on `running`,
         // because the update that should move it on looked it up by state.
-        assert_eq!(store.mark_interrupted_as_paused().unwrap(), 1);
+        assert_eq!(store.requeue_interrupted().unwrap(), 1);
         let unfinished = store.unfinished_jobs().unwrap();
         assert_eq!(unfinished.len(), 1);
         assert_eq!(unfinished[0].filename, "interrupted.bin");
-        assert_eq!(store.history(10).unwrap().len(), 2, "no row should be lost to the repair");
+        let finished = store.history(10).unwrap();
+        assert_eq!(finished.len(), 1, "no row should be lost to the repair");
+        assert_eq!(finished[0].filename, "finished.bin");
     }
 
     #[test]

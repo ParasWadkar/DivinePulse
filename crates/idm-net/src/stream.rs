@@ -336,6 +336,22 @@ fn overlaps(sidecars: &Path, downloads: &Path) -> bool {
     sidecars.starts_with(downloads) || downloads.starts_with(sidecars)
 }
 
+/// A name in this folder that nothing has yet.
+///
+/// Neither the rename nor ffmpeg minds what is already there, and streams
+/// are called the same few things everywhere: the second `master.m3u8` of
+/// the day used to replace the video the first one had become.
+fn free(dir: &Path, stem: &str, extension: &str) -> PathBuf {
+    let plain = dir.join(format!("{stem}.{extension}"));
+    if !plain.exists() {
+        return plain;
+    }
+    (1..1000u32)
+        .map(|n| dir.join(format!("{stem} ({n}).{extension}")))
+        .find(|path| !path.exists())
+        .unwrap_or(plain)
+}
+
 /// Produces the final file, muxing when that is needed and possible.
 ///
 /// When ffmpeg is missing the download is still delivered rather than
@@ -349,10 +365,10 @@ fn finish(
     audio: Option<&Path>,
 ) -> Result<(PathBuf, bool, Option<String>)> {
     let wants = plan.needs_muxing() || assemble::wants_remux(plan.video.container);
-    let target = options.output_dir.join(format!("{stem}.mp4"));
+    let target = free(&options.output_dir, stem, "mp4");
 
     if !wants {
-        let plain = options.output_dir.join(format!("{stem}.{}", plan.video.container));
+        let plain = free(&options.output_dir, stem, plan.video.container);
         std::fs::rename(video, &plain)?;
         return Ok((plain, false, None));
     }
@@ -375,14 +391,15 @@ fn finish(
             Ok((target, true, None))
         }
         Err(why) => {
-            let kept = options.output_dir.join(format!("{stem}.{}", plan.video.container));
+            let kept = free(&options.output_dir, stem, plan.video.container);
             std::fs::rename(video, &kept)?;
 
             let note = if let Some(audio) = audio {
-                let audio_kept = options.output_dir.join(format!(
-                    "{stem}.audio.{}",
-                    plan.audio.as_ref().map_or("m4a", |a| a.container)
-                ));
+                let audio_kept = free(
+                    &options.output_dir,
+                    &format!("{stem}.audio"),
+                    plan.audio.as_ref().map_or("m4a", |a| a.container),
+                );
                 std::fs::rename(audio, &audio_kept)?;
                 format!(
                     "audio and video were downloaded separately and not combined, because {why}. \
@@ -591,6 +608,16 @@ fn strip_known_extension(name: &str) -> String {
     name.to_owned()
 }
 
+/// What a stream will be saved as, going by its address or a name given.
+///
+/// For whoever has to reserve the name before anything is fetched. A guess
+/// only at the last three letters: without ffmpeg the video may be kept as
+/// it came, and [`StreamReport::path`] is what it really became.
+pub fn output_name(url: &str, given: Option<&str>) -> String {
+    let stem = given.map(strip_known_extension).unwrap_or_else(|| stem_from(url));
+    format!("{stem}.mp4")
+}
+
 /// A name for the output, from the manifest address.
 fn stem_from(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
@@ -622,6 +649,36 @@ fn sanitise(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_stream_of_the_same_name_does_not_replace_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        // Already an `.mp4`, so no ffmpeg is involved and the answer is the
+        // same on every machine.
+        let mut plan = ts_plan();
+        plan.video.container = "mp4";
+        let options = StreamOptions::new(dir.path().to_owned());
+        for (body, name) in [("first", "master.mp4"), ("second", "master (1).mp4")] {
+            let fetched = dir.path().join("fetched");
+            std::fs::write(&fetched, body).unwrap();
+            let (path, _, _) = finish("master", &options, &plan, &fetched, None).unwrap();
+            assert_eq!(path, dir.path().join(name));
+        }
+        assert_eq!(std::fs::read_to_string(dir.path().join("master.mp4")).unwrap(), "first");
+
+        std::fs::write(dir.path().join("talk.mp4"), "a video").unwrap();
+        assert_eq!(free(dir.path(), "talk", "mp4"), dir.path().join("talk (1).mp4"));
+        assert_eq!(free(dir.path(), "other", "mp4"), dir.path().join("other.mp4"));
+    }
+
+    #[test]
+    fn a_stream_is_named_for_the_video_it_becomes() {
+        assert_eq!(
+            output_name("https://cdn.example/the-talk/master.m3u8?t=1", None),
+            "the-talk.mp4"
+        );
+        assert_eq!(output_name("https://cdn.example/x.mpd", Some("lecture.mpd")), "lecture.mp4");
+    }
 
     /// A single-track `.ts` plan, which is the commonest thing that wants
     /// remuxing and so the cheapest way to reach `finish`'s sidecar lookup.

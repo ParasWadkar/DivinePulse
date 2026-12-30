@@ -474,21 +474,24 @@ impl Store {
         Ok(rows)
     }
 
-    /// Marks jobs the engine believed were running as paused.
+    /// Puts jobs the engine was working on when it stopped back in the queue.
     ///
-    /// Called once at startup. A job left in `running` is one the engine was
-    /// working on when it stopped, and nothing is working on it now — leaving
+    /// Called once at startup. Nothing is working on them now, and leaving
     /// the row saying otherwise would show the user a download that appears
     /// to be progressing and never will. The bytes and the resume journal are
-    /// untouched, so a paused job is one the user can resume.
-    pub fn mark_interrupted_as_paused(&self) -> Result<usize> {
+    /// untouched.
+    ///
+    /// Queued and not paused, because paused is what a person did. When both
+    /// ended up as `paused` nothing could tell them apart, and everything
+    /// somebody had deliberately stopped started again with the app.
+    pub fn requeue_interrupted(&self) -> Result<usize> {
         let conn = self.conn();
         let moved = conn.execute(
-            "UPDATE jobs SET state = 'paused', updated_at_ms = ?1 WHERE state = 'running'",
+            "UPDATE jobs SET state = 'queued', updated_at_ms = ?1 WHERE state = 'running'",
             params![now_ms() as i64],
         )?;
         if moved > 0 {
-            tracing::info!(jobs = moved, "marked interrupted downloads as paused");
+            tracing::info!(jobs = moved, "put interrupted downloads back in the queue");
         }
         Ok(moved)
     }
@@ -739,19 +742,22 @@ mod tests {
     }
 
     #[test]
-    fn a_download_running_when_the_engine_died_comes_back_as_paused() {
+    fn a_download_running_when_the_engine_died_goes_back_in_the_queue() {
         // Otherwise the user is shown a download that looks live and will
         // never move, with no way to tell it from one that is.
         let store = Store::in_memory().unwrap();
         let running = store.add_job(&a_job()).unwrap();
         let queued = store.add_job(&a_job()).unwrap();
         let done = store.add_job(&a_job()).unwrap();
+        let held = store.add_job(&a_job()).unwrap();
         store.set_job_state(running, JobState::Running, None).unwrap();
         store.set_job_state(done, JobState::Completed, None).unwrap();
+        store.set_job_state(held, JobState::Paused, None).unwrap();
 
-        assert_eq!(store.mark_interrupted_as_paused().unwrap(), 1);
+        assert_eq!(store.requeue_interrupted().unwrap(), 1);
 
-        assert_eq!(store.job(running).unwrap().unwrap().state, JobState::Paused);
+        assert_eq!(store.job(running).unwrap().unwrap().state, JobState::Queued);
+        assert_eq!(store.job(held).unwrap().unwrap().state, JobState::Paused, "a person did that");
         assert_eq!(store.job(queued).unwrap().unwrap().state, JobState::Queued);
         assert_eq!(store.job(done).unwrap().unwrap().state, JobState::Completed);
     }

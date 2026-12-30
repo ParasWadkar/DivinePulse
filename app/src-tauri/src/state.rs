@@ -196,6 +196,14 @@ impl AppState {
         }
     }
 
+    /// The same list for this side to read, rather than to pass on.
+    pub async fn job_list(&self) -> Vec<idm_ipc::protocol::JobStatus> {
+        match self.request(Request::Status { id: None }).await {
+            Response::Status { jobs } => jobs,
+            _ => Vec::new(),
+        }
+    }
+
     /// Jobs and settings together, from one instant.
     pub async fn snapshot(&self) -> Result<serde_json::Value, String> {
         let jobs = match self.request(Request::Status { id: None }).await {

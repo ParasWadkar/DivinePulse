@@ -7,9 +7,9 @@
 // text, saved as if it were the video.
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -135,15 +135,18 @@ async function main() {
     let file = null;
     for (let i = 0; i < 120 && !file; i += 1) {
       await sleep(250);
-      const found = readdirSync(downloads).filter((name) => !name.startsWith("."));
+      // In the Video folder, where every other video goes.
+      const video = join(downloads, "Video");
+      const found = existsSync(video) ? readdirSync(video).filter((name) => !name.startsWith(".")) : [];
       if (found.length === 1) {
-        const path = join(downloads, found[0]);
-        if (readFileSync(path).length === segments * size) file = path;
+        const about = statSync(join(video, found[0]));
+        if (about.isFile() && about.size === segments * size) file = join(video, found[0]);
       }
     }
-    check("the engine produces a video, not a playlist", Boolean(file), readdirSync(downloads).join(", "));
+    check("the engine produces a video, not a playlist", Boolean(file), readdirSync(downloads, { recursive: true }).join(", "));
 
     if (file) {
+      check("it is named for the video", basename(file).startsWith("lecture.") && !file.endsWith(".m3u8"), basename(file));
       const body = readFileSync(file);
       check(
         "it is not the manifest text",

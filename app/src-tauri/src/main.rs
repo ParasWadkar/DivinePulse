@@ -25,6 +25,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 mod autostart;
 mod batch;
 mod fileicon;
+mod notices;
 mod opened;
 mod session;
 mod state;
@@ -1198,9 +1199,11 @@ fn main() {
 fn restore_downloads(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let restored = app.state::<AppState>().engine.restore_interrupted().await;
-        if restored > 0 {
-            let _ = app.emit("restored", restored);
+        if restored.unfinished > 0 {
+            let _ = app.emit("restored", restored.unfinished);
         }
+        // After it, so that what came back is not announced as new.
+        notices::watch(app, notices::Watcher::knowing(restored.ids)).await;
     });
 }
 

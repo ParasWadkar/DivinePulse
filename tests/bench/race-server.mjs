@@ -68,6 +68,56 @@ function fromBucket(want) {
   return given;
 }
 
+/**
+ * Sends the way TCP does through a line that throws away what it has no room
+ * for, instead of queueing it: hostels, offices and phone networks ration
+ * people like that. `total` is the ration.
+ *
+ * Only a model, and a plain one: a window per connection that doubles, then
+ * creeps; halved when something is lost; and a wait that doubles when too
+ * little got through to notice the loss any other way. That last part is what
+ * hurts many small connections and spares one large one.
+ */
+function policed({ start, end, response, mine, over }) {
+  const SEGMENT = 1460;
+  const round = Math.max(rules.rtt, 20);
+  let offset = start;
+  let window = 10;
+  let calm = Infinity;
+  let wait = 300;
+  setTimeout(turn, 0);
+  function turn() {
+    if (over()) return;
+    const tried = Math.min(window, Math.ceil((end - offset) / SEGMENT));
+    const through = Math.floor(fromBucket(tried * SEGMENT) / SEGMENT);
+    if (through > 0) {
+      const next = Math.min(end, offset + through * SEGMENT);
+      response.write(CONTENT.subarray(offset, next));
+      mine.served += next - offset;
+      mine.last = Date.now();
+      offset = next;
+    }
+    if (offset >= end) {
+      response.end();
+      return;
+    }
+    let pause = round * (0.9 + Math.random() * 0.2);
+    if (through === tried) {
+      window = window < calm ? window * 2 : window + 1;
+      wait = 300;
+    } else if (through >= 3) {
+      calm = window = Math.max(2, Math.floor(window / 2));
+    } else {
+      calm = Math.max(2, Math.floor(window / 2));
+      window = 1;
+      mine.waits = (mine.waits ?? 0) + 1;
+      pause = wait;
+      wait = Math.min(wait * 2, 10_000);
+    }
+    setTimeout(turn, pause);
+  }
+}
+
 const server = createServer((request, response) => {
   const url = new URL(request.url, "http://x");
   if (url.pathname === "/_reset") {
@@ -137,6 +187,10 @@ const server = createServer((request, response) => {
   timer = setTimeout(() => {
     if (done) return;
     response.writeHead(range ? 206 : 200, headers);
+    if (rules.trouble === "policed") {
+      policed({ start, end, response, mine, over: () => done || born !== era });
+      return;
+    }
     const began = performance.now();
     const push = () => {
       if (done || born !== era) return finish();
