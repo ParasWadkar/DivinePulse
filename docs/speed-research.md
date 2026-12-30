@@ -4,7 +4,7 @@ Companion to [speed-report.md](speed-report.md). The rivals' behaviour comes fro
 reading their published source, except for FDM and Neat, which are closed: for
 those there are only the measurements.
 
-**Changes 1 to 3 are in 0.7.1.** Change 4 is built, with tests, but not released. "What we do" and the line
+**Changes 1 to 3 are in 0.7.1.** Change 4 is in 0.7.2. "What we do" and the line
 numbers below describe 0.7.0, before them.
 
 ## What to change, in order

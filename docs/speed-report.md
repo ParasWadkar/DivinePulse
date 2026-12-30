@@ -23,7 +23,7 @@ connection wins. With no limits at all, on the same PC, that wins too, and Gopee
 and AB DM were also slightly ahead of us there.
 
 The fixes are in 0.7.1. Version 0.7.0 has none of them. A fourth change, for small
-files, is built but in no release yet: see [Smaller files](#smaller-files).
+files, is in 0.7.2: see [Smaller files](#smaller-files).
 
 ## Results
 
