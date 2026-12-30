@@ -22,6 +22,7 @@ pub mod pac;
 pub mod pairing;
 pub mod proxy;
 pub mod queues;
+mod relay;
 pub mod rpc;
 pub mod scan;
 pub mod schedule;

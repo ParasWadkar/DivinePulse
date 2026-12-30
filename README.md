@@ -181,12 +181,10 @@ Being straight about this so nothing surprises you:
   download is before you agree to it; a copy already on your PATH is used
   instead. Single-track video, and every ordinary file download, work without
   it either way.
-- **Hold torrents to a schedule, or to a speed limit changed while they are
-  running.** The torrent engine takes its limit once, when it starts, so a
-  limit or a schedule rule changed afterwards applies to torrents from the
-  next time the app opens. Ordinary downloads follow both at once. A cap on
-  one torrent can only be set before it starts, and does not outlast the app
-  being closed.
+- **Hold a torrent to its queue's speed limit, or change its own while it is
+  running.** Torrents follow the limit in Settings and the schedule at once,
+  and share that limit with everything else. A cap on one torrent can only be
+  set before it starts, and does not outlast the app being closed.
 - **Removing a file a virus scanner objected to.** DivinePulse hands each
   finished download to Windows Defender and never lets it delete or
   quarantine anything: a detection fails the download, says what was found,

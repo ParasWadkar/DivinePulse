@@ -716,6 +716,17 @@ impl Torrents {
         self.session.stop().await;
     }
 
+    /// Caps what every torrent here fetches between them, in bytes a second.
+    /// Zero lifts the cap. Takes hold at once, on torrents already running.
+    pub fn set_download_limit(&self, bytes_per_sec: u64) {
+        self.session.ratelimits.set_download_bps(limits(bytes_per_sec, 0).download_bps);
+    }
+
+    /// The cap on fetching now in force; zero for none.
+    pub fn download_limit(&self) -> u64 {
+        self.session.ratelimits.get_download_bps().map_or(0, |bps| bps.get().into())
+    }
+
     /// Caps what this hands out, in bytes a second. Zero lifts the cap.
     ///
     /// The session's limit, so it covers every torrent at once: seeding two
@@ -767,7 +778,13 @@ async fn open(
 /// hands back, so an upload limit applied mid-download would quietly make
 /// the download slow. Once a torrent is only seeding there is nothing left
 /// to slow down, and a limit is simply somebody's connection back.
+///
+/// Never less down than one block, the least a torrent can ask for: librqbit
+/// allows a second's worth at a time, and a request for more than that is an
+/// error to it and not a wait.
 fn limits(download_bps: u64, upload_bps: u64) -> librqbit::limits::LimitsConfig {
+    const BLOCK: u64 = 16 * 1024;
+    let download_bps = if download_bps == 0 { 0 } else { download_bps.max(BLOCK) };
     librqbit::limits::LimitsConfig {
         download_bps: NonZeroU32::new(download_bps.try_into().unwrap_or(u32::MAX)),
         upload_bps: NonZeroU32::new(upload_bps.try_into().unwrap_or(u32::MAX)),
@@ -1230,9 +1247,85 @@ mod tests {
         // the right answer, but by coincidence, so it is worth pinning.
         assert_eq!(limits(0, 0).download_bps, None);
         assert_eq!(limits(1 << 20, 0).download_bps, NonZeroU32::new(1 << 20));
+        assert_eq!(limits(1000, 0).download_bps, NonZeroU32::new(1 << 14), "a block still fits");
         // The app's limit is a u64 and librqbit's is a u32: a limit larger
         // than 4 GB/s saturates rather than wrapping to something tiny.
         assert_eq!(limits(u64::MAX, 0).download_bps, NonZeroU32::new(u32::MAX));
+    }
+
+    /// Two sessions on this machine and nobody else: no DHT, no trackers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_limit_changed_while_a_torrent_runs_takes_hold() {
+        use std::time::Duration;
+
+        const SIZE: usize = 24 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let body: Vec<u8> =
+            (0..SIZE as u32).map(|n| (n.wrapping_mul(2654435761) >> 24) as u8).collect();
+        std::fs::write(shared.join("film.bin"), &body).unwrap();
+
+        let options = SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            persistence: None,
+            listen: Some(librqbit::ListenerOptions {
+                mode: librqbit::ListenerMode::TcpOnly,
+                listen_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let sharer = Session::new_with_opts(shared.clone(), options).await.unwrap();
+        let made = librqbit::create_torrent(
+            &shared.join("film.bin"),
+            Default::default(),
+            &librqbit::spawn_utils::BlockingSpawner::new(2),
+        )
+        .await
+        .unwrap();
+        let torrent = made.as_bytes().unwrap();
+        let has_it = AddTorrentOptions {
+            output_folder: Some(shared.display().to_string()),
+            overwrite: true,
+            ..Default::default()
+        };
+        let seed = sharer
+            .add_torrent(AddTorrent::from_bytes(torrent.clone()), Some(has_it))
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        seed.wait_until_completed().await.unwrap();
+        let door = (std::net::Ipv4Addr::LOCALHOST, sharer.listen_addr().unwrap().port()).into();
+
+        let taker = Torrents::offline(dir.path(), dir.path().join("got")).await.unwrap();
+        taker.set_download_limit(1 << 20);
+        let running = taker
+            .add_bytes(
+                AddTorrent::from_bytes(torrent),
+                &dir.path().join("got"),
+                Some(vec![door]),
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+        while running.progress().downloaded == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let held = running.progress().downloaded;
+        assert!(held < 8 << 20, "{held} bytes in three seconds at a megabyte a second");
+
+        taker.set_download_limit(0);
+        tokio::time::timeout(Duration::from_secs(10), running.wait_until_done())
+            .await
+            .expect("sixteen megabytes would take sixteen seconds under the old limit")
+            .unwrap();
+        assert_eq!(std::fs::read(dir.path().join("got").join("film.bin")).unwrap(), body);
     }
 
     #[test]

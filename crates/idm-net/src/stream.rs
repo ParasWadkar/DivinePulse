@@ -476,14 +476,8 @@ where
 
         tasks.push(tokio::spawn(async move {
             let _permit = limit.acquire().await;
-            let body = get_limited(
-                &client,
-                &url,
-                referrer.as_deref(),
-                cookies.as_deref(),
-                limiter.as_deref(),
-            )
-            .await?;
+            let body = get_limited(&client, &url, referrer.as_deref(), cookies.as_deref(), limiter)
+                .await?;
 
             let body = match (key, iv) {
                 (Some(key), Some(iv)) => crypto::decrypt_segment(&key, &iv, &body)?,
@@ -563,11 +557,10 @@ async fn get_limited(
     url: &str,
     referrer: Option<&str>,
     cookies: Option<&str>,
-    limiter: Option<&crate::limiter::RateLimiter>,
+    limiter: Option<Arc<crate::limiter::RateLimiter>>,
 ) -> Result<Vec<u8>> {
-    let Some(limiter) = limiter.filter(|limiter| limiter.rate() > 0) else {
-        return get_bytes(client, url, referrer, cookies).await;
-    };
+    // Even with no limit now: one may be set while this is arriving.
+    let mut allowance = crate::limiter::Reader::new(limiter);
 
     let mut request = client.get(url);
     if let Some(referrer) = referrer {
@@ -587,7 +580,7 @@ async fn get_limited(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| StreamError::Http(error.to_string()))?;
         body.extend_from_slice(&chunk);
-        limiter.take(chunk.len()).await;
+        allowance.took(chunk.len()).await;
     }
     Ok(body)
 }

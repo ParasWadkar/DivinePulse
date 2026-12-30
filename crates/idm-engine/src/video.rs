@@ -163,6 +163,11 @@ pub struct Wanted {
     /// script of its own, and without something to run that script yt-dlp
     /// is refused, or offered only some of the versions.
     pub deno: Option<PathBuf>,
+    /// Where to send every connection, or `None` for straight out.
+    pub proxy: Option<String>,
+    /// Bytes a second it is to hold itself to; zero for no limit. Only for
+    /// when its connections go somewhere they cannot be limited from here.
+    pub limit_bps: u64,
 }
 
 impl Wanted {
@@ -176,6 +181,8 @@ impl Wanted {
             format: None,
             ffmpeg: None,
             deno: None,
+            proxy: None,
+            limit_bps: 0,
         }
     }
 }
@@ -285,6 +292,15 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
     if let Some(deno) = &wanted.deno {
         args.push("--js-runtimes".to_owned());
         args.push(format!("deno:{}", deno.display()));
+    }
+
+    if let Some(proxy) = &wanted.proxy {
+        args.push("--proxy".to_owned());
+        args.push(proxy.clone());
+    }
+    if wanted.limit_bps > 0 {
+        args.push("--limit-rate".to_owned());
+        args.push(wanted.limit_bps.to_string());
     }
 
     // Last, and after `--`, so an address beginning with a dash is an
@@ -510,6 +526,19 @@ mod tests {
             args.windows(2).any(|pair| pair == ["--js-runtimes", "deno:D:/tools/deno.exe"]),
             "{args:?}"
         );
+    }
+
+    #[test]
+    fn it_is_told_where_to_connect_and_how_fast_only_when_there_is_something_to_say() {
+        let mut wanted = plain();
+        let args = arguments(&wanted);
+        assert!(!args.iter().any(|arg| arg == "--proxy" || arg == "--limit-rate"), "{args:?}");
+        wanted.proxy = Some("socks5h://127.0.0.1:1".into());
+        wanted.limit_bps = 500_000;
+        let args = arguments(&wanted);
+        assert!(args.windows(2).any(|pair| pair == ["--proxy", "socks5h://127.0.0.1:1"]));
+        assert!(args.windows(2).any(|pair| pair == ["--limit-rate", "500000"]));
+        assert_eq!(args.last().map(String::as_str), Some("https://x.invalid/v"));
     }
 
     #[test]

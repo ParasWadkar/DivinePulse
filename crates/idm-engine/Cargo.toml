@@ -26,6 +26,7 @@ idm-store = { path = "../idm-store" }
 idm-torrent = { path = "../idm-torrent" }
 lol_html = "3.0.3"
 reqwest.workspace = true
+rand.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -40,6 +41,8 @@ tokio = { workspace = true, features = [
     "sync",
     "process",
     "fs",
+    "net",
+    "io-util",
 ] }
 tracing.workspace = true
 # Only to unpack one named file out of an archive whose hash already matched

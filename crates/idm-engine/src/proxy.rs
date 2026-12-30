@@ -130,6 +130,45 @@ pub fn mode(settings: &Settings) -> ProxyMode {
     }
 }
 
+/// Whether this machine sends its connections through a proxy unasked.
+///
+/// For the programs run from here, which look in the same two places the
+/// HTTP client does: the environment, and Windows' own setting.
+pub fn machine_has_one() -> bool {
+    let named =
+        ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    named || windows_has_one()
+}
+
+#[cfg(windows)]
+fn windows_has_one() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let mut on = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: the buffer is a `u32`, which is what is asked for, and its size
+    // is passed along with it.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"),
+            w!("ProxyEnable"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut on).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_ok() && on != 0
+}
+
+#[cfg(not(windows))]
+fn windows_has_one() -> bool {
+    false
+}
+
 /// The same, for a caller that knows which address it is about to fetch.
 ///
 /// Only this form can answer the automatic modes, because a proxy script is

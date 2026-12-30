@@ -212,6 +212,7 @@ pub async fn receive(
     let mut pending = BytesMut::with_capacity(config.chunk_target);
     let mut offset = delivered.start();
     let mut last_flush = Instant::now();
+    let mut allowance = crate::limiter::Reader::new(config.limiter.clone());
 
     loop {
         claim.listen();
@@ -250,9 +251,7 @@ pub async fn receive(
                 // While this sleeps nothing polls the body, so hyper stops
                 // draining the socket and the server is slowed by TCP itself
                 // rather than having its bytes read and then held back.
-                if let Some(limiter) = &config.limiter {
-                    limiter.take(bytes.len()).await;
-                }
+                allowance.took(bytes.len()).await;
             }
             Some(Err(source)) => {
                 // Keep what did arrive -- those bytes are valid and paid for --

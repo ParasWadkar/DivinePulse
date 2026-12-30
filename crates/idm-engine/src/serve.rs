@@ -156,8 +156,8 @@ const MAX_IN_ORDER: usize = 3;
 /// Shared engine state.
 ///
 /// Held behind an `Arc` inside [`Engine`] so that `handle(&self)` can give a
-/// clone to a spawned download task. The alternative â€” recovering an
-/// `Arc<Self>` from `&self` â€” is only sound while every caller happens to hold
+/// clone to a spawned download task. The alternative — recovering an
+/// `Arc<Self>` from `&self` — is only sound while every caller happens to hold
 /// one, which is not a property the type can enforce.
 struct Inner {
     output_dir: PathBuf,
@@ -409,6 +409,7 @@ impl Engine {
         start_stall_watchdog(Arc::clone(&engine.inner));
         start_progress_writer(Arc::clone(&engine.inner));
         start_bandwidth_schedule(Arc::clone(&engine.inner));
+        start_sharing_the_limit(Arc::clone(&engine.inner));
         engine
     }
 
@@ -1608,9 +1609,74 @@ async fn apply_schedule(inner: &Arc<Inner>) -> bool {
     };
 
     if let crate::schedule::Action::Limit(bytes) = action {
-        inner.limiter.set_rate(bytes).await;
+        inner.limiter.set_rate(bytes);
+        // The torrents too, which are not read through the limiter. Not
+        // waited for: a session being started holds this for seconds, and
+        // reads the limit for itself.
+        if let Ok(slot) = inner.torrents.try_lock()
+            && let Some(session) = slot.as_ref()
+        {
+            session.set_download_limit(bytes);
+        }
     }
     changed
+}
+
+/// What the torrents, and everything else, may have of one limit.
+///
+/// Each side gets whatever the other is not using, and never less than half.
+/// Halving it outright would waste half on a torrent nobody is sending, and
+/// giving each the whole of it is a limit twice as high as the one asked for.
+fn split_limit(limit: u64, others: u64, torrents: u64) -> (u64, u64) {
+    let half = limit / 2;
+    (limit - torrents.min(half), limit - others.min(half))
+}
+
+/// Keeps torrents and other downloads inside one limit between them.
+fn start_sharing_the_limit(inner: Arc<Inner>) {
+    // As the watchdog.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        let mut passed = 0;
+        let mut others = 0;
+        loop {
+            tick.tick().await;
+            // Averaged with the second before, because under a low limit
+            // whole seconds go by between one chunk and the next.
+            let now = inner.limiter.passed();
+            others = (others + (now - passed)) / 2;
+            passed = now;
+            share_the_limit(&inner, others).await;
+        }
+    });
+}
+
+async fn share_the_limit(inner: &Inner, others: u64) {
+    let crate::schedule::Action::Limit(limit) = *inner.in_force.lock().await else { return };
+    let session = inner.torrents.try_lock().ok().and_then(|slot| slot.clone());
+    let (Some(session), true) = (session, limit > 0) else {
+        inner.limiter.set_rate(limit);
+        return;
+    };
+    let running: Vec<JobId> = inner.live_torrents.lock().await.keys().copied().collect();
+    let torrents: f64 = {
+        let jobs = inner.jobs.lock().await;
+        running.iter().filter_map(|id| jobs.get(id)).map(|job| job.status.bytes_per_sec).sum()
+    };
+
+    // Left alone for less than a tenth. Changing either forgives what has
+    // been taken in advance, and doing that every second is a leak.
+    let retune = |now: u64, to: u64| now.abs_diff(to) > to / 10;
+    let (rest, theirs) = split_limit(limit, others, torrents as u64);
+    if retune(inner.limiter.rate(), rest) {
+        inner.limiter.set_rate(rest);
+    }
+    if retune(session.download_limit(), theirs) {
+        session.set_download_limit(theirs);
+    }
 }
 
 /// Keeps the speed limit in step with the time of day.
@@ -2179,8 +2245,8 @@ async fn torrent_session(
         return Ok(Arc::clone(session));
     }
 
-    // Read as the session starts: librqbit takes all of this when the
-    // session is built -- the rate limit, the port, the trackers. Since an
+    // Read as the session starts: librqbit takes the port and the trackers
+    // when the session is built. Since an
     // idle session is torn down, a change now reaches the next torrent
     // after an idle spell, not only the next run of the app.
     let how = {
@@ -2190,7 +2256,8 @@ async fn torrent_session(
             forward_port: settings.torrent_forward_port,
             utp: settings.torrent_utp,
             trackers: settings.torrent_trackers.clone(),
-            download_limit_bps: settings.speed_limit_bytes_per_sec,
+            // The one in force, which the schedule may have set.
+            download_limit_bps: inner.limiter.rate(),
         }
     };
     let session =
@@ -2939,7 +3006,7 @@ async fn run_video(
         config.output_dir.clone()
     };
 
-    let wanted = crate::video::Wanted {
+    let mut wanted = crate::video::Wanted {
         url: config.url.clone(),
         output_dir,
         // Only a name somebody chose. The one the download was queued under
@@ -2962,7 +3029,11 @@ async fn run_video(
         // reverse precedence.
         ffmpeg: idm_media::sidecar::find(idm_media::sidecar::Tool::Ffmpeg, Some(&tools)),
         deno: crate::video::find_deno(&tools),
+        proxy: None,
+        limit_bps: 0,
     };
+    // Alive until the fetch is over, which is as long as this function runs.
+    let _relay = connect_video(&mut wanted, config).await;
 
     let name_inner = Arc::clone(inner);
     let progress_inner = Arc::clone(inner);
@@ -3003,6 +3074,40 @@ async fn run_video(
     // the name every later step uses to find the file.
     went_to(inner, id, &fetched.path, fetched.bytes).await;
     Ok(Some(fetched.bytes))
+}
+
+/// Decides how yt-dlp reaches the site, so that the speed limits and the
+/// proxy setting both hold for it.
+///
+/// Through this program where it can, since that is the only way a limit can
+/// be shared, or changed half way. A machine whose connections have to go
+/// through a proxy keeps that, and yt-dlp is told a rate as it starts.
+async fn connect_video(
+    wanted: &mut crate::video::Wanted,
+    config: &DownloadConfig,
+) -> Option<crate::relay::Relay> {
+    use idm_net::client::ProxyMode;
+
+    let limiter = &config.fetch.limiter;
+    let direct = match &config.http.proxy {
+        ProxyMode::Direct => true,
+        ProxyMode::System => !crate::proxy::machine_has_one(),
+        ProxyMode::Manual(address) => {
+            wanted.proxy = Some(address.clone());
+            false
+        }
+    };
+    if direct {
+        match crate::relay::Relay::start(limiter.clone()).await {
+            Ok(relay) => {
+                wanted.proxy = Some(relay.address().to_owned());
+                return Some(relay);
+            }
+            Err(error) => tracing::warn!(%error, "yt-dlp will connect by itself"),
+        }
+    }
+    wanted.limit_bps = limiter.as_ref().map_or(0, |limiter| limiter.tightest());
+    None
 }
 
 /// Records the file a video really became.
@@ -3662,7 +3767,7 @@ impl Engine {
         // here is what makes the change take hold mid-download rather than
         // at the next start.
         if let Some(limiter) = limiter {
-            limiter.set_rate(bytes_per_sec).await;
+            limiter.set_rate(bytes_per_sec);
         }
 
         if let (Some(store), Some(row)) =
@@ -3910,7 +4015,7 @@ impl Engine {
         limiters.retain(|id, _| rows.iter().any(|queue| queue.id == *id));
         for queue in &rows {
             match limiters.get(&queue.id) {
-                Some(limiter) => limiter.set_rate(queue.speed_limit).await,
+                Some(limiter) => limiter.set_rate(queue.speed_limit),
                 None => {
                     let within = idm_net::limiter::RateLimiter::within(
                         queue.speed_limit,
@@ -6882,7 +6987,7 @@ mod tests {
         // `schedule`, but a rule that never reaches the limiter would slow
         // nothing down and every one of those tests would still pass.
         let (_dir, engine) = engine_with_queues();
-        engine.inner.limiter.set_rate(0).await;
+        engine.inner.limiter.set_rate(0);
 
         let reply = engine.handle(&desktop(), all_day(500_000, false)).await;
         assert!(matches!(reply, Response::BandwidthRules { .. }), "{reply:?}");
@@ -7520,6 +7625,34 @@ mod tests {
         let failed_tonight = ended_as(JobState::Failed, Stage::Fetching);
         engine.inner.jobs.lock().await.insert(JobId(3), failed_tonight);
         assert!(!maybe_arm(&engine.inner).await.unwrap().1, "and this one did not");
+    }
+
+    #[test]
+    fn torrents_and_the_rest_divide_one_limit() {
+        assert_eq!(split_limit(1000, 0, 0), (1000, 1000), "whoever starts first may have it all");
+        assert_eq!(split_limit(1000, 1000, 1000), (500, 500), "both wanting it get half each");
+        assert_eq!(split_limit(1000, 1000, 100), (900, 500), "what one leaves, the other has");
+        assert_eq!(split_limit(0, 5000, 5000), (0, 0), "no limit is no limit");
+    }
+
+    #[tokio::test]
+    async fn a_new_limit_reaches_torrents_already_running() {
+        let (dir, engine) = engine();
+        let session = Arc::new(
+            idm_torrent::Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap(),
+        );
+        *engine.inner.torrents.lock().await = Some(Arc::clone(&session));
+        assert_eq!(session.download_limit(), 0);
+
+        let settings = Settings { speed_limit_bytes_per_sec: 1_000_000, ..Settings::default() };
+        engine.set_settings(settings).await;
+        assert_eq!(session.download_limit(), 1_000_000, "it used to wait for a restart");
+
+        // Something else using the whole of it leaves them half.
+        share_the_limit(&engine.inner, 1_000_000).await;
+        assert_eq!(session.download_limit(), 500_000);
+        engine.set_settings(Settings::default()).await;
+        assert_eq!(session.download_limit(), 0, "and lifted, it is lifted for them");
     }
 
     #[tokio::test]

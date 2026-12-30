@@ -2836,6 +2836,7 @@ dependencies = [
  "idm-store",
  "idm-torrent",
  "lol_html",
+ "rand 0.9.5",
  "reqwest",
  "serde",
  "serde_json",

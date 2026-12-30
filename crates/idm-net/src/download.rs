@@ -947,6 +947,7 @@ async fn pour<F: FnMut(Progress)>(
     let mut sink = tokio::io::BufWriter::with_capacity(1 << 20, tokio::fs::File::from_std(sink));
     let mut written = 0u64;
     let mut last_report = Instant::now();
+    let mut allowance = crate::limiter::Reader::new(config.fetch.limiter.clone());
     let report = |written: u64| Progress {
         durable: written,
         total: total.unwrap_or(0),
@@ -968,9 +969,7 @@ async fn pour<F: FnMut(Progress)>(
             on_progress(report(written));
             last_report = Instant::now();
         }
-        if let Some(limiter) = &config.fetch.limiter {
-            limiter.take(chunk.len()).await;
-        }
+        allowance.took(chunk.len()).await;
     }
     sink.flush().await?;
     // hyper reports a body shorter than its Content-Length, so this is belt
