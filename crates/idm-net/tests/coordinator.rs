@@ -66,24 +66,18 @@ async fn it_resumes_a_partially_downloaded_file() {
     // a cancelled transfer actually looks like: a .part file plus a journal
     // recording whatever the last checkpoint committed.
     //
-    // The parallelism is pinned so the interruption does not depend on how
-    // fast the scheduler happens to be. /slow trickles at `bps` *per
-    // connection*, so this once read 6 MB/s over the 4 connections a cold
-    // start used to be stuck at -- 1.75s for the file, interrupted at 1.5s
-    // by a margin of a quarter second. Fixing the ramp so it reaches 16
-    // connections made the same download finish in under half a second, and
-    // the test failed with "a partial file should remain" because there was
-    // nothing partial left: it had been measuring the engine's slowness.
-    // Four connections at 3 MB/s is 3.5s of work stopped at 1.5s, which
-    // leaves a comfortable margin and still fragments the extent set across
-    // several connections, which is the interesting thing to resume from.
+    // Stopped once some of it is safely down, not after a fixed time. That was
+    // 1.5 s, which has been too late when the engine got faster and too early
+    // on a machine too busy to have saved anything yet. Four connections, so
+    // what there is to resume from is in several pieces, at a speed that
+    // leaves seconds of work undone.
     let mut interrupted =
         DownloadConfig::new(server.url(&format!("/slow?size={total}&bps=3000000")), dir.path());
     interrupted.pin_edges = false;
     interrupted.fixed_connections = Some(4);
     interrupted.filename = Some("payload.bin".into());
     interrupted.checkpoint_interval = Duration::from_millis(100);
-    let _ = tokio::time::timeout(Duration::from_millis(1500), download(&interrupted)).await;
+    until_some_of_it_is_saved(&interrupted).await;
 
     let part = dir.path().join("payload.bin.idmpart");
     let journal = dir.path().join("payload.bin.idmjrn");
@@ -98,6 +92,28 @@ async fn it_resumes_a_partially_downloaded_file() {
 
     assert!(report.resumed_bytes > 0, "should have resumed, not restarted");
     assert_file_matches(&report.path, total);
+}
+
+/// Downloads until part of the file is safely on disk and stops there, the way
+/// a pause does it: by dropping the future.
+async fn until_some_of_it_is_saved(config: &DownloadConfig) {
+    let got = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = Arc::clone(&got);
+    let running = download_with_progress(config, move |progress| {
+        seen.store(progress.durable, std::sync::atomic::Ordering::SeqCst);
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            _ = running => panic!("it was meant to be interrupted"),
+            _ = async {
+                while got.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .expect("some of it should have arrived");
 }
 
 /// Nothing half-finished left beside the file.
@@ -202,24 +218,7 @@ async fn a_partial_file_is_not_thrown_away_because_one_answer_ignored_the_range(
     config.checkpoint_interval = Duration::from_millis(20);
     config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::new(8 << 20)));
 
-    // Stopped partway, the way a pause does it: by dropping the future.
-    let got = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let seen = Arc::clone(&got);
-    let running = download_with_progress(&config, move |progress| {
-        seen.store(progress.durable, std::sync::atomic::Ordering::SeqCst);
-    });
-    tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::select! {
-            _ = running => panic!("it was meant to be interrupted"),
-            _ = async {
-                while got.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            } => {}
-        }
-    })
-    .await
-    .expect("some of it should have arrived");
+    until_some_of_it_is_saved(&config).await;
 
     let mut elsewhere = config.clone();
     elsewhere.url = server.url(&format!("/ignores-range?size={total}"));
@@ -232,16 +231,25 @@ async fn a_partial_file_is_not_thrown_away_because_one_answer_ignored_the_range(
     assert_file_matches(&report.path, total);
 }
 
-/// Downloads 24 MiB from a server that misbehaves as `query` says, and hands
+/// Downloads 12 MiB from a server that misbehaves as `query` says, and hands
 /// back how it went and how long it took.
-async fn from_a_troubled_server(query: &str) -> (DownloadReport, Duration) {
-    let total = 24 << 20;
+///
+/// Slowly, at a megabyte a second for each connection, so that what a fault
+/// costs is many seconds and the work itself is next to none. At four times
+/// the speed the limits below were a few seconds from the truth, and a busy
+/// build machine crossed them with nothing wrong.
+async fn from_a_troubled_server(
+    query: &str,
+    connections: Option<u32>,
+) -> (DownloadReport, Duration) {
+    let total = 12 << 20;
     let server = MockServer::start();
     let dir = tempfile::tempdir().unwrap();
-    let url = server.url(&format!("/one-in-four?size={total}&{query}"));
+    let url = server.url(&format!("/one-in-four?size={total}&bps=1000000&{query}"));
     let mut config = DownloadConfig::new(url, dir.path());
     config.filename = Some("payload.bin".into());
     config.pin_edges = false;
+    config.fixed_connections = connections;
     let began = std::time::Instant::now();
     let report = tokio::time::timeout(Duration::from_secs(60), download(&config))
         .await
@@ -256,33 +264,35 @@ async fn from_a_troubled_server(query: &str) -> (DownloadReport, Duration) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_that_goes_silent_is_given_up_on() {
     // There was no limit at all, and the download waited for ever.
-    let (report, took) = from_a_troubled_server("trouble=silent").await;
-    assert!(took < Duration::from_secs(12), "{took:?}");
+    let (report, took) = from_a_troubled_server("trouble=silent", None).await;
+    assert!(took < Duration::from_secs(20), "{took:?}");
     assert!(report.stats.silent + report.stats.hedges + report.stats.steals > 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_that_is_never_answered_is_given_up_on() {
-    let (_, took) = from_a_troubled_server("trouble=mute").await;
-    assert!(took < Duration::from_secs(25), "{took:?}");
+    let (_, took) = from_a_troubled_server("trouble=mute", None).await;
+    assert!(took < Duration::from_secs(40), "{took:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_connections_do_not_hold_up_the_end() {
-    // Left to themselves the slow ones have 1.5 MiB each to do at 200 KB/s,
-    // which is seven and a half seconds; the rest are done in half of one.
-    let (report, took) = from_a_troubled_server("trouble=slow").await;
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    // Left to themselves the slow ones have 768 KiB each to do at 50 KB/s,
+    // which is over fifteen seconds; the rest are done in one.
+    // Sixteen, because a machine too busy to gain by them settles on fewer,
+    // and with every one of those a slow one there is nobody left to help.
+    let (report, took) = from_a_troubled_server("trouble=slow", Some(16)).await;
+    assert!(took < Duration::from_secs(10), "{took:?}");
     assert!(report.stats.steals + report.stats.hedges > 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_connections_a_server_allows_are_all_kept() {
     // Every refusal used to halve the number at work, so a server that
-    // allows four was left with one. Alone, one needs six seconds at this
-    // speed; four need a second and a half.
-    let (report, took) = from_a_troubled_server("most=4").await;
-    assert!(took < Duration::from_millis(4500), "{took:?}");
+    // allows four was left with one. Alone, one needs twelve seconds at this
+    // speed; four need three.
+    let (report, took) = from_a_troubled_server("most=4", None).await;
+    assert!(took < Duration::from_secs(9), "{took:?}");
     assert!(report.stats.refusals > 0, "or this tested nothing");
     assert!(report.stats.refusals < 40, "and it does not keep asking: {:?}", report.stats);
 }

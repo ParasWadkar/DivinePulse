@@ -28,6 +28,8 @@ pub(crate) struct Worker {
     owns: ByteRange,
     /// The claim this one is a second copy of.
     races: Option<ClaimId>,
+    /// What was set aside for bytes this one might fetch a second time.
+    stake: u64,
     quiet: QuietClock,
     quiet_ms: u64,
 }
@@ -51,6 +53,8 @@ impl Worker {
 pub(crate) struct Retired {
     pub moved: u64,
     pub secs: f64,
+    /// How much of its stake it did not use.
+    pub unspent: u64,
 }
 
 #[derive(Default)]
@@ -76,8 +80,25 @@ impl Crew {
         self.claims().filter(|claim| claim.heard() > 0).count()
     }
 
+    /// How many the server has kept waiting so long that they are not doing the
+    /// work of a connection any more.
+    ///
+    /// They still hold their places. Four of them on a server where four was
+    /// found to be the best number left nobody to do anything about it.
+    pub fn stuck(&self) -> usize {
+        self.workers.values().filter(|worker| worker.quiet_ms >= CHANCE_TO_ANSWER_MS).count()
+    }
+
     /// Puts a connection to work on `claim`, which the ledger already holds.
-    pub fn hire(&mut self, claim: Arc<LiveClaim>, races: Option<ClaimId>, now_ms: u64) -> &Worker {
+    ///
+    /// Or, with `races`, on bytes that belong to another, and how many of them
+    /// it may fetch a second time.
+    pub fn hire(
+        &mut self,
+        claim: Arc<LiveClaim>,
+        races: Option<(ClaimId, u64)>,
+        now_ms: u64,
+    ) -> &Worker {
         let owns = match races {
             None => claim.range(),
             Some(_) => ByteRange::empty_at(claim.start()),
@@ -86,7 +107,8 @@ impl Crew {
             cut: Arc::new(Notify::new()),
             issued: Instant::now(),
             owns,
-            races,
+            races: races.map(|(rival, _)| rival),
+            stake: races.map_or(0, |(_, stake)| stake),
             quiet: QuietClock::new(now_ms),
             quiet_ms: 0,
             claim,
@@ -113,14 +135,18 @@ impl Crew {
     /// first to be a slow one. The one further behind goes, and the other is
     /// then a claim like any other, to be split or raced afresh.
     ///
-    /// Not before the second has had an answer. A server slow to give one is
-    /// slow to give the next as well, and would be asked over and over.
+    /// Not before the second has got something done, or had a fair chance to.
+    /// A server slow to answer is slow to answer the next as well, and would be
+    /// asked over and over; but one that never answers either would keep
+    /// anybody else from trying until patience with it ran out.
     pub fn end_hopeless_races(&self, hopeless: impl Fn(ClaimId) -> bool) {
         for (id, racer) in &self.workers {
             let Some(rival) = racer.races.and_then(|rival| self.workers.get(&rival)) else {
                 continue;
             };
-            if racer.claim.heard() > 0 && hopeless(*id) && hopeless(rival.claim.id()) {
+            let had_its_chance =
+                racer.claim.cursor() > racer.claim.start() || racer.quiet_ms >= CHANCE_TO_ANSWER_MS;
+            if had_its_chance && hopeless(*id) && hopeless(rival.claim.id()) {
                 let behind =
                     if racer.claim.cursor() > rival.claim.cursor() { rival } else { racer };
                 behind.cut.notify_one();
@@ -146,8 +172,16 @@ impl Crew {
 
     /// Asks a connection to stop where it is. It keeps what it owns until it
     /// has, so that nothing is given out while it may still be arriving.
+    ///
+    /// One that is being kept waiting is dropped instead. It would only find
+    /// out at a next piece that may never come, and until then nobody could
+    /// be sent for what it holds.
     pub fn stop_at_next_piece(&self, id: ClaimId, now_ms: u64) -> bool {
         self.workers.get(&id).is_some_and(|worker| {
+            if worker.quiet_ms >= STILL_MOVING_MS {
+                worker.cut.notify_one();
+                return true;
+            }
             worker.claim.try_steal_at(worker.claim.cursor(), now_ms).is_some()
         })
     }
@@ -196,22 +230,26 @@ impl Crew {
             ledger.release(worker.owns.with_start(reached.max(worker.owns.start())));
         }
 
+        let moved = worker.claim.cursor().saturating_sub(worker.claim.start());
         Some(Retired {
-            moved: worker.claim.cursor().saturating_sub(worker.claim.start()),
+            moved,
             secs: worker.issued.elapsed().as_secs_f64(),
+            unspent: worker.stake.saturating_sub(moved),
         })
     }
 
     /// Drops connections whose server has said nothing for too long.
     ///
-    /// Returns how many, and how many of those never got a byte of the file.
-    pub fn drop_the_silent(&mut self, now_ms: u64, gave_up_waiting: u32) -> (u64, u32) {
+    /// Returns how many, and whether any of those never got a byte of the file.
+    /// Whether and not how many, because it is the wait that ran out, once:
+    /// counted singly, four at a time turned ten seconds into two minutes.
+    pub fn drop_the_silent(&mut self, now_ms: u64, gave_up_waiting: u32) -> (u64, bool) {
         for worker in self.workers.values_mut() {
             worker.quiet_ms = worker.quiet.look(&worker.claim, now_ms);
         }
         let moving =
             self.workers.values().any(|w| w.claim.heard() > 0 && w.quiet_ms < STILL_MOVING_MS);
-        let (mut dropped, mut unanswered) = (0, 0);
+        let (mut dropped, mut unanswered) = (0, false);
         for worker in self.workers.values_mut() {
             let answered = worker.claim.heard() > 0;
             if worker.quiet_ms >= idm_core::sched::patience_ms(answered, moving, gave_up_waiting) {
@@ -220,12 +258,16 @@ impl Crew {
                 // It takes a moment to go. Not to be counted again meanwhile.
                 worker.quiet = QuietClock::new(now_ms);
                 dropped += 1;
-                unanswered += u32::from(!answered);
+                unanswered |= !answered;
             }
         }
         (dropped, unanswered)
     }
 }
+
+/// How long a connection may be kept waiting before others are set to work as
+/// if it were not there, and before the second one in a race is replaced.
+const CHANCE_TO_ANSWER_MS: u64 = 3_000;
 
 /// Heard from this recently counts as moving.
 const STILL_MOVING_MS: u64 = 1_000;
@@ -257,7 +299,7 @@ mod tests {
                 self.ledger.reserve(range);
             }
             let claim = Arc::new(LiveClaim::new(id, range, Protocol::Http1, 0));
-            self.crew.hire(Arc::clone(&claim), races, 0);
+            self.crew.hire(Arc::clone(&claim), races.map(|rival| (rival, range.len())), 0);
             self.advance(id, at - start);
             id
         }
@@ -395,14 +437,14 @@ mod tests {
     fn a_race_between_two_slow_ones_is_called_off() {
         let mut bench = Bench::new();
         let slow = bench.hire(0, 16, 14, None);
-        let racer = bench.hire(14, 16, 15, Some(slow));
+        let racer = bench.hire(14, 16, 14, Some(slow));
         bench.crew.end_hopeless_races(|id| id == slow);
         assert!(!bench.told_to_stop(slow), "the other one is doing fine");
 
         bench.crew.end_hopeless_races(|_| true);
-        assert!(!bench.told_to_stop(slow), "the other one has not been answered yet");
+        assert!(!bench.told_to_stop(racer), "it has only just begun");
 
-        bench.crew.workers[&racer].claim.hear();
+        bench.advance(racer, 1);
         bench.crew.end_hopeless_races(|_| true);
         assert!(bench.told_to_stop(slow), "the one behind goes");
         assert!(!bench.told_to_stop(racer));
@@ -410,6 +452,65 @@ mod tests {
         assert!(!bench.crew.in_a_race(racer));
         bench.retire(racer);
         assert_eq!(bench.free(), 1, "and what is left has one owner");
+    }
+
+    #[test]
+    fn a_racer_that_never_answers_is_not_waited_for() {
+        let mut bench = Bench::new();
+        let slow = bench.hire(0, 16, 14, None);
+        let racer = bench.hire(14, 16, 14, Some(slow));
+        bench.crew.drop_the_silent(CHANCE_TO_ANSWER_MS - 1, 0);
+        bench.crew.end_hopeless_races(|_| true);
+        assert!(!bench.told_to_stop(racer));
+
+        bench.crew.drop_the_silent(CHANCE_TO_ANSWER_MS, 0);
+        bench.crew.end_hopeless_races(|_| true);
+        assert!(bench.told_to_stop(racer));
+    }
+
+    #[test]
+    fn a_race_is_charged_for_what_it_fetched() {
+        // Charged for all it might have, four races that were called off with
+        // nothing fetched spent all there was, and the slow connections they
+        // had been meant to help were left to it.
+        let mut bench = Bench::new();
+        let slow = bench.hire(0, 16, 12, None);
+        for (got, unspent) in [(0, 4), (1, 3), (4, 0)] {
+            let racer = bench.hire(12, 16, 12 + got, Some(slow));
+            let reached = (12 + got) * MIB;
+            let done = bench.crew.retire(racer, reached, 0, &mut bench.ledger).unwrap();
+            assert_eq!(done.unspent, unspent * MIB);
+        }
+    }
+
+    #[test]
+    fn one_that_is_kept_waiting_is_not_asked_to_finish_its_piece() {
+        let mut bench = Bench::new();
+        let id = bench.hire(0, 16, 4, None);
+        bench.crew.drop_the_silent(0, 0);
+        assert!(bench.crew.stop_at_next_piece(id, 0));
+        assert!(!bench.told_to_stop(id), "it will see for itself");
+
+        let mut bench = Bench::new();
+        let id = bench.hire(0, 16, 4, None);
+        bench.crew.drop_the_silent(STILL_MOVING_MS, 0);
+        assert!(bench.crew.stop_at_next_piece(id, STILL_MOVING_MS));
+        assert!(bench.told_to_stop(id));
+        bench.retire(id);
+        assert_eq!(bench.free(), 12);
+    }
+
+    #[test]
+    fn waiting_too_long_is_counted_once_however_many_waited() {
+        let mut bench = Bench::new();
+        for at in 0..4 {
+            bench.hire(at, at + 1, at, None);
+        }
+        assert_eq!(bench.crew.drop_the_silent(0, 0), (0, false));
+        assert_eq!(bench.crew.stuck(), 0);
+        assert_eq!(bench.crew.drop_the_silent(CHANCE_TO_ANSWER_MS, 0), (0, false));
+        assert_eq!(bench.crew.stuck(), 4, "others may be sent in their place meanwhile");
+        assert_eq!(bench.crew.drop_the_silent(10_000, 0), (4, true));
     }
 
     #[test]
@@ -423,15 +524,15 @@ mod tests {
         }
         for now in (0..3_000).step_by(150) {
             claim(&bench, busy).hear();
-            assert_eq!(bench.crew.drop_the_silent(now, 0), (0, 0), "at {now} ms");
+            assert_eq!(bench.crew.drop_the_silent(now, 0), (0, false), "at {now} ms");
         }
         claim(&bench, busy).hear();
-        assert_eq!(bench.crew.drop_the_silent(3_000, 0), (1, 0));
+        assert_eq!(bench.crew.drop_the_silent(3_000, 0), (1, false));
         assert!(bench.told_to_stop(dead));
         assert!(!bench.told_to_stop(busy) && !bench.told_to_stop(new));
         // It has not gone yet, and is not dropped twice.
         claim(&bench, busy).hear();
-        assert_eq!(bench.crew.drop_the_silent(3_150, 0), (0, 0));
+        assert_eq!(bench.crew.drop_the_silent(3_150, 0), (0, false));
     }
 
     #[test]
@@ -442,8 +543,8 @@ mod tests {
             bench.crew.workers[&id].claim.hear();
             bench.crew.workers[&id].claim.listen();
         }
-        assert_eq!(bench.crew.drop_the_silent(0, 0), (0, 0));
-        assert_eq!(bench.crew.drop_the_silent(5_000, 0), (0, 0), "a hiccup, not a death");
-        assert_eq!(bench.crew.drop_the_silent(10_000, 0), (2, 0), "but not for ever");
+        assert_eq!(bench.crew.drop_the_silent(0, 0), (0, false));
+        assert_eq!(bench.crew.drop_the_silent(5_000, 0), (0, false), "a hiccup, not a death");
+        assert_eq!(bench.crew.drop_the_silent(10_000, 0), (2, false), "but not for ever");
     }
 }

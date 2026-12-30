@@ -84,7 +84,12 @@ const STEAL_TOKENS: u32 = 32;
 
 /// A connection that moved less than this says little about how fast one is:
 /// most of its life went on being set up.
-const WORTH_JUDGING: u64 = 1 << 20;
+///
+/// Less than any piece a file is divided into. At a mebibyte nothing in a file
+/// under 16 MiB counted, and when its good connections all finished at once
+/// there was nothing to say a new one would do better than the slow ones left
+/// over. They were left to it.
+const WORTH_JUDGING: u64 = 256 << 10;
 
 /// A twentieth of the file may be fetched twice to keep its end from waiting
 /// on one slow connection, and never less than this.
@@ -1315,15 +1320,25 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
         let now_ms = started.elapsed().as_millis() as u64;
         let (silent, unanswered) = crew.drop_the_silent(now_ms, gave_up_waiting);
         stats.silent += silent;
-        gave_up_waiting += unanswered;
+        gave_up_waiting += u32::from(unanswered);
         let answered = crew.answered();
         if answered > proven {
             proven = answered;
             backoff.accepted();
         }
 
-        // Top up to the target number of in-flight fetches.
-        while crew.len() < target_connections as usize && backoff.remaining_ms(now_ms) == 0 {
+        // The most there may be: all that one host is given, unless this one
+        // has said how many it will take, or somebody has asked for a number.
+        let most = if config.fixed_connections.is_some() || forced_single {
+            target_connections
+        } else {
+            target_connections.max(controller.ceiling())
+        };
+        // Top up to the target number of in-flight fetches, and past it for
+        // any that are only waiting.
+        while crew.len() < most.min(target_connections + crew.stuck() as u32) as usize
+            && backoff.remaining_ms(now_ms) == 0
+        {
             let snapshots = crew.snapshots(stopped_after_ms, now_ms);
             // Claims are sized for the count the controller may reach, not
             // the one in use, because a connection it adds can only start
@@ -1339,16 +1354,10 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
             // offer. Measured at exactly the -n 4 time while reporting "16
             // connections", because the target moved and the workers did
             // not. Sizing by the ceiling leaves gaps for them to claim.
-            let claim_basis = if config.fixed_connections.is_some() || forced_single {
-                target_connections
-            } else {
-                // As many as it may still reach: all that one host is given,
-                // unless this one has said how many it will take. Sized for
-                // sixteen on a server that allows four, a 64 MiB file went
-                // out in fifty requests where nine would do.
-                target_connections.max(controller.ceiling())
-            };
-            let free = ledger.next_claim(claim_basis, write_mode.claim_window());
+            //
+            // And where the server allows four, for four: sized for sixteen,
+            // a 64 MiB file went out in fifty requests where nine would do.
+            let free = ledger.next_claim(most, write_mode.claim_window());
 
             // Bytes two connections are racing for are nobody's to give away.
             let loose: Vec<ClaimSnapshot> =
@@ -1357,7 +1366,8 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                 Some(gap) if !gap.is_empty() => Action::TakeGap(gap),
                 _ if line.has_spare() => {
                     let helper = median(finished_rates.iter().copied())
-                        .unwrap_or_else(|| median_rate(&snapshots));
+                        .unwrap_or(0.0)
+                        .max(median_rate(&snapshots));
                     let rtt = target.probe_rtt;
                     crew.end_hopeless_races(|id| {
                         snapshots.iter().any(|claim| {
@@ -1392,7 +1402,6 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                     (stolen, "steal")
                 }
                 Action::Hedge { donor, range } => {
-                    races = Some(donor);
                     hedges_used = hedges_used.saturating_add(1);
                     stats.hedges += 1;
                     let cost = loose
@@ -1400,6 +1409,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                         .find(|claim| claim.id == donor)
                         .map_or(range.len(), ClaimSnapshot::costs_to_race);
                     race_budget = race_budget.saturating_sub(cost);
+                    races = Some((donor, cost));
                     // Deliberately not reserved: a hedge duplicates work that
                     // is already claimed, and the writer tolerates the
                     // overlap because both copies are byte-identical.
@@ -1486,6 +1496,11 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                 let retired = crew.retire(claim.id(), reached, now_ms, &mut ledger);
                 if let Some(done) = retired {
                     retired_bytes += done.moved;
+                    race_budget += done.unspent;
+                    if done.moved > 0 {
+                        // It does answer, so the next wait is an ordinary one.
+                        gave_up_waiting = 0;
+                    }
                     if done.moved >= WORTH_JUDGING {
                         finished_rates.push_back(done.moved as f64 / done.secs.max(0.001));
                         if finished_rates.len() > 16 {
@@ -1556,7 +1571,11 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
         // whole reason force_single_connection exists. The variable saying
         // this download is not a tuning candidate was already here and only
         // the profile lookup consulted it.
-        if tuning_applies && last_conn_tick.elapsed() >= config.conn_tick_interval {
+        //
+        // Only the count is left alone, though. How fast the line is running
+        // is measured whoever chose it: the slow connections of somebody who
+        // asked for sixteen got no help at all while this skipped it.
+        if last_conn_tick.elapsed() >= config.conn_tick_interval {
             let now_ms = started.elapsed().as_millis() as u64;
             // Claim cursors advance as the network delivers, every 1 MiB or
             // 50 ms. The writer's issued-byte counter instead jumps in 4 MiB
@@ -1579,7 +1598,11 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                 rtt: target.probe_rtt,
             };
             line.record(observation.aggregate_bps);
-            let decision = controller.observe(now_ms, &observation, 0);
+            let decision = if tuning_applies {
+                controller.observe(now_ms, &observation, 0)
+            } else {
+                ConnDecision::Hold
+            };
             match decision {
                 ConnDecision::Add { to } => target_connections = to,
                 ConnDecision::Reduce { to, .. } => target_connections = to.max(1),
@@ -1616,7 +1639,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
             // wire, paid once per reduction rather than per request, which
             // is the trade cutting every claim finer in advance could not
             // make.
-            let in_flight = crew.len();
+            let in_flight = crew.len() - crew.stuck();
             if (target_connections as usize) < in_flight {
                 // Biggest remainder first: those are the lanes that would
                 // otherwise hold the count up longest.
