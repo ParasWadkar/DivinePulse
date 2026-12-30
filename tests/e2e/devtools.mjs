@@ -38,6 +38,17 @@ export class Devtools {
   /** Opens an address in a tab of its own, and returns how to run code in it. */
   async open(url) {
     const { targetId } = await this.send("Target.createTarget", { url });
+    return this.attach(targetId);
+  }
+
+  /** The same for an extension's background script, which has to be awake. */
+  async background(id) {
+    const { targetInfos } = await this.send("Target.getTargets");
+    const worker = targetInfos.find((t) => t.type === "service_worker" && t.url.includes(id));
+    return worker ? this.attach(worker.targetId) : null;
+  }
+
+  async attach(targetId) {
     const { sessionId } = await this.send("Target.attachToTarget", { targetId, flatten: true });
     return async (expression) => {
       const { result, exceptionDetails } = await this.send(

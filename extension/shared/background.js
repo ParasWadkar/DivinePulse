@@ -284,9 +284,29 @@ function extensionOf(filename) {
   return dot === -1 ? "" : base.slice(dot + 1).toLowerCase();
 }
 
+/** How long ago a download may have begun and still count as a new one. */
+const JUST_STARTED_MS = 60 * 1000;
+
+/**
+ * Whether this is somebody downloading something, and not the browser
+ * reading its own list back.
+ *
+ * A Chromium browser announces every old entry in its download list as if it
+ * had just been created, each time it starts. Taking those at their word
+ * handed over a whole list at once: months of files fetched again, and links
+ * long since expired filling the queue. One that is being carried on from
+ * earlier is left alone too, as the browser already has part of it.
+ */
+function hasJustStarted(item) {
+  if (item.state && item.state !== "in_progress") return false;
+  const began = Date.parse(item.startTime ?? "");
+  return Number.isNaN(began) || Date.now() - began < JUST_STARTED_MS;
+}
+
 /** Whether this download is worth handing to the engine. */
 async function shouldTakeOver(item, settings) {
   if (!settings.enabled) return false;
+  if (!hasJustStarted(item)) return false;
   // Only ordinary web downloads: blob: and data: have no URL to re-fetch.
   if (!/^https?:/i.test(item.url ?? "")) return false;
   if (item.byExtensionId) return false; // started by another extension
@@ -388,6 +408,9 @@ api.downloads.onDeterminingFilename?.addListener((item, suggest) => {
 
 /** The same for Firefox, which has no such question to answer. */
 async function decideWhilePaused(item) {
+  // Before the pause: an old entry is not to be touched at all.
+  if (!hasJustStarted(item)) return;
+
   // Pause before doing anything else, including reading settings.
   //
   // Handing over means asking the engine and only cancelling the browser's
@@ -1005,6 +1028,43 @@ api.runtime.onMessage.addListener((message, _sender, respond) => {
   return true; // reply arrives asynchronously
 });
 
+// ---------------------------------------------------------------------------
+// Keeping up with the app
+// ---------------------------------------------------------------------------
+
+const NEWER_KEY = "idmNewerOnDisk";
+
+/**
+ * Reloads this extension once the app has put a newer one in its folder.
+ *
+ * It is loaded from the app's own folder, so an update to the app replaces
+ * the files, but a browser that is open goes on running the ones it read
+ * when it started. Faults that had been fixed carried on for as long as the
+ * browser stayed open, with nothing anywhere to say why.
+ *
+ * Only when the same newer version is seen twice, a minute apart, so as not
+ * to reload in the middle of the installer writing the files. Asking for
+ * the manifest reads the folder; in Firefox it reads the package, which
+ * never differs from what is running.
+ */
+async function reloadIfReplaced() {
+  let onDisk;
+  try {
+    const file = await fetch(api.runtime.getURL("manifest.json"), { cache: "no-store" });
+    onDisk = (await file.json()).version;
+  } catch {
+    return; // Being written at this moment. The next minute will do.
+  }
+  if (!onDisk || onDisk === api.runtime.getManifest().version) return;
+
+  const seen = (await api.storage.session.get(NEWER_KEY))[NEWER_KEY];
+  if (seen === onDisk) {
+    api.runtime.reload();
+  } else {
+    await api.storage.session.set({ [NEWER_KEY]: onDisk });
+  }
+}
+
 const RECONNECT_ALARM = "idm-reconnect";
 
 // A browser started before the app finds nothing listening, and an MV3
@@ -1018,6 +1078,7 @@ api.alarms?.create(RECONNECT_ALARM, { periodInMinutes: 1 });
 
 api.alarms?.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== RECONNECT_ALARM) return;
+  await reloadIfReplaced();
   const state = await getState();
 
   if (state.unavailable) {

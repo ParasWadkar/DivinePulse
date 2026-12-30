@@ -3433,16 +3433,7 @@ async fn pump_inner(inner: Arc<Inner>) {
                 }
             }
 
-            // In the order they stand in, which is the order they were asked
-            // for in until somebody drags one.
-            let mut waiting: Vec<(i64, JobId, Option<i64>)> = jobs
-                .iter()
-                .filter(|(_, job)| job.waiting && job.status.state == JobState::Queued)
-                .map(|(id, job)| (job.status.position, *id, job.queue))
-                .collect();
-            waiting.sort_by_key(|(position, id, _)| (*position, id.0));
-            let waiting: Vec<(JobId, Option<i64>)> =
-                waiting.into_iter().map(|(_, id, queue)| (id, queue)).collect();
+            let waiting = in_turn(&jobs);
 
             // The first that *may* start, which is not always the first
             // waiting: see `queues::next_to_start`.
@@ -3462,6 +3453,30 @@ async fn pump_inner(inner: Arc<Inner>) {
         };
         start(&inner, id, *config).await;
     }
+}
+
+/// Who is waiting for a slot, in the order they should be offered one.
+///
+/// The order they stand in, which is the order they were asked for in until
+/// somebody drags one, except that a download which keeps failing goes behind
+/// those that have failed less. By place alone, two dead links at the top of
+/// the list hand the only slot back and forth and nothing below them is ever
+/// tried.
+///
+/// One that has something to show for itself is forgiven the first failure:
+/// that is a dropped connection, and a download most of the way through
+/// should not lose its place to one.
+fn in_turn(jobs: &HashMap<JobId, JobRecord>) -> Vec<(JobId, Option<i64>)> {
+    let mut waiting: Vec<_> = jobs
+        .iter()
+        .filter(|(_, job)| job.waiting && job.status.state == JobState::Queued)
+        .map(|(id, job)| {
+            let failures = job.attempts.saturating_sub(u32::from(job.status.downloaded > 0));
+            ((failures, job.status.position, id.0), *id, job.queue)
+        })
+        .collect();
+    waiting.sort_by_key(|(turn, ..)| *turn);
+    waiting.into_iter().map(|(_, id, queue)| (id, queue)).collect()
 }
 
 /// Spawns the download task for a job that has just been given a slot.
@@ -5441,6 +5456,29 @@ mod tests {
         assert!(!looks_stalled(&checking), "there is nothing left for it to receive");
         checking.status.downloaded = 4_999;
         assert!(looks_stalled(&checking), "one byte short is still waiting for it");
+    }
+
+    #[test]
+    fn a_dead_link_does_not_keep_its_place_in_front_of_ones_never_tried() {
+        // One at a time, two dead links at the top: they took turns with the
+        // only slot for ever, and nothing below them was tried at all.
+        let waiting = |place: i64, attempts: u32, downloaded: u64| {
+            let mut job = gone_quiet("https://files.example.invalid/a.zip", STALL_AFTER);
+            job.status.state = JobState::Queued;
+            job.status.position = place;
+            job.waiting = true;
+            job.attempts = attempts;
+            job.status.downloaded = downloaded;
+            (JobId(place as u64), job)
+        };
+        let order = |jobs: Vec<(JobId, JobRecord)>| -> Vec<u64> {
+            in_turn(&jobs.into_iter().collect()).into_iter().map(|(id, _)| id.0).collect()
+        };
+
+        assert_eq!(order(vec![waiting(1, 5, 0), waiting(2, 4, 0), waiting(3, 0, 0)]), [3, 2, 1]);
+        assert_eq!(order(vec![waiting(1, 1, 0), waiting(2, 0, 0)]), [2, 1]);
+        // One dropped connection does not cost a download its place.
+        assert_eq!(order(vec![waiting(1, 1, 9000), waiting(2, 0, 0)]), [1, 2]);
     }
 
     #[test]

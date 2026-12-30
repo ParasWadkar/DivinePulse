@@ -219,7 +219,10 @@ pub fn classify(requested: ByteRange, facts: &ResponseFacts<'_>) -> ProbeOutcome
         // fixes it. The HTTP layer has already tried any saved password by
         // the time this is reached, so a 401 here is final.
         401 => return ProbeOutcome::NeedsSignIn,
-        403 => return ProbeOutcome::ReResolve,
+        // 618 is GitHub's own number for the same thing. Its release files are
+        // served from signed links good for about an hour, and an old one is
+        // answered "618 jwt:expired".
+        403 | 618 => return ProbeOutcome::ReResolve,
         404 | 410 => return ProbeOutcome::NeedsNewUrl,
         416 => {
             // Carries `bytes */total`, which tells us the real size.
@@ -453,6 +456,8 @@ mod tests {
     fn an_expired_signed_url_is_re_resolved_not_failed() {
         // /expiring. The commonest real resume failure: the link aged out.
         assert_eq!(classify(PROBE, &facts(403)), ProbeOutcome::ReResolve);
+        // GitHub's number for a release link that has aged out.
+        assert_eq!(classify(PROBE, &facts(618)), ProbeOutcome::ReResolve);
     }
 
     #[test]

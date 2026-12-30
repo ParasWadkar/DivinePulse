@@ -19,6 +19,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -155,7 +156,10 @@ async function main() {
     const devtools = new Devtools(child);
     const { product } = await devtools.send("Browser.getVersion");
 
-    const { id } = await devtools.send("Extensions.loadUnpacked", { path: EXTENSION });
+    // From a copy, so that its files can be replaced further down.
+    const extension = temporary("idm-crext-");
+    cpSync(EXTENSION, extension, { recursive: true });
+    const { id } = await devtools.send("Extensions.loadUnpacked", { path: extension });
     check("the extension loads", id === chromiumExtensionId(), `${id} in ${product}`);
 
     const request = await until(() => said.join("").match(/idm --approve ([0-9a-f]+)/)?.[1]);
@@ -224,6 +228,47 @@ async function main() {
     );
     check("a small one is left to the browser, which finishes it", Boolean(small));
     if (!small) await explain();
+
+    // What a browser says about its old downloads each time it starts, and
+    // about one being carried on with. A throwaway profile's extension does
+    // not outlast a restart, so the question is put to it directly.
+    await status();
+    let background = await devtools.background(id);
+    const wants = (more) =>
+      background(`(async () => shouldTakeOver({ id: 1, url: "https://files.example/a.zip",
+        filename: "a.zip", fileSize: 50000000, state: "in_progress",
+        startTime: new Date().toISOString(), ...${JSON.stringify(more)} }, await getSettings()))()`);
+    const longAgo = new Date(Date.now() - 86_400_000).toISOString();
+    check("a download that has just begun is wanted", (await wants({})) === true);
+    check(
+      "one already in the browser's list is not",
+      (await wants({ state: "complete", startTime: longAgo })) === false &&
+        (await wants({ state: "interrupted" })) === false &&
+        (await wants({ startTime: longAgo })) === false,
+    );
+
+    // The app updating itself, underneath a browser that stays open.
+    // Developer mode as everybody with this extension has it: a folder of
+    // files cannot be loaded, or loaded again, without it.
+    const page = await devtools.open("chrome://extensions");
+    await sleep(1000);
+    await page("chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true })");
+    const manifestAt = join(extension, "manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestAt, "utf8"));
+    writeFileSync(manifestAt, JSON.stringify({ ...manifest, version: "99.0.0" }));
+    const running = async () => {
+      await status();
+      background = await devtools.background(id);
+      return background?.("chrome.runtime.getManifest().version");
+    };
+    await background("reloadIfReplaced()");
+    const first = await running();
+    check("a newer copy seen once is waited on", first === manifest.version, first);
+    await background("reloadIfReplaced()").catch(() => {}); // it takes itself away
+    await sleep(1500);
+    const second = await running();
+    check("and seen again is the one that runs", second === "99.0.0", second);
+
     if (taken) check("the file is not empty", readFileSync(taken).some((byte) => byte !== 0));
   } finally {
     child.kill();

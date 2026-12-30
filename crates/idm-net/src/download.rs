@@ -582,55 +582,86 @@ async fn probe_over_best_transport(
             // learned on and for a week, so this is not a permanent verdict.
             Some(known) => Ok((ask(&with_h3(known), first).await?, None)),
             None => {
-                let mut racers = tokio::task::JoinSet::new();
                 let h3 = with_h3(true);
                 let tcp = with_h3(false);
-                racers.spawn(async move { (true, ask(&h3, first).await) });
-                racers.spawn(async move { (false, ask(&tcp, first).await) });
-
-                // First *success* wins, not first to finish: h3 failing fast
-                // against a host that has never heard of it is the expected
-                // case, and must not lose the race for TCP.
-                let mut last_failure = None;
-                let mut refused = None;
-                while let Some(joined) = racers.join_next().await {
-                    let (was_h3, result) = joined.expect("probe task panicked");
-                    match result {
-                        Ok(answer @ Answer::Refused { .. }) => {
-                            // The file, only not in parts. A server that will
-                            // not split it over one transport is not going to
-                            // over the other, and waiting to be told so is a
-                            // connect timeout spent looking at nothing.
-                            if matches!(&answer, Answer::Refused { error, .. }
-                                if one_connection_may_do(error))
-                            {
-                                racers.abort_all();
-                                return Ok((answer, None));
-                            }
-                            refused = Some(answer);
-                        }
-                        Ok(target) => {
-                            racers.abort_all();
-                            if std::env::var_os("IDM_TRACE_PHASES").is_some() {
-                                eprintln!(
-                                    "phase            transport race won by {}",
-                                    if was_h3 { "HTTP/3" } else { "TCP" }
-                                );
-                            }
-                            return Ok((target, Some(was_h3)));
-                        }
-                        Err(failure) => last_failure = Some(failure),
-                    }
-                }
-                // What a server said over what a transport could not do: "the
-                // file is gone" is the answer, and "HTTP/3 did not connect"
-                // is only how the other question went.
-                match refused {
-                    Some(answer) => Ok((answer, None)),
-                    None => Err(last_failure.expect("a race with no result and no failure")),
-                }
+                race(async move { ask(&h3, first).await }, async move { ask(&tcp, first).await })
+                    .await
             }
         },
+    }
+}
+
+/// How long HTTP/3 is given to do better once TCP has failed.
+///
+/// Both were asked at the same moment, so by then it has had as long as TCP
+/// took and this besides.
+const H3_GRACE: Duration = Duration::from_secs(2);
+
+/// Asks over both transports and settles on one answer.
+///
+/// HTTP/3 is not waited for once TCP is done. Where nothing answers it, and
+/// GitHub's file servers are such a place, it only ends when it gives up,
+/// minutes later: a link refused in half a second held the only slot for
+/// seven minutes before anybody was told.
+async fn race(
+    h3: impl Future<Output = Result<Answer, DownloadError>> + Send + 'static,
+    tcp: impl Future<Output = Result<Answer, DownloadError>> + Send + 'static,
+) -> Result<(Answer, Option<bool>), DownloadError> {
+    let mut racers = tokio::task::JoinSet::new();
+    racers.spawn(async move { (true, h3.await) });
+    racers.spawn(async move { (false, tcp.await) });
+
+    // First *success* wins, not first to finish: h3 failing fast
+    // against a host that has never heard of it is the expected
+    // case, and must not lose the race for TCP.
+    let mut last_failure = None;
+    let mut refused = None;
+    let mut enough = std::pin::pin!(tokio::time::sleep(H3_GRACE));
+    let mut tcp_is_done = false;
+    loop {
+        let joined = tokio::select! {
+            joined = racers.join_next() => joined,
+            () = &mut enough, if tcp_is_done => break,
+        };
+        let Some(joined) = joined else { break };
+        let (was_h3, result) = joined.expect("probe task panicked");
+        if !was_h3 {
+            tcp_is_done = true;
+            enough.as_mut().reset(tokio::time::Instant::now() + H3_GRACE);
+        }
+        match result {
+            Ok(answer @ Answer::Refused { .. }) => {
+                // The file, only not in parts. A server that will
+                // not split it over one transport is not going to
+                // over the other, and waiting to be told so is a
+                // connect timeout spent looking at nothing.
+                if matches!(&answer, Answer::Refused { error, .. }
+                    if one_connection_may_do(error))
+                {
+                    racers.abort_all();
+                    return Ok((answer, None));
+                }
+                refused = Some(answer);
+            }
+            Ok(target) => {
+                racers.abort_all();
+                if std::env::var_os("IDM_TRACE_PHASES").is_some() {
+                    eprintln!(
+                        "phase            transport race won by {}",
+                        if was_h3 { "HTTP/3" } else { "TCP" }
+                    );
+                }
+                return Ok((target, Some(was_h3)));
+            }
+            Err(failure) => last_failure = Some(failure),
+        }
+    }
+    // What a server said over what a transport could not do: "the
+    // file is gone" is the answer, and "HTTP/3 did not connect"
+    // is only how the other question went.
+    match refused {
+        Some(answer) => Ok((answer, None)),
+        None => Err(last_failure.expect("a race with no result and no failure")),
     }
 }
 
@@ -2200,6 +2231,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_refusal_is_not_held_up_by_http3_never_answering() {
+        // GitHub's file servers, asked for a release link that had expired:
+        // refused over TCP at once, and over HTTP/3 nothing at all.
+        let refused = async {
+            Ok(Answer::Refused {
+                error: DownloadError::Unusable(ProbeOutcome::ReResolve),
+                whole: None,
+            })
+        };
+        let answer =
+            tokio::time::timeout(H3_GRACE * 3, race(std::future::pending(), refused)).await;
+        assert!(matches!(
+            answer.expect("it should not wait on HTTP/3"),
+            Ok((
+                Answer::Refused { error: DownloadError::Unusable(ProbeOutcome::ReResolve), .. },
+                None
+            ))
+        ));
+
+        // The other way about, TCP is waited for: HTTP/3 failing says nothing
+        // about whether the file can be had.
+        let slow = async {
+            tokio::time::sleep(H3_GRACE + Duration::from_millis(500)).await;
+            Err(DownloadError::NoRangeSupport)
+        };
+        let failed = async { Err(DownloadError::Stalled { attempts: 1 }) };
+        assert!(matches!(race(failed, slow).await, Err(DownloadError::NoRangeSupport)));
+    }
 
     #[test]
     fn filenames_from_urls_are_sanitised() {
