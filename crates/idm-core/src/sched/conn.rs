@@ -98,9 +98,8 @@ pub struct ConnPolicy {
     /// Leave the fast climb after this many additions, or on the first weak
     /// gain or throttle, whichever comes first.
     pub fast_ramp_steps: u32,
-    /// On a throttle, drop to this fraction of the current count.
-    pub throttle_backoff_frac: f64,
-    /// And do not probe upwards again for this long.
+    /// After a server refuses a connection, do not try for one more until
+    /// this long has passed.
     pub throttle_quiet: Duration,
     /// Settle after this many consecutive weak gains.
     pub weak_gains_before_settling: u32,
@@ -117,8 +116,9 @@ impl Default for ConnPolicy {
             // expect from an ordinary client, and the thing this is
             // measured against opens exactly that many.
             //
-            // It is an opening bid, not a floor: a throttle still cuts it
-            // to 70%, the learned ceiling still caps it, and a file too
+            // It is an opening bid, not a floor: a server that refuses some
+            // of them settles the count at the ones it took, the learned
+            // ceiling still caps it, and a file too
             // small to be worth splitting still goes down a single
             // connection. What it removes is one 150 ms climb step from
             // every first download of a host, which was pure latency.
@@ -143,7 +143,6 @@ impl Default for ConnPolicy {
             fast_probe_interval: Duration::from_millis(120),
             fast_ramp_frac: 1.0,
             fast_ramp_steps: 4,
-            throttle_backoff_frac: 0.7,
             throttle_quiet: Duration::from_secs(30),
             weak_gains_before_settling: 2,
         }
@@ -173,8 +172,6 @@ pub struct Observation {
     pub mean_per_conn_bps: f64,
     /// Spread of per-connection rates, as a fraction of the mean.
     pub per_conn_spread_frac: f64,
-    /// 429/503/509, a `Retry-After`, or an RST surge.
-    pub throttled: bool,
     /// The writer has been back-pressuring: the disk is the bottleneck.
     pub writer_backpressure: bool,
     /// Chunk interarrival p95 relative to its earlier baseline.
@@ -189,7 +186,6 @@ impl Observation {
             aggregate_bps,
             mean_per_conn_bps: aggregate_bps / f64::from(connections.max(1)),
             per_conn_spread_frac: 0.3,
-            throttled: false,
             writer_backpressure: false,
             interarrival_p95_ratio: 1.0,
             rtt: Duration::from_millis(20),
@@ -227,15 +223,15 @@ pub enum ConnDecision {
         at: u32,
         reason: SettleReason,
     },
-    /// Throttled: back off and stop probing for a while.
+    /// Fewer: a lower count turned out to be as fast.
     Reduce {
         to: u32,
         ceiling: u32,
     },
 }
 
-/// The AIMD controller: additive increase while it pays, multiplicative
-/// decrease the moment the server objects.
+/// The controller: climb while it pays, and when the server says how many
+/// connections it will take, take its word for it.
 #[derive(Debug, Clone)]
 pub struct ConnController {
     policy: ConnPolicy,
@@ -245,9 +241,12 @@ pub struct ConnController {
     settled: Option<SettleReason>,
     /// Additions made during the initial fast climb.
     fast_steps: u32,
-    /// Once throttled, the fast climb is never re-entered: this host has
+    /// Once refused, the fast climb is never re-entered: this host has
     /// already shown it objects.
-    ever_throttled: bool,
+    ever_refused: bool,
+    /// The count is where the server drew the line rather than where the
+    /// measurements led, so measurements do not get to move it.
+    limited: bool,
     /// Aggregate throughput before the most recent addition, to measure the
     /// marginal benefit of that addition rather than absolute speed.
     baseline_bps: f64,
@@ -294,7 +293,8 @@ impl ConnController {
             weak_gains: 0,
             settled: None,
             fast_steps: 0,
-            ever_throttled: false,
+            ever_refused: false,
+            limited: false,
             baseline_bps: 0.0,
             baseline_per_conn_bps: 0.0,
             quiet_until_ms: 0,
@@ -342,12 +342,49 @@ impl ConnController {
         self.settled
     }
 
-    /// Forces a single upward probe, used once a throttle's quiet period ends.
-    pub fn allow_one_probe(&mut self, now_ms: u64) {
-        self.settled = None;
+    /// The server took `accepted` connections and refused one more.
+    ///
+    /// That is a measurement, and a better one than any the ramp can make, so
+    /// the count goes straight to it. It used to be lowered by a third for
+    /// every refusal, on the theory that a refusal is a warning shot. But
+    /// connections are opened together and refused together: a server that
+    /// allows four of a first sixteen says no twelve times in one breath, and
+    /// twelve warnings took the count to one and kept it there. A download
+    /// from such a server ran slower than a browser's.
+    ///
+    /// Never asks for more straight away, because piling on is what turns a
+    /// refusal into a ban. One more is tried after a quiet spell, and one
+    /// after that, since what used the other places may have been something
+    /// else that has since finished.
+    pub fn limit_to(&mut self, accepted: u32, now_ms: u64) -> u32 {
+        self.current = accepted.clamp(1, self.policy.per_host_max);
+        self.ceiling = self.current;
+        self.limited = true;
+        self.refused_at(now_ms + self.policy.throttle_quiet.as_millis() as u64);
+        self.current
+    }
+
+    /// The server refused with nothing else of ours open, so it is not a
+    /// matter of how many. Start again from one connection when it next
+    /// answers, and climb from there with care.
+    pub fn turned_away(&mut self, now_ms: u64) -> u32 {
+        self.ceiling = self.current.saturating_sub(1).max(1);
+        self.current = 1;
+        self.limited = false;
+        self.refused_at(now_ms + self.policy.probe_interval.as_millis() as u64);
+        self.current
+    }
+
+    fn refused_at(&mut self, quiet_until_ms: u64) {
+        self.ever_refused = true;
         self.weak_gains = 0;
+        self.settled = None;
+        // The server has just said this many is too many, which is a stronger
+        // statement than anything a search for a cheaper count could measure.
         self.descending = false;
-        self.next_decision_ms = now_ms;
+        self.quiet_until_ms = quiet_until_ms;
+        self.next_decision_ms = quiet_until_ms;
+        self.baseline_bps = 0.0;
     }
 
     /// Feeds in a measurement window and returns what to do.
@@ -357,36 +394,6 @@ impl ConnController {
         observation: &Observation,
         global_in_use: u32,
     ) -> ConnDecision {
-        // A throttle is acted on immediately, whatever else is going on.
-        //
-        // Retrying the throttled request on a *fresh* connection is precisely
-        // what escalates a 429 into a temporary IP ban, so the count comes down
-        // and stays down for a while.
-        if observation.throttled {
-            // The count we were at is now known to be too many, so that
-            // becomes the ceiling. The backoff is then applied to the *new*
-            // ceiling rather than the old count, which is what leaves headroom
-            // for the single upward probe after the quiet period. Backing off
-            // from the old count instead can land exactly on the ceiling, and
-            // the probe then has nowhere to go and can never fire.
-            self.ceiling = self.current.saturating_sub(1).max(1);
-            let reduced = ((f64::from(self.ceiling) * self.policy.throttle_backoff_frac).ceil()
-                as u32)
-                .max(1);
-            self.current = reduced.min(self.ceiling);
-            self.weak_gains = 0;
-            self.settled = None;
-            // A throttle outranks the search for a cheaper count: the server
-            // has just said this many is too many, which is a stronger
-            // statement than anything the descent was about to measure.
-            self.descending = false;
-            self.ever_throttled = true;
-            self.quiet_until_ms = now_ms + self.policy.throttle_quiet.as_millis() as u64;
-            self.next_decision_ms = self.quiet_until_ms;
-            self.baseline_bps = 0.0;
-            return ConnDecision::Reduce { to: self.current, ceiling: self.ceiling };
-        }
-
         // Noted on every window, including the ones too early to act on:
         // the measurement belongs to the count that produced it, and that
         // is what makes a later retreat possible.
@@ -400,6 +407,16 @@ impl ConnController {
             return ConnDecision::Hold;
         }
 
+        if self.limited {
+            if self.ceiling < self.policy.per_host_max {
+                self.ceiling += 1;
+                self.current = self.ceiling;
+                self.quiet_until_ms = now_ms + self.policy.throttle_quiet.as_millis() as u64;
+                return ConnDecision::Add { to: self.current };
+            }
+            self.limited = false;
+        }
+
         // The descent gets the *steady* interval even though it is not
         // steady state. A window taken straight after connections close
         // measures them draining rather than the count that remains, and
@@ -411,8 +428,7 @@ impl ConnController {
         }
 
         if let Some(reason) = self.settled {
-            // Settled means settled; only `allow_one_probe` or a throttle
-            // moves the count again.
+            // Settled means settled; only a refusal moves the count again.
             let _ = reason;
             return ConnDecision::Hold;
         }
@@ -481,13 +497,13 @@ impl ConnController {
         self.try_add(global_in_use)
     }
 
-    /// Whether the ramp is still climbing freely: nothing has throttled, no
+    /// Whether the ramp is still climbing freely: nothing was refused, no
     /// gain has been weak, and the step budget is not spent.
     fn in_fast_ramp(&self) -> bool {
         // Tolerates a single weak window. Requiring a spotless record meant one
         // noisy measurement disabled the fast climb for the rest of the
         // download, dropping it back to the long steady-state interval.
-        !self.ever_throttled
+        !self.ever_refused
             && self.weak_gains < self.policy.weak_gains_before_settling
             && self.fast_steps < self.policy.fast_ramp_steps
             && self.settled.is_none()
@@ -621,6 +637,50 @@ impl ConnController {
             net_fingerprint: fingerprint,
             updated_at_ms: now_ms,
         }
+    }
+}
+
+/// How long to wait before asking a server that refused.
+///
+/// The first wait is short. By far the commonest refusal of a count the
+/// server was happy with a moment ago is one connection ending and the next
+/// beginning before the server has finished putting the first away, and it is
+/// over in milliseconds. A server that means it says so again, and from then
+/// on its own `Retry-After` is kept to.
+#[derive(Debug, Clone, Default)]
+pub struct Backoff {
+    refusals: u32,
+    until_ms: u64,
+}
+
+impl Backoff {
+    const FIRST_MS: u64 = 100;
+    /// Longer than this and a download looks dead to whoever is watching it,
+    /// the app's own watchdog included, which gives up at thirty seconds.
+    const LONGEST_MS: u64 = 20_000;
+    /// This many in a row, and the server has changed its mind about how many
+    /// connections it will take.
+    const MEANT_IT: u32 = 4;
+
+    /// Records a refusal, and says whether the server plainly means it.
+    pub fn refused(&mut self, now_ms: u64, retry_after: Option<Duration>) -> bool {
+        self.refusals = self.refusals.saturating_add(1);
+        let own = Self::FIRST_MS << (self.refusals - 1).min(8);
+        let asked = retry_after
+            .filter(|_| self.refusals > 1)
+            .map_or(0, |wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        self.until_ms = now_ms.saturating_add(own.max(asked).min(Self::LONGEST_MS));
+        self.refusals >= Self::MEANT_IT
+    }
+
+    /// The server answered, so the next refusal is a new matter.
+    pub fn accepted(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Milliseconds still to wait before asking for anything.
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.until_ms.saturating_sub(now_ms)
     }
 }
 
@@ -833,34 +893,6 @@ mod tests {
     }
 
     #[test]
-    fn a_throttle_ends_the_fast_climb_for_good() {
-        // Once a host has objected, creeping back up is the only safe way.
-        let policy = ConnPolicy::default();
-        let mut clock = 0u64;
-        let mut controller = ConnController::new(policy.clone(), clock);
-        clock += 300;
-        controller.observe(clock, &Observation::healthy(10.0 * MBPS, 4), 0);
-
-        let mut throttle = Observation::healthy(10.0 * MBPS, controller.connections());
-        throttle.throttled = true;
-        controller.observe(clock, &throttle, 0);
-
-        // After the quiet period the climb resumes, but at the cautious +2
-        // rather than doubling.
-        let later = clock + policy.throttle_quiet.as_millis() as u64 + 1;
-        controller.allow_one_probe(later);
-        let before = controller.connections();
-        if let ConnDecision::Add { to } =
-            controller.observe(later, &Observation::healthy(500.0 * MBPS, before), 0)
-        {
-            assert!(
-                to - before <= policy.step,
-                "grew from {before} to {to} after a throttle; should creep, not double"
-            );
-        }
-    }
-
-    #[test]
     fn it_settles_when_additions_stop_paying() {
         // The fast climb is disabled here so this exercises steady state. While
         // doubling, a flat aggregate necessarily halves the per-connection rate,
@@ -1007,7 +1039,6 @@ mod tests {
             aggregate_bps: 105.0 * MBPS,
             mean_per_conn_bps: 8.0 * MBPS,
             per_conn_spread_frac: 0.4,
-            throttled: false,
             writer_backpressure: false,
             interarrival_p95_ratio: 1.0,
             rtt: Duration::from_millis(20),
@@ -1017,61 +1048,104 @@ mod tests {
     }
 
     #[test]
-    fn a_throttle_halves_the_count_and_lowers_the_ceiling() {
-        let policy = ConnPolicy::default();
-        let mut clock = 0;
-        let mut controller = ConnController::new(policy.clone(), clock);
-
-        // Climb a little first.
-        let mut rate = 10.0 * MBPS;
-        for _ in 0..3 {
-            let connections = controller.connections();
-            step(&mut controller, &mut clock, &Observation::healthy(rate, connections));
-            rate *= 2.0;
+    fn a_burst_of_refusals_leaves_the_connections_the_server_took() {
+        // Sixteen opened together, four allowed: twelve refusals arrive one
+        // after another while the four are getting on with it. This used to
+        // end at one connection.
+        let mut controller = ConnController::new(ConnPolicy::default(), 0);
+        for still_open in (4..16).rev() {
+            controller.limit_to(still_open, 60);
         }
-        let before = controller.connections();
-        assert!(before > 4);
-
-        let mut observation = Observation::healthy(rate, before);
-        observation.throttled = true;
-        let decision = controller.observe(clock + 100, &observation, 0);
-
-        let ConnDecision::Reduce { to, ceiling } = decision else {
-            panic!("expected a reduction, got {decision:?}");
-        };
-        assert!(to < before, "count should fall from {before}, got {to}");
-        assert_eq!(ceiling, before - 1, "ceiling should sit below where it broke");
-        assert!(controller.connections() <= ceiling);
+        assert_eq!(controller.connections(), 4);
+        assert_eq!(controller.ceiling(), 4);
     }
 
     #[test]
-    fn after_a_throttle_it_stays_quiet_then_probes_once() {
+    fn after_a_refusal_it_asks_for_one_more_at_a_time_and_not_soon() {
         let policy = ConnPolicy::default();
-        let mut clock = 1_000_000;
-        let mut controller = ConnController::new(policy.clone(), clock);
-        step(&mut controller, &mut clock, &Observation::healthy(50.0 * MBPS, 4));
+        let quiet = policy.throttle_quiet.as_millis() as u64;
+        let mut controller = ConnController::new(policy.clone(), 0);
+        controller.limit_to(4, 0);
 
-        let mut observation = Observation::healthy(50.0 * MBPS, controller.connections());
-        observation.throttled = true;
-        controller.observe(clock, &observation, 0);
+        // However good it looks, and it always looks good: the server is the
+        // one that said four.
+        let good = Observation::healthy(500.0 * MBPS, 4);
+        for now in (0..quiet).step_by(150) {
+            assert_eq!(controller.observe(now, &good, 0), ConnDecision::Hold);
+        }
+        assert_eq!(controller.observe(quiet, &good, 0), ConnDecision::Add { to: 5 });
+        assert_eq!(controller.observe(quiet + 150, &good, 0), ConnDecision::Hold);
+        assert_eq!(controller.observe(quiet * 2, &good, 0), ConnDecision::Add { to: 6 });
 
-        // Within the quiet period nothing moves, however good it looks.
-        let good = Observation::healthy(500.0 * MBPS, controller.connections());
-        let quiet_ms = policy.throttle_quiet.as_millis() as u64;
-        assert_eq!(controller.observe(clock + quiet_ms / 2, &good, 0), ConnDecision::Hold);
+        // Six was one too many. Back to five, and quiet again.
+        controller.limit_to(5, quiet * 2 + 50);
+        assert_eq!(controller.observe(quiet * 3, &good, 0), ConnDecision::Hold);
+        assert_eq!(controller.connections(), 5);
+        // Never past what one host may be given, however long it goes on.
+        let highest = (4..60)
+            .map(|n| {
+                controller.observe(quiet * n, &good, 0);
+                controller.connections()
+            })
+            .max();
+        assert_eq!(highest, Some(policy.per_host_max));
+    }
 
-        // Afterwards, one deliberate probe is allowed.
-        let later = clock + quiet_ms + 1;
-        controller.allow_one_probe(later);
-        let probe = controller.observe(later, &good, 0);
-        assert!(
-            matches!(probe, ConnDecision::Add { .. }),
-            "the post-quiet probe must have somewhere to go, got {probe:?}"
-        );
-        assert!(
-            controller.connections() <= controller.ceiling(),
-            "a probe must not exceed the learned ceiling"
-        );
+    #[test]
+    fn a_count_the_server_set_is_not_remembered_as_a_measurement() {
+        // Another download may have been using the other places. Remembered,
+        // it would hold every download from this host back for a week.
+        let mut controller = ConnController::new(ConnPolicy::default(), 0);
+        controller.observe(300, &Observation::healthy(10.0 * MBPS, 8), 0);
+        controller.limit_to(2, 400);
+        assert_eq!(controller.settled(), None);
+    }
+
+    #[test]
+    fn a_server_that_refuses_everything_is_begun_again_with_care() {
+        let policy = ConnPolicy::default();
+        let mut controller = ConnController::new(policy.clone(), 0);
+        assert_eq!(controller.turned_away(100), 1);
+
+        // It climbs again, but never by doubling.
+        let mut rate = 5.0 * MBPS;
+        let mut before = 1;
+        for n in 2..12 {
+            let decision = controller.observe(n * 2_000, &Observation::healthy(rate, before), 0);
+            if let ConnDecision::Add { to } = decision {
+                assert!(to - before <= policy.step, "from {before} to {to}");
+                before = to;
+                rate *= 1.5;
+            }
+        }
+        assert!(before > 1, "one refusal must not mean one connection for good");
+    }
+
+    #[test]
+    fn the_first_wait_is_short_and_then_the_server_is_taken_at_its_word() {
+        let hour = Some(Duration::from_secs(3600));
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.remaining_ms(0), 0);
+
+        assert!(!backoff.refused(1_000, Some(Duration::from_secs(2))));
+        assert_eq!(backoff.remaining_ms(1_000), 100, "a place not given back yet");
+        assert!(!backoff.refused(1_100, Some(Duration::from_secs(2))));
+        assert_eq!(backoff.remaining_ms(1_100), 2_000);
+        assert_eq!(backoff.remaining_ms(9_000), 0);
+
+        // With nothing to go on it waits longer each time, and it never waits
+        // so long that the download looks dead.
+        assert!(!backoff.refused(9_000, None));
+        assert_eq!(backoff.remaining_ms(9_000), 400);
+        assert!(backoff.refused(10_000, hour), "four in a row is meant");
+        assert_eq!(backoff.remaining_ms(10_000), 20_000);
+        (0..100).for_each(|_| _ = backoff.refused(10_000, None));
+        assert_eq!(backoff.remaining_ms(10_000), 20_000);
+
+        backoff.accepted();
+        assert_eq!(backoff.remaining_ms(10_000), 0);
+        assert!(!backoff.refused(20_000, hour));
+        assert_eq!(backoff.remaining_ms(20_000), 100);
     }
 
     #[test]

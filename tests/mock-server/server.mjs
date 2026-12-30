@@ -284,6 +284,9 @@ function basicExpected() {
 }
 
 
+/** How many answers from `/one-in-four` are being sent at this moment. */
+let openNow = 0;
+
 function bumpHits(key) {
   const next = (hitCounts.get(key) ?? 0) + 1;
   hitCounts.set(key, next);
@@ -894,6 +897,60 @@ const routes = {
     },
   },
 
+
+  "/one-in-four": {
+    description:
+      "One request in four goes wrong and the rest are fine: `?trouble=silent` stops sending " +
+      "after 200 KB and says nothing more, `?trouble=mute` never answers at all, and " +
+      "`?trouble=slow` runs at a twentieth of the speed. Without `trouble`, `?most=` refuses " +
+      "whatever is over that many at once with a 503. Each connection gets `?bps=`.",
+    handler: (req, res, url) => {
+      const total = sizeFromQuery(url);
+      const range = parseRange(req.headers.range, total);
+      if (range === "unsatisfiable") return sendUnsatisfiable(res, total);
+      const span = range ?? { start: 0, end: total };
+      // Whatever only asks about the file is answered properly.
+      if (span.end - span.start < 1024) return serveHonestly(req, res, total);
+
+      const most = Number(url.searchParams.get("most") ?? Infinity);
+      if (openNow >= most) {
+        res.writeHead(503, { "Retry-After": "1", "Content-Length": "0" });
+        return res.end();
+      }
+      openNow += 1;
+      const trouble =
+        bumpHits("one-in-four") % 4 === 2 ? url.searchParams.get("trouble") : null;
+      const bps = Number(url.searchParams.get("bps") ?? 4_000_000) / (trouble === "slow" ? 20 : 1);
+      const quietAt = trouble === "silent" ? span.start + 200_000 : Infinity;
+
+      if (trouble !== "mute") {
+        res.writeHead(range ? 206 : 200, {
+          "Accept-Ranges": "bytes",
+          ETag: `"honest-${total}"`,
+          ...(range ? { "Content-Range": `bytes ${span.start}-${span.end - 1}/${total}` } : {}),
+          "Content-Length": String(span.end - span.start),
+        });
+      }
+      const began = performance.now();
+      let offset = span.start;
+      const tick = setInterval(() => {
+        if (trouble === "mute") return;
+        const due = span.start + Math.floor(((performance.now() - began) / 1000) * bps);
+        const next = Math.min(span.end, due, quietAt);
+        if (next > offset) res.write(bodyFor(offset, next));
+        offset = Math.max(offset, next);
+        if (offset >= span.end) {
+          clearInterval(tick);
+          res.end();
+        }
+      }, 20);
+      res.on("close", () => {
+        openNow -= 1;
+        clearInterval(tick);
+      });
+      return undefined;
+    },
+  },
 
   "/auth-basic": {
     description:

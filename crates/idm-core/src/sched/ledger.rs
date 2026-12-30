@@ -215,6 +215,14 @@ impl WorkLedger {
     pub fn mark_acked(&mut self, range: ByteRange) {
         self.claimed.remove(range);
         self.acked.insert(range);
+        // Two connections may have fetched the same bytes, and the slower one
+        // can report them after they have been journalled. Counted in both
+        // sets they would be taken off what remains twice over.
+        let again: Vec<ByteRange> =
+            self.durable.iter().filter_map(|done| done.intersect(range)).collect();
+        for done in again {
+            self.acked.remove(done);
+        }
     }
 
     /// The journal has committed these bytes.
@@ -251,6 +259,21 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn bytes_that_arrive_twice_are_counted_once() {
+        let mut ledger = WorkLedger::new(10 * MIB);
+        ledger.reserve(ByteRange::new(0, 10 * MIB));
+        ledger.mark_durable(ByteRange::new(0, 4 * MIB));
+        ledger.mark_durable(ByteRange::new(6 * MIB, 8 * MIB));
+
+        ledger.mark_acked(ByteRange::new(2 * MIB, 10 * MIB));
+        ledger.assert_invariants();
+        assert_eq!(ledger.remaining_bytes(), 0);
+        ledger.mark_durable(ByteRange::new(2 * MIB, 10 * MIB));
+        ledger.assert_invariants();
+        assert!(ledger.is_complete());
+    }
 
     #[test]
     fn claim_size_shrinks_towards_the_tail() {

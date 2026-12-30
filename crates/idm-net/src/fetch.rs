@@ -197,7 +197,10 @@ pub async fn fetch_claim(
     let mut last_flush = Instant::now();
 
     loop {
-        match stream.next().await {
+        claim.listen();
+        let next = stream.next().await;
+        claim.hear();
+        match next {
             Some(Ok(bytes)) => {
                 if bytes.is_empty() {
                     continue;

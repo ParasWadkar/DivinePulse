@@ -22,7 +22,7 @@
 //! costs almost nothing and makes every drained range durable even if other
 //! fetchers wrote concurrently.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,11 +31,14 @@ use std::time::{Duration, Instant};
 use idm_core::journal::{
     Journal, JournalMeta, JournalStrings, ValidatorKind, VerifyMode, flags as journal_flags,
 };
-use idm_core::sched::conn::{ConnController, ConnDecision, ConnPolicy, Observation, SettleReason};
+use idm_core::sched::conn::{
+    Backoff, ConnController, ConnDecision, ConnPolicy, Observation, SettleReason,
+};
 use idm_core::sched::probe::{ProbeOutcome, RestartReason, classify};
-use idm_core::sched::steal::{Action, StealPolicy, next_action};
+use idm_core::sched::steal::{Action, StealPolicy, could_be_beaten, next_action, plan_help};
 use idm_core::sched::{
-    ClaimId, ClaimSnapshot, HostKey, LiveClaim, ProfileStore, Protocol, WorkLedger, ledger,
+    ClaimId, ClaimSnapshot, HostKey, LineMeter, LiveClaim, ProfileStore, Protocol, WorkLedger,
+    ledger,
 };
 use idm_core::win::prealloc::{self, PreallocOptions, WriteMode};
 use idm_core::writer::{WriteAck, Writer, WriterConfig};
@@ -44,6 +47,7 @@ use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RANGE};
 
 use crate::budget::AsyncBudget;
 use crate::client::{HttpConfig, LanePool, lane_topology};
+use crate::crew::Crew;
 use crate::facts::OwnedFacts;
 use crate::fetch::{FetchConfig, FetchOutcome, FetchStop, SegmentRequest, fetch_claim};
 use crate::mirror::{Source, Sources};
@@ -73,6 +77,18 @@ const PROBE_BYTES: u64 = 1;
 /// A formality: what notices a dead connection is the silence between two
 /// reads. It is here because the alternative to a limit is the client's own.
 const WHOLE_FILE_TIMEOUT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How many times work may be moved before some of the connections it was
+/// taken from have finished, so that nothing can thrash.
+const STEAL_TOKENS: u32 = 32;
+
+/// A connection that moved less than this says little about how fast one is:
+/// most of its life went on being set up.
+const WORTH_JUDGING: u64 = 1 << 20;
+
+/// A twentieth of the file may be fetched twice to keep its end from waiting
+/// on one slow connection, and never less than this.
+const MIN_RACE_BUDGET: u64 = 4 << 20;
 
 #[derive(Clone)]
 pub struct DownloadConfig {
@@ -209,6 +225,8 @@ pub struct DownloadStats {
     /// effect. See the yield step in the connection tick.
     pub yields: u64,
     pub hedges: u64,
+    /// Connections dropped because the server stopped saying anything.
+    pub silent: u64,
     pub refusals: u64,
     pub retries: u64,
     pub bytes_rewritten: u64,
@@ -1010,26 +1028,6 @@ pub fn sanitise_filename(raw: &str) -> Option<String> {
     Some(cleaned)
 }
 
-struct Tracked {
-    claim: Arc<LiveClaim>,
-    issued: Instant,
-    /// The whole range this claim was reserved for, so the unfetched residue
-    /// can be returned to the pool when it retires.
-    reserved: ByteRange,
-}
-
-impl Tracked {
-    fn rate_bps(&self) -> f64 {
-        let moved = self.claim.cursor().saturating_sub(self.claim.start());
-        let secs = self.issued.elapsed().as_secs_f64();
-        if secs <= 0.001 { 0.0 } else { moved as f64 / secs }
-    }
-
-    fn snapshot(&self, now_ms: u64) -> ClaimSnapshot {
-        self.claim.snapshot(self.rate_bps(), now_ms)
-    }
-}
-
 /// Runs one download to completion, resuming from an existing journal if there
 /// is one.
 pub async fn download(config: &DownloadConfig) -> Result<DownloadReport, DownloadError> {
@@ -1272,11 +1270,34 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     };
     let mut target_connections = initial;
     let mut stats = DownloadStats::default();
-    let mut tracked: HashMap<ClaimId, Tracked> = HashMap::new();
+    let mut crew = Crew::default();
     let mut tasks = tokio::task::JoinSet::new();
     let mut next_claim_id = 0u32;
     let mut hedges_used = 0u8;
-    let mut steal_tokens = 8u32;
+    let mut steal_tokens = STEAL_TOKENS;
+    let mut line = LineMeter::default();
+    // How fast the last few connections to finish were. By the time there is
+    // work to move, the only ones still running are the slow ones, and judging
+    // a new connection by them would say it cannot help.
+    let mut finished_rates: VecDeque<f64> = VecDeque::new();
+    // Bytes of the file that may still be fetched twice to end a race early.
+    let mut race_budget = (target.total / 20).max(MIN_RACE_BUDGET);
+    let spare_policy = config.steal.with_room_to_spare(target.probe_rtt);
+    // The most connections the server has had open and sending at once.
+    let mut proven = 0usize;
+    let mut backoff = Backoff::default();
+    let mut gave_up_waiting = 0u32;
+    // As usual, or sooner when a server has said when to come back.
+    let tick = |backoff: &Backoff| {
+        let usual = config.conn_tick_interval.min(config.checkpoint_interval);
+        match backoff.remaining_ms(started.elapsed().as_millis() as u64) {
+            0 => usual,
+            wait => usual.min(Duration::from_millis(wait)),
+        }
+    };
+    // Quiet for this long and a claim counts as standing still, which only
+    // matters to a worker with nothing better to do than go and help.
+    let stopped_after_ms = (target.probe_rtt.as_millis() as u64 * 4).max(400);
     let mut last_checkpoint = Instant::now();
     let mut last_conn_tick = Instant::now();
     let mut fetched_at_last_tick = 0u64;
@@ -1286,11 +1307,24 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     let mut idle_rounds = 0u32;
 
     while !ledger.is_complete() {
+        // A server that has stopped talking says nothing about it: no error,
+        // no close, only quiet. Whatever its connection had left goes back to
+        // be asked for again. There was no limit at all here, so one such
+        // connection held the end of the file until the app's own watchdog
+        // noticed half a minute later, and from the command line for ever.
+        let now_ms = started.elapsed().as_millis() as u64;
+        let (silent, unanswered) = crew.drop_the_silent(now_ms, gave_up_waiting);
+        stats.silent += silent;
+        gave_up_waiting += unanswered;
+        let answered = crew.answered();
+        if answered > proven {
+            proven = answered;
+            backoff.accepted();
+        }
+
         // Top up to the target number of in-flight fetches.
-        while tracked.len() < target_connections as usize {
-            let now_ms = started.elapsed().as_millis() as u64;
-            let snapshots: Vec<ClaimSnapshot> =
-                tracked.values().map(|t| t.snapshot(now_ms)).collect();
+        while crew.len() < target_connections as usize && backoff.remaining_ms(now_ms) == 0 {
+            let snapshots = crew.snapshots(stopped_after_ms, now_ms);
             // Claims are sized for the count the controller may reach, not
             // the one in use, because a connection it adds can only start
             // if unclaimed bytes are left for it to take.
@@ -1308,29 +1342,48 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
             let claim_basis = if config.fixed_connections.is_some() || forced_single {
                 target_connections
             } else {
-                target_connections.max(config.conn.per_host_max)
+                // As many as it may still reach: all that one host is given,
+                // unless this one has said how many it will take. Sized for
+                // sixteen on a server that allows four, a 64 MiB file went
+                // out in fifty requests where nine would do.
+                target_connections.max(controller.ceiling())
             };
             let free = ledger.next_claim(claim_basis, write_mode.claim_window());
 
-            let median_rate = median_rate(&snapshots);
-            let action = next_action(
-                free,
-                &snapshots,
-                median_rate,
-                ledger.remaining_bytes(),
-                target.total,
-                hedges_used,
-                steal_tokens,
-                &config.steal,
-            );
+            // Bytes two connections are racing for are nobody's to give away.
+            let loose: Vec<ClaimSnapshot> =
+                snapshots.iter().filter(|claim| !crew.in_a_race(claim.id)).copied().collect();
+            let action = match free {
+                Some(gap) if !gap.is_empty() => Action::TakeGap(gap),
+                _ if line.has_spare() => {
+                    let helper = median(finished_rates.iter().copied())
+                        .unwrap_or_else(|| median_rate(&snapshots));
+                    let rtt = target.probe_rtt;
+                    crew.end_hopeless_races(|id| {
+                        snapshots.iter().any(|claim| {
+                            claim.id == id && could_be_beaten(claim, helper, rtt, &spare_policy)
+                        })
+                    });
+                    plan_help(&loose, helper, rtt, steal_tokens, race_budget, &spare_policy)
+                        .unwrap_or_else(Action::Idle)
+                }
+                _ => next_action(
+                    None,
+                    &loose,
+                    median_rate(&snapshots),
+                    ledger.remaining_bytes(),
+                    target.total,
+                    hedges_used,
+                    steal_tokens,
+                    &config.steal,
+                ),
+            };
 
+            let mut races = None;
             let (range, kind) = match action {
                 Action::TakeGap(range) => (range, "gap"),
                 Action::Split { donor, at, .. } => {
-                    // Free the gap we optimistically took, if any.
-                    let Some(stolen) =
-                        tracked.get(&donor).and_then(|t| t.claim.try_steal_at(at, now_ms))
-                    else {
+                    let Some(stolen) = crew.take_tail(donor, at, now_ms) else {
                         break;
                     };
                     stats.steals += 1;
@@ -1338,9 +1391,15 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                     ledger.reserve(stolen);
                     (stolen, "steal")
                 }
-                Action::Hedge { range, .. } => {
-                    hedges_used += 1;
+                Action::Hedge { donor, range } => {
+                    races = Some(donor);
+                    hedges_used = hedges_used.saturating_add(1);
                     stats.hedges += 1;
+                    let cost = loose
+                        .iter()
+                        .find(|claim| claim.id == donor)
+                        .map_or(range.len(), ClaimSnapshot::costs_to_race);
+                    race_budget = race_budget.saturating_sub(cost);
                     // Deliberately not reserved: a hedge duplicates work that
                     // is already claimed, and the writer tolerates the
                     // overlap because both copies are byte-identical.
@@ -1355,10 +1414,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
             next_claim_id += 1;
             let id = ClaimId(next_claim_id);
             let claim = Arc::new(LiveClaim::new(id, range, Protocol::Http1, now_ms));
-            tracked.insert(
-                id,
-                Tracked { claim: Arc::clone(&claim), issued: Instant::now(), reserved: range },
-            );
+            let cut = Arc::clone(&crew.hire(Arc::clone(&claim), races, now_ms).cut);
 
             let handle = handle.clone();
             let budget = budget.clone();
@@ -1383,18 +1439,30 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                     referrer: referrer.as_deref(),
                     cookies: cookies.as_deref(),
                 };
-                let outcome =
-                    fetch_claim(&lane, &request, &claim, &handle, &budget, &fetch_config).await;
-                (id, outcome)
+                // Dropping the fetch where it stands is safe: the cursor only
+                // moves once bytes are with the writer, so what it says is
+                // true wherever this stops.
+                tokio::select! {
+                    biased;
+                    outcome = fetch_claim(
+                        &lane, &request, &claim, &handle, &budget, &fetch_config,
+                    ) => (claim, Some(outcome)),
+                    () = cut.notified() => (claim, None),
+                }
             });
         }
 
-        if tracked.is_empty() {
-            // Nothing in flight and nothing to hand out: either done, or the
-            // ledger and the journal disagree.
+        if crew.is_empty() {
+            // Nothing in flight and nothing to hand out: done, or waiting out
+            // a refusal, or the ledger and the journal disagree.
             checkpoint(&acks, &writer, &mut journal, &mut ledger, &data)?;
             if ledger.is_complete() {
                 break;
+            }
+            let wait_ms = backoff.remaining_ms(started.elapsed().as_millis() as u64);
+            if wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                continue;
             }
             idle_rounds += 1;
             if idle_rounds > 100 {
@@ -1407,59 +1475,70 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
 
         tokio::select! {
             Some(joined) = tasks.join_next() => {
-                let (id, outcome) = joined.expect("fetch task panicked");
-                let finished = tracked.remove(&id);
-                if let Some(entry) = &finished {
-                    retired_bytes += entry.claim.cursor().saturating_sub(entry.claim.start());
+                let (claim, outcome) = joined.expect("fetch task panicked");
+                // Whatever this claim did not deliver goes back, unless
+                // another connection answers for it by now. Bytes that did
+                // arrive before a connection dropped are kept.
+                let mut reached = claim.cursor();
+                if let Some(Ok(FetchOutcome::Fetched(fetched))) = &outcome {
+                    reached = fetched.written.end();
                 }
-                match outcome {
-                    Ok(FetchOutcome::Fetched(fetched)) => {
-                        if let Some(entry) = &finished {
-                            // Return whatever this claim did not deliver.
-                            let delivered_to = fetched.written.end().max(entry.reserved.start());
-                            if delivered_to < entry.reserved.end() {
-                                ledger.release(ByteRange::try_new(delivered_to, entry.reserved.end())?);
-                            }
-                        }
-                        if fetched.stop == FetchStop::StolenFrom {
-                            steal_tokens = steal_tokens.saturating_add(1).min(8);
+                let retired = crew.retire(claim.id(), reached, now_ms, &mut ledger);
+                if let Some(done) = retired {
+                    retired_bytes += done.moved;
+                    if done.moved >= WORTH_JUDGING {
+                        finished_rates.push_back(done.moved as f64 / done.secs.max(0.001));
+                        if finished_rates.len() > 16 {
+                            finished_rates.pop_front();
                         }
                     }
-                    Ok(FetchOutcome::Refused { outcome, .. }) => {
-                        stats.refusals += 1;
-                        if let Some(entry) = &finished {
-                            ledger.release(entry.reserved);
+                }
+                match outcome {
+                    // Dropped by us: silent, or beaten to it.
+                    None => {}
+                    Some(Ok(FetchOutcome::Fetched(fetched))) => {
+                        if reached > claim.start() {
+                            backoff.accepted();
                         }
+                        if fetched.stop == FetchStop::StolenFrom {
+                            steal_tokens = steal_tokens.saturating_add(1).min(STEAL_TOKENS);
+                        }
+                    }
+                    Some(Ok(FetchOutcome::Refused { outcome, facts })) => {
+                        stats.refusals += 1;
                         match outcome {
                             ProbeOutcome::Throttled => {
                                 stats.retries += 1;
-                                let observation = throttled_observation(target_connections);
-                                if let ConnDecision::Reduce { to, .. } =
-                                    controller.observe(started.elapsed().as_millis() as u64, &observation, 0)
+                                let now_ms = started.elapsed().as_millis() as u64;
+                                let still_open = crew.len();
+                                if still_open == 0 {
+                                    proven = 0;
+                                    backoff.refused(now_ms, facts.retry_after);
+                                    target_connections = controller.turned_away(now_ms);
+                                } else if still_open >= proven
+                                    || backoff.refused(now_ms, facts.retry_after)
                                 {
-                                    target_connections = to.max(1);
+                                    // One more than it has ever taken, or no
+                                    // longer as many as it once did. The ones
+                                    // it has are the answer, and they are not
+                                    // made to wait for it.
+                                    proven = still_open;
+                                    target_connections = target_connections
+                                        .min(controller.limit_to(still_open as u32, now_ms));
                                 }
-                                tokio::time::sleep(Duration::from_millis(500)).await;
                             }
                             ProbeOutcome::Restart(_) => return Err(DownloadError::RepresentationChanged),
                             other => return Err(DownloadError::Unusable(other)),
                         }
                     }
-                    Err(error) => {
-                        // A dropped connection is ordinary; keep the bytes that
-                        // arrived and requeue the rest.
+                    Some(Err(error)) => {
+                        // A dropped connection is ordinary.
                         stats.retries += 1;
                         tracing::debug!(%error, "segment failed, requeueing");
-                        if let Some(entry) = &finished {
-                            let reached = entry.claim.cursor().max(entry.reserved.start());
-                            if reached < entry.reserved.end() {
-                                ledger.release(ByteRange::try_new(reached, entry.reserved.end())?);
-                            }
-                        }
                     }
                 }
             }
-            _ = tokio::time::sleep(config.conn_tick_interval.min(config.checkpoint_interval)) => {}
+            _ = tokio::time::sleep(tick(&backoff)) => {}
         }
 
         // The ramp runs on its own clock, measured from the writer's live
@@ -1485,21 +1564,21 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
             // stretches read as zero throughput -- which the controller scored
             // as weak gains and used to abandon the ramp.
             let fetched: u64 = retired_bytes
-                + tracked
-                    .values()
-                    .map(|t| t.claim.cursor().saturating_sub(t.claim.start()))
+                + crew
+                    .claims()
+                    .map(|claim| claim.cursor().saturating_sub(claim.start()))
                     .sum::<u64>();
             let moved = fetched.saturating_sub(fetched_at_last_tick) as f64;
             let secs = last_conn_tick.elapsed().as_secs_f64().max(0.001);
             let observation = Observation {
                 aggregate_bps: moved / secs,
                 mean_per_conn_bps: moved / secs / f64::from(target_connections.max(1)),
-                per_conn_spread_frac: spread_frac(&tracked, now_ms),
-                throttled: false,
+                per_conn_spread_frac: spread_frac(&crew.snapshots(u64::MAX, now_ms)),
                 writer_backpressure: budget.available_bytes() == 0,
                 interarrival_p95_ratio: 1.0,
                 rtt: target.probe_rtt,
             };
+            line.record(observation.aggregate_bps);
             let decision = controller.observe(now_ms, &observation, 0);
             match decision {
                 ConnDecision::Add { to } => target_connections = to,
@@ -1537,19 +1616,16 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
             // wire, paid once per reduction rather than per request, which
             // is the trade cutting every claim finer in advance could not
             // make.
-            let in_flight = tracked.len();
+            let in_flight = crew.len();
             if (target_connections as usize) < in_flight {
                 // Biggest remainder first: those are the lanes that would
                 // otherwise hold the count up longest.
                 let mut widest: Vec<(u64, ClaimId)> =
-                    tracked.values().map(|t| (t.claim.remaining(), t.claim.id())).collect();
+                    crew.claims().map(|claim| (claim.remaining(), claim.id())).collect();
                 widest.sort_unstable_by_key(|(remaining, _)| std::cmp::Reverse(*remaining));
                 for (_, id) in widest.into_iter().take(in_flight - target_connections as usize) {
-                    if let Some(entry) = tracked.get(&id) {
-                        let reached = entry.claim.cursor();
-                        if entry.claim.try_steal_at(reached, now_ms).is_some() {
-                            stats.yields += 1;
-                        }
+                    if crew.stop_at_next_piece(id, now_ms) {
+                        stats.yields += 1;
                     }
                 }
             }
@@ -1560,7 +1636,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                     "ramp t={:>5}ms target={:<3} inflight={:<3} issued={:>9} agg={:>7.1}MB/s settled={:?}",
                     now_ms,
                     target_connections,
-                    tracked.len(),
+                    crew.len(),
                     fetched,
                     observation.aggregate_bps / 1e6,
                     controller.settled()
@@ -1588,8 +1664,10 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
         }
     }
 
-    // Drain anything still running before finalising.
+    // Drain anything still running before finalising. Every byte is on disk,
+    // so whatever these are waiting for, nobody else is.
     phase("transfer done");
+    tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 
     // The finish line costs one data sync and the two the journal's
@@ -1855,20 +1933,20 @@ fn alpn_label(http_version: &str) -> &'static str {
     }
 }
 
+fn median(rates: impl Iterator<Item = f64>) -> Option<f64> {
+    let mut rates: Vec<f64> = rates.filter(|rate| *rate > 0.0).collect();
+    rates.sort_by(f64::total_cmp);
+    rates.get(rates.len() / 2).copied()
+}
+
 fn median_rate(snapshots: &[ClaimSnapshot]) -> f64 {
     // A brand-new worker is credited with the cohort's median rather than zero;
     // at zero the gain test could never pass on a first steal.
-    let mut rates: Vec<f64> = snapshots.iter().map(|s| s.rate_bps).filter(|r| *r > 0.0).collect();
-    if rates.is_empty() {
-        return 1_000_000.0;
-    }
-    rates.sort_by(f64::total_cmp);
-    rates[rates.len() / 2]
+    median(snapshots.iter().map(|s| s.rate_bps)).unwrap_or(1_000_000.0)
 }
 
-fn spread_frac(tracked: &HashMap<ClaimId, Tracked>, now_ms: u64) -> f64 {
-    let rates: Vec<f64> =
-        tracked.values().map(|t| t.snapshot(now_ms).rate_bps).filter(|r| *r > 0.0).collect();
+fn spread_frac(snapshots: &[ClaimSnapshot]) -> f64 {
+    let rates: Vec<f64> = snapshots.iter().map(|s| s.rate_bps).filter(|r| *r > 0.0).collect();
     if rates.len() < 2 {
         return 1.0;
     }
@@ -1878,10 +1956,6 @@ fn spread_frac(tracked: &HashMap<ClaimId, Tracked>, now_ms: u64) -> f64 {
     }
     let variance = rates.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / rates.len() as f64;
     variance.sqrt() / mean
-}
-
-fn throttled_observation(connections: u32) -> Observation {
-    Observation { throttled: true, ..Observation::healthy(1.0, connections) }
 }
 
 fn mode_from_flags(flags: u32) -> WriteMode {

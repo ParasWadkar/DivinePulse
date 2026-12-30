@@ -7,13 +7,17 @@
 
 pub mod conn;
 pub mod ledger;
+pub mod line;
 pub mod live;
 pub mod probe;
 pub mod profile;
 pub mod steal;
 
-pub use conn::{ConnController, ConnDecision, ConnPolicy, HostProfile, Observation, SettleReason};
+pub use conn::{
+    Backoff, ConnController, ConnDecision, ConnPolicy, HostProfile, Observation, SettleReason,
+};
 pub use ledger::{WorkLedger, claim_size, force_single_connection};
+pub use line::{LineMeter, QuietClock, patience_ms};
 pub use live::LiveClaim;
 pub use probe::{ProbeOutcome, ResponseFacts, RestartReason, classify};
 pub use profile::{HostKey, NoProfileStore, ProfileStore};

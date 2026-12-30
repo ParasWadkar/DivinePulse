@@ -323,6 +323,30 @@ struct Shard {
 }
 
 impl Shard {
+    /// Puts a chunk in the reorder buffer.
+    ///
+    /// Two connections racing for the end of a file can both deliver the same
+    /// offset, and rarely in pieces of the same size. The longer one stays.
+    /// Letting the later replace the earlier lost whatever the longer one had
+    /// beyond it: bytes everybody believed were on their way to the disk, so
+    /// nobody asked for them again and the download never finished.
+    fn hold(&mut self, job: WriteJob) {
+        use std::collections::btree_map::Entry;
+
+        let chunk = PendingChunk { bytes: job.bytes, permit: job.permit };
+        match self.pending.entry(job.offset) {
+            Entry::Vacant(slot) => {
+                self.pending_bytes += chunk.bytes.len();
+                slot.insert(chunk);
+            }
+            Entry::Occupied(mut slot) if chunk.bytes.len() > slot.get().bytes.len() => {
+                self.pending_bytes += chunk.bytes.len() - slot.get().bytes.len();
+                slot.insert(chunk);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+
     /// Longest contiguous run starting at the lowest pending offset.
     fn contiguous_run(&self) -> Option<(u64, usize)> {
         let (&start, _) = self.pending.iter().next()?;
@@ -563,9 +587,7 @@ impl Shard {
                     if job.bytes.is_empty() {
                         continue;
                     }
-                    self.pending_bytes += job.bytes.len();
-                    self.pending
-                        .insert(job.offset, PendingChunk { bytes: job.bytes, permit: job.permit });
+                    self.hold(job);
                     if let Err(error) = self.drain(false) {
                         tracing::error!(%error, "writer shard failed to drain");
                     }
@@ -848,6 +870,22 @@ mod tests {
             space_headroom: headroom,
         };
         (shard, ack_rx)
+    }
+
+    #[test]
+    fn the_same_place_delivered_twice_keeps_every_byte() {
+        for sizes in [[3000, 1000], [1000, 3000], [2000, 2000]] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut shard, acks) = shard_for(dir.path(), 1);
+            for size in sizes {
+                shard.hold(WriteJob::new(1, 4096, Bytes::from(vec![7u8; size])));
+            }
+            let longest = *sizes.iter().max().unwrap();
+            assert_eq!(shard.pending_bytes, longest);
+            shard.drain(true).unwrap();
+            assert_eq!(shard.pending_bytes, 0);
+            assert_eq!(acks.recv().unwrap().range, ByteRange::new(4096, 4096 + longest as u64));
+        }
     }
 
     #[test]

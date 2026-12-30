@@ -9,7 +9,8 @@
 //! There is no mutex here, and none is needed, because each atomic has exactly
 //! one writer:
 //!
-//! * `cursor` — written only by the fetcher that owns the claim.
+//! * `cursor`, `heard`, `listening` — written only by the fetcher that owns
+//!   the claim.
 //! * `end_soft` — written only by the coordinator, to steal.
 //! * `splits` / `last_split_ms` — written only by the coordinator.
 //!
@@ -26,7 +27,7 @@
 //! guarded by `If-Match`, so they are byte-identical. The same property is what
 //! makes tail hedging safe.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use super::{ClaimId, ClaimSnapshot, Protocol};
 use crate::extent::ByteRange;
@@ -43,6 +44,10 @@ pub struct LiveClaim {
     splits: AtomicU8,
     last_split_ms: AtomicU64,
     protocol: Protocol,
+    /// Pieces of body received so far.
+    heard: AtomicU64,
+    /// Whether the fetcher is waiting for the server at this moment.
+    listening: AtomicBool,
 }
 
 impl LiveClaim {
@@ -56,6 +61,9 @@ impl LiveClaim {
             splits: AtomicU8::new(0),
             last_split_ms: AtomicU64::new(now_ms),
             protocol,
+            heard: AtomicU64::new(0),
+            // The first thing a fetcher does is ask and wait.
+            listening: AtomicBool::new(true),
         }
     }
 
@@ -103,6 +111,32 @@ impl LiveClaim {
     /// Advances the cursor by `bytes`. Fetcher only.
     pub fn advance(&self, bytes: u64) -> u64 {
         self.cursor.fetch_add(bytes, Ordering::AcqRel) + bytes
+    }
+
+    /// The fetcher is about to wait for the server. Fetcher only.
+    ///
+    /// Told apart from the other things a fetcher waits for -- its turn under
+    /// a speed limit, room to write -- because only this wait can be the fault
+    /// of a dead connection. Watching the cursor alone would call a download
+    /// under a tight limit dead every few seconds.
+    pub fn listen(&self) {
+        self.listening.store(true, Ordering::Release);
+    }
+
+    /// The server said something. Fetcher only.
+    pub fn hear(&self) {
+        self.heard.fetch_add(1, Ordering::AcqRel);
+        self.listening.store(false, Ordering::Release);
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Acquire)
+    }
+
+    /// How many pieces of body have arrived. Zero until the server has sent
+    /// some of the file, however long ago it was asked.
+    pub fn heard(&self) -> u64 {
+        self.heard.load(Ordering::Acquire)
     }
 
     pub fn splits_done(&self) -> u8 {

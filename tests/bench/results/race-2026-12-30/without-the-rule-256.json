@@ -1,0 +1,44 @@
+{
+ "measuredAt": "2026-12-30T03:35:29.014Z",
+ "sizeBytes": 268435456,
+ "rounds": 2,
+ "scenes": {
+  "shared": {
+   "about": "16 MB/s for all connections together, 30 ms away",
+   "shaping": {
+    "total": 16000000,
+    "rtt": 30
+   },
+   "tools": {
+    "divine-app": {
+     "name": "DivinePulse (app engine)",
+     "asked": [
+      17.5862508,
+      17.9364566
+     ],
+     "seconds": [
+      17.579,
+      17.922
+     ],
+     "requests": [
+      72,
+      83
+     ],
+     "peak": [
+      17,
+      17
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1.0464352071285248,
+      1.0667616352438927
+     ],
+     "trouble": []
+    }
+   }
+  }
+ }
+}

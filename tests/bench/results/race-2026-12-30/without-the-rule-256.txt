@@ -1,0 +1,3 @@
+
+shared: 16 MB/s for all connections together, 30 ms away
+  DivinePulse (app engine)               17.92 s    15.0 MB/s  (17.58-17.92)  asked 17.94  83 requests, 17 at once, sent 107%

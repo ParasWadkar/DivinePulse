@@ -533,3 +533,8 @@ Eight programs, seven kinds of server, one 64 MiB file: see
 `race-2026-12-25`: `main` and `stall` are DivinePulse 0.7.0 and the rivals, `curl`
 is one plain connection. In `trial`, the row called DivinePulse is **not** a
 release but a build with `trial-fixes.patch` applied and all three fixes on.
+
+`race-2026-12-30` is DivinePulse alone, once those fixes were built properly:
+`new` has them, `old` is 0.7.0, and the number is the file size in MiB.
+`without-the-rule` is `new` helping slow connections all the time instead of only
+when the total speed has dropped. It is there to show what that rule is worth.

@@ -2,22 +2,25 @@
 
 Companion to [speed-report.md](speed-report.md). The rivals' behaviour comes from
 reading their published source, except for FDM and Neat, which are closed: for
-those there are only the measurements. Line numbers are for 0.7.0.
+those there are only the measurements.
+
+**Changes 1 to 3 are built**, with tests, after 0.7.0. "What we do" and the line
+numbers below describe 0.7.0, before them.
 
 ## What to change, in order
 
-| # | Change | Before | Trial | Size |
+| # | Change | 0.7.0 | Now | State |
 |---|---|---|---|---|
-| 1 | Give up on a silent connection after 3 s | 38.5 s, or never | 4.2 s | small |
-| 2 | Keep the connections a server allows when it refuses more | 21.2 s | 4.7 s | small |
-| 3 | Take work from slow connections, by their speed and not by fixed sizes | 10.6 s | 3.2 s | medium |
-| 4 | Use the first request to fetch data | not tried | about one round trip per download | medium |
-| 5 | Settle on fewer connections sooner when they share one limit | not tried | at most about 5% | medium |
-| 6 | Waste less on slow torrent peers | not tried | up to about 16% | large |
+| 1 | Give up on a silent connection after 3 s | 38.5 s, or never | 1.8 s | built |
+| 2 | Keep the connections a server allows when it refuses more | 21.2 s | 4.5 s | built |
+| 3 | Take work from slow connections, by their speed and not by fixed sizes | 10.6 s | 2.7 s | built |
+| 4 | Use the first request to fetch data | | saves about one round trip per download | not tried, medium |
+| 5 | Settle on fewer connections sooner when they share one limit | | at most about 2% | not tried, medium |
+| 6 | Waste less on slow torrent peers | | up to about 16% | not tried, large |
 
-The first three are where the big losses are. Their trial code is saved as
+The first three were where the big losses were. The throwaway code they were first
+tried with is kept as
 [`trial-fixes.patch`](../tests/bench/results/race-2026-12-25/trial-fixes.patch).
-It is for measuring only: no tests, and switches that must not ship.
 
 ## 1. Silent connections
 
@@ -102,6 +105,24 @@ connection scene falls to 3.2 s for 6% extra data.
 **Change.** Judge a connection against its neighbours and the round-trip time,
 act only when total speed falls, and race the last small piece.
 
+**Checked again in the finished version.** With that rule taken out, a shared
+limit costs 23% more data and 22% more time, and the slow connection scene
+gains only a quarter of a second. The rule stays.
+
+## Found while building them
+
+- **Work was downloaded twice.** After part of a connection's work was moved, that
+  connection still handed the moved part back when it finished, so it was given
+  out again. Hidden until now because work was never moved. Every unfinished byte
+  now has exactly one owner (`crates/idm-net/src/crew.rs`).
+- **Bytes could be lost in a race.** Two connections racing for the end of a file
+  can deliver the same place in pieces of different sizes. The writer kept the
+  later piece, even when it was the shorter one, and the download could then fail
+  as stalled. It now keeps the longer one.
+- The second turned up under a server that is slow, silent, refusing and dropping
+  all at once. The finished version was run against it 87 times, and every file
+  came out right.
+
 ## 4. Smaller gains
 
 - **The first request.** We ask for one byte to learn about the file
@@ -112,14 +133,14 @@ act only when total speed falls, and race the last small piece.
   best number for each
   path](https://arxiv.org/pdf/1707.05730), and tune it [while the transfer
   runs](https://arxiv.org/pdf/1708.03053). We find it too, but late, and cut
-  connections on the way cost up to 5% extra data on a shared limit.
+  connections on the way cost up to 5% extra data on a shared limit in 0.7.0.
 - **Torrents.** The gap to qBittorrent is data fetched twice when a peer is slow.
   That lives inside librqbit, so it is a separate and larger piece of work.
 
 ## Before calling it the fastest
 
-1. Build changes 1 to 3 properly, with a test for each, and run this race again.
-2. Add larger files (256 MiB and up) and many small ones.
-3. Run against real servers on a fast line.
-4. Test IDM itself, if a copy may be installed. Until then we can claim to beat
+1. Race the rivals again beside the fixed version, with larger files (256 MiB and
+   up) and many small ones.
+2. Run against real servers on a fast line.
+3. Test IDM itself, if a copy may be installed. Until then we can claim to beat
    the programs in the report, not every download manager.

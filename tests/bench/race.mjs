@@ -108,7 +108,12 @@ class Engine {
     this.home = home;
     fs.mkdirSync(home, { recursive: true });
     fs.writeFileSync(join(home, "settings.json"), JSON.stringify({ download_dir: dir, sort_into_folders: false }));
-    this.child = spawn(OURS, ["--serve", "-o", dir], { stdio: "ignore", env: { ...process.env, IDM_STATE_DIR: home } });
+    this.child = spawn(OURS, ["--serve", "-o", dir], {
+      stdio: ["ignore", "ignore", "inherit"],
+      env: { ...process.env, IDM_STATE_DIR: home },
+    });
+    // Or a crash of ours ends the whole race without a word about why.
+    this.child.on("exit", (code, signal) => this.gone(`the engine exited: ${code ?? signal}`));
     const note = await until(() => {
       try {
         return JSON.parse(fs.readFileSync(join(home, "endpoint.json"), "utf8"));
@@ -128,6 +133,7 @@ class Engine {
       15_000,
       50,
     );
+    this.socket.on("close", () => this.gone("the engine hung up"));
     this.socket.on("data", (data) => {
       this.buffer = Buffer.concat([this.buffer, data]);
       while (this.buffer.length >= 4 && this.buffer.length >= 4 + this.buffer.readUInt32LE()) {
@@ -137,6 +143,9 @@ class Engine {
       }
     });
     await this.ask({ kind: "hello", token: note.token, client: "cli" });
+  }
+  gone(message) {
+    for (const answer of this.waiting?.splice(0) ?? []) answer({ kind: "error", message });
   }
   ask(message) {
     const body = Buffer.from(JSON.stringify(message));

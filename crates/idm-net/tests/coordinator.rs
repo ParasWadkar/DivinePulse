@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use idm_net::download::{DownloadConfig, DownloadError, download, download_with_progress, probe};
+use idm_net::download::{
+    DownloadConfig, DownloadError, DownloadReport, download, download_with_progress, probe,
+};
 use support::MockServer;
 
 fn byte_at(offset: u64) -> u8 {
@@ -227,6 +229,80 @@ async fn a_partial_file_is_not_thrown_away_because_one_answer_ignored_the_range(
     config.fetch.limiter = None;
     let report = download(&config).await.expect("and it carries on from the right address");
     assert!(report.resumed_bytes > 0, "what was on disk should have been kept");
+    assert_file_matches(&report.path, total);
+}
+
+/// Downloads 24 MiB from a server that misbehaves as `query` says, and hands
+/// back how it went and how long it took.
+async fn from_a_troubled_server(query: &str) -> (DownloadReport, Duration) {
+    let total = 24 << 20;
+    let server = MockServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.url(&format!("/one-in-four?size={total}&{query}"));
+    let mut config = DownloadConfig::new(url, dir.path());
+    config.filename = Some("payload.bin".into());
+    config.pin_edges = false;
+    let began = std::time::Instant::now();
+    let report = tokio::time::timeout(Duration::from_secs(60), download(&config))
+        .await
+        .unwrap_or_else(|_| panic!("{query}: never finished"))
+        .unwrap_or_else(|error| panic!("{query}: {error}"));
+    let took = began.elapsed();
+    assert_file_matches(&report.path, total);
+    assert_nothing_left_over(dir.path());
+    (report, took)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_that_goes_silent_is_given_up_on() {
+    // There was no limit at all, and the download waited for ever.
+    let (report, took) = from_a_troubled_server("trouble=silent").await;
+    assert!(took < Duration::from_secs(12), "{took:?}");
+    assert!(report.stats.silent + report.stats.hedges + report.stats.steals > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_is_never_answered_is_given_up_on() {
+    let (_, took) = from_a_troubled_server("trouble=mute").await;
+    assert!(took < Duration::from_secs(25), "{took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_connections_do_not_hold_up_the_end() {
+    // Left to themselves the slow ones have 1.5 MiB each to do at 200 KB/s,
+    // which is seven and a half seconds; the rest are done in half of one.
+    let (report, took) = from_a_troubled_server("trouble=slow").await;
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(report.stats.steals + report.stats.hedges > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_connections_a_server_allows_are_all_kept() {
+    // Every refusal used to halve the number at work, so a server that
+    // allows four was left with one. Alone, one needs six seconds at this
+    // speed; four need a second and a half.
+    let (report, took) = from_a_troubled_server("most=4").await;
+    assert!(took < Duration::from_millis(4500), "{took:?}");
+    assert!(report.stats.refusals > 0, "or this tested nothing");
+    assert!(report.stats.refusals < 40, "and it does not keep asking: {:?}", report.stats);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_speed_limit_is_not_mistaken_for_silence() {
+    // Sixteen connections taking turns at 128 KB/s each wait longer between
+    // reads than a silent server is allowed to.
+    let total = 1 << 20;
+    let server = MockServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = DownloadConfig::new(server.url(&format!("/honest?size={total}")), dir.path());
+    config.filename = Some("payload.bin".into());
+    config.pin_edges = false;
+    config.fixed_connections = Some(16);
+    config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::new(128 << 10)));
+    let began = std::time::Instant::now();
+    let report = download(&config).await.expect("slowly, but surely");
+    assert!(began.elapsed() > Duration::from_secs(4), "or this tested nothing");
+    assert_eq!(report.stats.silent, 0);
     assert_file_matches(&report.path, total);
 }
 

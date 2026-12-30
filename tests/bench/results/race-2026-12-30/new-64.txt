@@ -1,0 +1,28 @@
+
+capped: each connection held to 4 MB/s, 30 ms away
+  DivinePulse (command line)              1.21 s    55.3 MB/s  (1.20-1.37)  asked 1.26  17 requests, 16 at once, sent 100%
+  DivinePulse (app engine)                1.23 s    54.4 MB/s  (1.19-1.36)  asked 1.24  17 requests, 16 at once, sent 100%
+
+shared: 16 MB/s for all connections together, 30 ms away
+  DivinePulse (command line)              4.25 s    15.8 MB/s  (4.23-4.31)  asked 4.29  19 requests, 16 at once, sent 100%
+  DivinePulse (app engine)                4.25 s    15.8 MB/s  (4.23-4.29)  asked 4.26  19 requests, 16 at once, sent 101%
+
+far: each connection held to 4 MB/s, 250 ms away
+  DivinePulse (app engine)                1.65 s    40.6 MB/s  (1.65-1.67)  asked 1.67  17 requests, 16 at once, sent 100%
+  DivinePulse (command line)              1.66 s    40.5 MB/s  (1.65-1.67)  asked 1.70  17 requests, 16 at once, sent 100%
+
+uneven: one connection in four runs at a tenth of the speed
+  DivinePulse (app engine)                2.65 s    25.3 MB/s  (2.52-2.80)  asked 2.65  34 requests, 16 at once, sent 102%
+  DivinePulse (command line)              2.67 s    25.2 MB/s  (2.52-2.93)  asked 2.71  36 requests, 16 at once, sent 102%
+
+stall: one connection in four goes silent after a second
+  DivinePulse (app engine)                1.79 s    37.4 MB/s  (1.77-1.82)  asked 1.80  24 requests, 16 at once, sent 100%
+  DivinePulse (command line)              1.79 s    37.4 MB/s  (1.78-1.81)  asked 1.84  23 requests, 16 at once, sent 100%
+
+limit: the server refuses more than 4 connections
+  DivinePulse (command line)              4.50 s    14.9 MB/s  (4.47-4.56)  asked 4.54  25 requests, 4 at once, sent 100%
+  DivinePulse (app engine)                4.51 s    14.9 MB/s  (4.47-4.54)  asked 4.51  25 requests, 4 at once, sent 100%
+
+open: no limits, same machine
+  DivinePulse (app engine)                0.17 s   397.1 MB/s  (0.15-0.19)  asked 0.17  17 requests, 16 at once, sent 100%
+  DivinePulse (command line)              0.18 s   372.8 MB/s  (0.17-0.18)  asked 0.22  17 requests, 16 at once, sent 100%

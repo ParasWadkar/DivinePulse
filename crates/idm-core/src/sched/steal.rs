@@ -26,8 +26,12 @@
 //! higher on HTTP/1.1, and a remainder small enough to simply drain is never
 //! worth splitting at all.
 
+use std::time::Duration;
+
 use super::ClaimId;
 use crate::extent::ByteRange;
+
+const MIB: u64 = 1 << 20;
 
 /// Which transport a claim is running over, which sets what a steal costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +64,16 @@ pub struct ClaimSnapshot {
 }
 
 impl ClaimSnapshot {
+    /// How many bytes a race against this may fetch twice.
+    ///
+    /// None, once it has stopped: only the new connection is fetching then.
+    /// Counted all the same, a server that kept going quiet used up what may
+    /// be spent, and the last piece of the file sat out the full patience for
+    /// a silent connection with fifteen others idle.
+    pub fn costs_to_race(&self) -> u64 {
+        if self.rate_bps > 0.0 { self.remaining() } else { 0 }
+    }
+
     pub fn remaining(&self) -> u64 {
         self.range.end().saturating_sub(self.cursor)
     }
@@ -149,6 +163,38 @@ impl Default for StealPolicy {
             hedge_min_eta_secs: 1.5,
             hedge_eta_multiple: 2.0,
             max_hedges: 2,
+        }
+    }
+}
+
+impl StealPolicy {
+    /// The same policy for when the line has room to spare.
+    ///
+    /// The defaults are fixed sizes chosen for a line that is full, where a
+    /// steal has to pay for the bytes it throws away. They want 8 to 16 MiB
+    /// left and two seconds saved, and the claims of a 64 MiB file are 4 MiB,
+    /// so on most files nothing was ever moved off a slow connection.
+    ///
+    /// With the line part idle ([`LineMeter::has_spare`](super::LineMeter)) a
+    /// worker with nothing to do costs a request and gives back whatever it
+    /// fetches, so all that is left to weigh is the time the request takes,
+    /// and that is a number of round trips rather than of seconds.
+    pub fn with_room_to_spare(&self, rtt: Duration) -> Self {
+        let rtt = rtt.as_secs_f64();
+        Self {
+            min_steal_cheap_cancel: MIB,
+            min_steal_costly_cancel: MIB,
+            min_split_half: MIB / 2,
+            inflight_floor: MIB / 8,
+            inflight_seconds: 0.1 + rtt,
+            // A handshake, a request and a slow start, before the thief is
+            // doing what the donor could have gone on doing.
+            min_gain_secs: (rtt * 6.0).max(0.15),
+            max_splits: 32,
+            // Until a claim has had time to be answered, its rate says it is
+            // stalled, and a stalled claim is the best donor there is.
+            split_cooldown_ms: ((rtt * 6000.0) as u64).max(200),
+            ..self.clone()
         }
     }
 }
@@ -308,6 +354,63 @@ pub fn plan_split(
     Ok(Action::Split { donor: donor.id, at, taken })
 }
 
+/// Finds work for an idle connection on a line with room to spare.
+///
+/// `policy` is [`StealPolicy::with_room_to_spare`]. Splits what is large
+/// enough to split. What is not is raced: the whole remainder is fetched a
+/// second time and whichever copy is finished first ends the other, so one
+/// connection that has all but stopped cannot hold up the end of a file.
+/// `race_budget` is how many bytes may still be fetched twice, and a claim that
+/// has stopped does not draw on it.
+///
+/// Each claim is judged on its own. Settling on the worst one first and giving
+/// up if that cannot be helped, as [`plan_split`] does, leaves everybody
+/// standing around a claim that was split a moment ago while three others
+/// crawl on.
+pub fn plan_help(
+    claims: &[ClaimSnapshot],
+    helper_rate_bps: f64,
+    rtt: Duration,
+    steal_tokens: u32,
+    race_budget: u64,
+    policy: &StealPolicy,
+) -> Result<Action, IdleReason> {
+    let (large, small): (Vec<ClaimSnapshot>, Vec<ClaimSnapshot>) = claims
+        .iter()
+        .filter(|claim| {
+            claim.remaining() > 0 && claim.millis_since_split >= policy.split_cooldown_ms
+        })
+        .partition(|claim| claim.remaining() >= claim.min_steal(policy));
+
+    plan_split(&large, helper_rate_bps, steal_tokens, policy).or_else(|_| {
+        let slowest = small
+            .iter()
+            .max_by(|a, b| a.eta_secs().total_cmp(&b.eta_secs()))
+            .ok_or(IdleReason::NoStraggler)?;
+        if !could_be_beaten(slowest, helper_rate_bps, rtt, policy) {
+            return Err(IdleReason::NoStraggler);
+        }
+        if slowest.costs_to_race() > race_budget {
+            return Err(IdleReason::HedgeExhausted);
+        }
+        let range = ByteRange::new(slowest.cursor, slowest.range.end());
+        Ok(Action::Hedge { donor: slowest.id, range })
+    })
+}
+
+/// Whether a new connection asked for the rest of this now would have it
+/// clearly sooner.
+pub fn could_be_beaten(
+    claim: &ClaimSnapshot,
+    helper_rate_bps: f64,
+    rtt: Duration,
+    policy: &StealPolicy,
+) -> bool {
+    let theirs = rtt.as_secs_f64() * 2.0 + claim.remaining() as f64 / helper_rate_bps.max(1.0);
+    claim.millis_since_split >= policy.split_cooldown_ms
+        && claim.eta_secs() - theirs >= policy.min_gain_secs
+}
+
 /// Once splitting can no longer help, race the straggler for its tail.
 ///
 /// A worker holding 6 MiB at 2 MB/s adds three seconds to a download that is
@@ -385,7 +488,6 @@ pub fn plan_hedge(
 mod tests {
     use super::*;
 
-    const MIB: u64 = 1 << 20;
     /// 10 MB/s, a plausible single-connection rate.
     const FAST: f64 = 10.0 * 1_000_000.0;
 
@@ -674,6 +776,100 @@ mod tests {
             panic!("expected a hedge");
         };
         assert_eq!(donor, ClaimId(3));
+    }
+
+    const NEAR: Duration = Duration::from_millis(30);
+
+    #[test]
+    fn with_room_to_spare_a_small_slow_claim_is_worth_taking_from() {
+        // The case every raced file hit: 4 MiB claims, one at a tenth of the
+        // speed, everyone else finished. Ten seconds of waiting.
+        let policy = StealPolicy::default();
+        let crawling = claim(1, 0, 4 * MIB, MIB / 2, 400_000.0);
+        assert!(plan_split(&[crawling], 4e6, 8, &policy).is_err());
+
+        let spare = policy.with_room_to_spare(NEAR);
+        let Ok(Action::Split { at, taken, .. }) = plan_split(&[crawling], 4e6, 8, &spare) else {
+            panic!("nobody helped");
+        };
+        assert!(at - crawling.cursor < taken.len() / 4, "the fast one takes the larger part");
+    }
+
+    #[test]
+    fn room_to_spare_does_not_make_a_pointless_move_worthwhile() {
+        // As fast as the rest and nearly done: over before a request for half
+        // of it could be answered.
+        let spare = StealPolicy::default().with_room_to_spare(NEAR);
+        let nearly = claim(1, 0, 4 * MIB, 3 * MIB, FAST);
+        assert!(plan_split(&[nearly], FAST, 8, &spare).is_err());
+        assert!(plan_help(&[nearly], FAST, NEAR, 8, 4 * MIB, &spare).is_err());
+
+        // And on a line where every request takes a second and a half, far
+        // more has to be at stake than next door.
+        let far = StealPolicy::default().with_room_to_spare(Duration::from_millis(250));
+        let slowish = claim(1, 0, 8 * MIB, 4 * MIB, 2e6);
+        assert!(plan_split(&[slowish], 4e6, 8, &spare).is_ok());
+        assert_eq!(plan_split(&[slowish], 4e6, 8, &far).unwrap_err(), IdleReason::GainTooSmall);
+    }
+
+    #[test]
+    fn what_is_too_small_to_split_is_raced_whole() {
+        let spare = StealPolicy::default().with_room_to_spare(NEAR);
+        let healthy = claim(1, 0, MIB, MIB - 1000, FAST);
+        let stopped = claim(2, MIB, 2 * MIB, 2 * MIB - 200_000, 0.0);
+        let action = plan_help(&[healthy, stopped], FAST, NEAR, 8, MIB, &spare).unwrap();
+        assert_eq!(
+            action,
+            Action::Hedge { donor: ClaimId(2), range: ByteRange::new(stopped.cursor, 2 * MIB) }
+        );
+
+        // Not past the bytes there are to spend on it, not one that would win
+        // anyway, and not one that has only just begun.
+        let race = |claims: &[ClaimSnapshot], budget| {
+            plan_help(claims, FAST, NEAR, 8, budget, &spare).unwrap_err()
+        };
+        let crawling = ClaimSnapshot { rate_bps: 50_000.0, ..stopped };
+        assert_eq!(race(&[crawling], 100_000), IdleReason::HedgeExhausted);
+        assert_eq!(race(&[healthy], MIB), IdleReason::NoStraggler);
+        let new = ClaimSnapshot { millis_since_split: 50, ..stopped };
+        assert_eq!(race(&[new], MIB), IdleReason::NoStraggler);
+        assert_eq!(race(&[], MIB), IdleReason::NoStraggler);
+    }
+
+    #[test]
+    fn one_that_cannot_be_helped_does_not_stop_the_others_being() {
+        // The worst off was split a moment ago and must be left alone for
+        // now. The next worst must not wait for it.
+        let spare = StealPolicy::default().with_room_to_spare(NEAR);
+        let just_split = ClaimSnapshot { millis_since_split: 10, ..claim(1, 0, 4 * MIB, 0, 0.0) };
+        let tiny = claim(2, 4 * MIB, 5 * MIB, 5 * MIB - 300_000, 0.0);
+        let crawling = claim(3, 8 * MIB, 12 * MIB, 8 * MIB, 400_000.0);
+        let claims = [just_split, tiny, crawling];
+        let help = |tokens| plan_help(&claims, FAST, NEAR, tokens, MIB, &spare).unwrap();
+        assert!(matches!(help(8), Action::Split { donor: ClaimId(3), .. }));
+        assert!(matches!(help(0), Action::Hedge { donor: ClaimId(2), .. }));
+    }
+
+    #[test]
+    fn a_large_remainder_is_never_fetched_twice() {
+        // It was, when it could not be split just then, by a connection that
+        // turned out as slow as the first: ten seconds with nobody else let
+        // near it.
+        let spare = StealPolicy::default().with_room_to_spare(NEAR);
+        let large = claim(1, 0, 8 * MIB, 4 * MIB, 400_000.0);
+        assert!(plan_help(&[large], FAST, NEAR, 0, 64 * MIB, &spare).is_err());
+    }
+
+    #[test]
+    fn one_that_has_stopped_is_raced_whatever_has_been_spent() {
+        let spare = StealPolicy::default().with_room_to_spare(NEAR);
+        let crawling = claim(1, 0, MIB, MIB / 2, 50_000.0);
+        assert_eq!(
+            plan_help(&[crawling], FAST, NEAR, 8, 0, &spare),
+            Err(IdleReason::HedgeExhausted)
+        );
+        let stopped = ClaimSnapshot { rate_bps: 0.0, ..crawling };
+        assert!(plan_help(&[stopped], FAST, NEAR, 8, 0, &spare).is_ok());
     }
 
     #[test]

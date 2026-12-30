@@ -1,0 +1,6 @@
+
+shared: 16 MB/s for all connections together, 30 ms away
+  DivinePulse (app engine)                5.17 s    13.0 MB/s  (4.83-5.71)  asked 5.18  64 requests, 17 at once, sent 123%
+
+uneven: one connection in four runs at a tenth of the speed
+  DivinePulse (app engine)                2.40 s    28.0 MB/s  (2.14-2.46)  asked 2.40  34 requests, 16 at once, sent 102%

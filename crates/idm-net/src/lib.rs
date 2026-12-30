@@ -10,6 +10,7 @@ pub mod auth;
 pub mod budget;
 pub mod checksum;
 pub mod client;
+mod crew;
 pub mod download;
 pub mod facts;
 pub mod fetch;
