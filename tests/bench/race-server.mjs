@@ -27,7 +27,7 @@ const CONTENT = Buffer.allocUnsafe(SIZE);
 for (let i = 0; i < SIZE; i += 1) CONTENT[i] = byteAt(i);
 
 /** What this run is like. Set by /_reset, read by every request after it. */
-let rules = { trouble: "none", bps: 0, total: 0, rtt: 0, limit: 0 };
+let rules = { trouble: "none", bps: 0, total: 0, rtt: 0, limit: 0, every: 0, slow: 0, cut: 0, curt: false };
 let stats;
 let bucket;
 /** Bumped by a reset, so a response left over from the last run counts for nothing. */
@@ -40,6 +40,14 @@ function reset(query) {
     total: Number(query.get("total") ?? 0),
     rtt: Number(query.get("rtt") ?? 0),
     limit: Number(query.get("limit") ?? 0),
+    // Every `every`th request of any kind crawls at `slow`, or is cut off after
+    // `cut` bytes, and a refusal says nothing about when to ask again (`curt`).
+    // These are another project's rules, so that its numbers mean something
+    // here: see "Against IDM" in docs/speed-report.md.
+    every: Number(query.get("every") ?? 0),
+    slow: Number(query.get("slow") ?? 0),
+    cut: Number(query.get("cut") ?? 0),
+    curt: query.has("curt"),
   };
   stats = { requests: 0, refused: 0, active: 0, peak: 0, served: 0, first: 0, last: 0, agents: {} };
   bucket = { tokens: 0, at: performance.now() };
@@ -143,7 +151,7 @@ const server = createServer((request, response) => {
 
   if (rules.limit && mine.active >= rules.limit) {
     mine.refused += 1;
-    response.writeHead(503, { "Content-Length": "0", "Retry-After": "1" });
+    response.writeHead(503, { "Content-Length": "0", ...(rules.curt ? {} : { "Retry-After": "1" }) });
     return response.end();
   }
   const range = parseRange(request.headers.range, size);
@@ -169,7 +177,9 @@ const server = createServer((request, response) => {
   const turn = real ? (mine.turns = (mine.turns ?? 0) + 1) : 0;
   const slow = rules.trouble === "uneven" && real && turn % 4 === 2;
   const dies = rules.trouble === "stall" && real && turn % 4 === 2;
-  const bps = slow ? rules.bps / 10 : rules.bps;
+  const theirs = rules.every > 0 && mine.requests % rules.every === 0;
+  const bps = theirs && rules.slow ? rules.slow : slow ? rules.bps / 10 : rules.bps;
+  const cut = theirs && rules.cut ? start + rules.cut : Infinity;
 
   let offset = start;
   let timer = null;
@@ -196,7 +206,7 @@ const server = createServer((request, response) => {
       if (done || born !== era) return finish();
       // A second of data and then silence, with the connection left open: no
       // error, no close, nothing for the other end to notice but the quiet.
-      const cap = dies ? Math.min(end, start + rules.bps) : end;
+      const cap = Math.min(end, cut, dies ? start + rules.bps : end);
       let want = cap - offset;
       if (bps) want = Math.min(want, Math.floor(((performance.now() - began) / 1000) * bps) - (offset - start));
       if (rules.total && want > 0) want = fromBucket(Math.min(want, 262144));
@@ -207,6 +217,8 @@ const server = createServer((request, response) => {
         mine.last = Date.now();
       }
       if (offset >= end) response.end();
+      // Sent first, then cut off: what was sent does arrive.
+      else if (offset >= cut) response.socket?.end();
       return undefined;
     };
     if (bps || rules.total) {

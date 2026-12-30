@@ -157,5 +157,6 @@ gains only a quarter of a second. The rule stays.
 1. Race the rivals again beside the fixed version, with larger files (256 MiB and
    up) and many small ones.
 2. Run against real servers on a fast line.
-3. Test IDM itself, if a copy may be installed. Until then we can claim to beat
-   the programs in the report, not every download manager.
+3. Race IDM itself, if a licensed copy turns up. Until then there is only [a
+   comparison with times published for it](speed-report.md#against-internet-download-manager),
+   and we can claim to beat the programs in the report, not every download manager.

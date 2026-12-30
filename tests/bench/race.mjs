@@ -45,6 +45,7 @@ const SIZE = Number(arg("size", 64)) * 1048576;
 const OURS = arg("ours", join(HERE, "..", "..", "target", "release", "idm.exe"));
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const MB = 1e6;
+const MIB = 1048576;
 
 const SCENES = {
   capped: { say: "each connection held to 4 MB/s, 30 ms away", q: { bps: 4 * MB, rtt: 30 } },
@@ -54,6 +55,13 @@ const SCENES = {
   stall: { say: "one connection in four goes silent after a second", q: { bps: 4 * MB, rtt: 30, trouble: "stall" } },
   limit: { say: "the server refuses more than 4 connections", q: { bps: 4 * MB, rtt: 30, limit: 4 } },
   open: { say: "no limits, same machine", q: {} },
+  // Scenes from a benchmark that did have IDM, asked for by name. Each has a
+  // size of its own, to be given with --size.
+  "idm-capped": { say: "100 MiB, 2 MiB/s per connection", mib: 100, q: { bps: 2 * MIB } },
+  "idm-far": { say: "100 MiB, 150 ms away, 4 MiB/s per connection", mib: 100, q: { bps: 4 * MIB, rtt: 150 } },
+  "idm-slow": { say: "32 MiB, one connection in three at 128 KiB/s", mib: 32, q: { bps: 4 * MIB, every: 3, slow: MIB / 8 } },
+  "idm-limit": { say: "50 MiB, 2 connections allowed, 2 MiB/s each", mib: 50, q: { bps: 2 * MIB, limit: 2, curt: 1 } },
+  "idm-cut": { say: "50 MiB, every 2nd connection cut after 2 MiB, 4 MiB/s", mib: 50, q: { bps: 4 * MIB, every: 2, cut: 2 * MIB } },
 };
 
 const where = (...parts) => join(RIVALS, "app", ...parts);
@@ -181,6 +189,15 @@ const TOOLS = [
     has: () => found(OURS),
     run: (url, dir, name, _size, home) =>
       command(OURS, [url, "-o", dir, "--name", name, "-q"], { IDM_STATE_DIR: join(home, "divine-cli") }),
+  },
+  {
+    id: "divine-8",
+    name: "DivinePulse (at most 8 connections)",
+    has: () => (only.includes("divine-8") ? found(OURS) : null),
+    run: (url, dir, name, _size, home) =>
+      command(OURS, [url, "-o", dir, "--name", name, "-q", "--max-connections", "8"], {
+        IDM_STATE_DIR: join(home, "divine-8"),
+      }),
   },
   {
     id: "divine-app",
@@ -368,7 +385,8 @@ for (const tool of TOOLS.filter((t) => !only.length || only.includes(t.id))) {
 const chosen = list("scenes");
 const results = {};
 let count = 0;
-for (const [id, scene] of Object.entries(SCENES).filter(([name]) => !chosen.length || chosen.includes(name))) {
+for (const [id, scene] of Object.entries(SCENES).filter(([name, { mib }]) => (chosen.length ? chosen.includes(name) : !mib))) {
+  if (scene.mib && scene.mib * MIB !== SIZE) throw new Error(`${id} wants --size ${scene.mib}`);
   results[id] = { about: scene.say, shaping: scene.q, tools: {} };
   const rows = results[id].tools;
   for (let round = 0; round < ROUNDS; round += 1) {

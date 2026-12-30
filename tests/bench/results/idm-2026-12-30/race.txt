@@ -1,0 +1,20 @@
+
+idm-slow: 32 MiB, one connection in three at 128 KiB/s
+  DivinePulse (command line)              1.77 s    18.9 MB/s  (1.73-2.25)  asked 1.80  35 requests, 16 at once, sent 101%
+  DivinePulse (at most 8 connections)     2.69 s    12.5 MB/s  (2.27-2.76)  asked 2.75  22 requests, 8 at once, sent 101%
+
+idm-limit: 50 MiB, 2 connections allowed, 2 MiB/s each
+  DivinePulse (command line)             12.67 s     4.1 MB/s  (12.65-12.86)  asked 12.72  14 requests, 2 at once, sent 100%
+  DivinePulse (at most 8 connections)    12.90 s     4.1 MB/s  (12.68-13.05)  asked 12.94  15 requests, 2 at once, sent 100%
+
+idm-cut: 50 MiB, every 2nd connection cut after 2 MiB, 4 MiB/s
+  DivinePulse (command line)              1.09 s    48.0 MB/s  (0.98-1.12)  asked 1.13  32 requests, 16 at once, sent 100%
+  DivinePulse (at most 8 connections)     1.80 s    29.1 MB/s  (1.76-1.83)  asked 1.85  20 requests, 8 at once, sent 100%
+
+idm-capped: 100 MiB, 2 MiB/s per connection
+  DivinePulse (command line)              3.31 s    31.7 MB/s  (3.27-3.40)  asked 3.36  17 requests, 16 at once, sent 100%
+  DivinePulse (at most 8 connections)     6.48 s    16.2 MB/s  (6.45-6.66)  asked 6.52  16 requests, 8 at once, sent 100%
+
+idm-far: 100 MiB, 150 ms away, 4 MiB/s per connection
+  DivinePulse (command line)              2.02 s    52.0 MB/s  (2.00-2.03)  asked 2.05  17 requests, 16 at once, sent 100%
+  DivinePulse (at most 8 connections)     3.93 s    26.7 MB/s  (3.92-3.94)  asked 3.97  17 requests, 8 at once, sent 100%

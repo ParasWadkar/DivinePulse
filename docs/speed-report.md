@@ -84,6 +84,55 @@ The rivals were not raced at these sizes either.
 Torrents were compared separately: qBittorrent was about 16% ahead. See
 [the benchmark notes](../tests/bench/results/README.md).
 
+## Against Internet Download Manager
+
+IDM has not been raced here. Its trial on the test PC is used up, and getting
+round that is not an option. Somebody else has timed it and published everything:
+the makers of [Mister Download Manager](https://misterdownloadmanager.com/benchmark.html)
+(MDM), with [their raw data and server](https://github.com/anefzaoui/misterdownloadmanager/tree/HEAD/docs/bench/run5).
+Five of their seven scenes are limited by the server, not by the PC, so the same
+rules can be set here and the times put side by side.
+
+Median seconds, seven runs each, lower is better:
+
+| Server | IDM 6.42, its default 8 connections | DivinePulse 0.7.6, held to 8 | DivinePulse 0.7.6, as it comes |
+|---|---|---|---|
+| 100 MiB, each connection held to 2 MiB/s | 7.15 | 6.48 | **3.31** |
+| 100 MiB, 150 ms away, 4 MiB/s each | 4.52 | 3.93 | **2.02** |
+| 32 MiB, one connection in three crawls | 4.11 | 2.69 | **1.77** |
+| 50 MiB, every second connection is cut | 2.33 | 1.80 | **1.09** |
+| 50 MiB, only 2 connections allowed | 12.78 | 12.90 | 12.67 |
+
+- **As they come, DivinePulse took about half the time in four of the five**, and
+  the fifth is a tie: two connections at that speed cannot do better than 12.5 s.
+- **Most of that is the number of connections.** DivinePulse goes up to 16 by
+  itself and IDM starts with 8, which its owner can raise.
+- **With 8 each it took 9%, 13%, 34% and 23% less time**, and tied on the fifth.
+
+What can fairly be said: *in a published test's scenes, rebuilt here, DivinePulse
+was faster than the times published for IDM 6.42 in four of five and level in the
+other.* What cannot: that it beat IDM in a race, or is always faster.
+
+- **Two PCs, two servers with the same rules.** Theirs is an i5-13400F. Its own
+  program is a check on that: MDM came within 3% of DivinePulse held to 8 in
+  three scenes, and was slower in the crawling one and faster in the cut one.
+- **MDM's makers compete with IDM**, and the numbers for it are theirs.
+- **IDM's three seconds before it starts are left out**, in its favour. They come
+  from its command line, and its browser extension skips them.
+- **It was IDM 6.42 build 25.** Newer ones exist, and may be faster.
+- Their other two scenes, 1 GiB and 256 KiB with no limits, depend on the PC, so
+  they are not compared.
+
+Little else is published. [Two people on curl's mailing
+list](https://curl.se/mail/lib-2020-06/0071.html) timed 1 GB from a real server in
+2020. One had IDM at 45 to 49 s with several connections and 58 to 59 s with one,
+the same as curl. The other had it at 93 s against curl's 86. No independent test of
+IDM beside other current download managers was found.
+
+To repeat it: `node race.mjs --only divine,divine-8 --scenes idm-capped,idm-far
+--size 100 --rounds 7`, then `idm-cut,idm-limit` with `--size 50` and `idm-slow`
+with `--size 32`. Raw results: [idm-2026-12-30](../tests/bench/results/idm-2026-12-30).
+
 ## How it was measured
 
 - A local server (`tests/bench/race-server.mjs`) that misbehaves in one chosen
@@ -104,8 +153,8 @@ Torrents were compared separately: qBittorrent was about 16% ahead. See
 
 ## What this does not show
 
-- **Internet Download Manager was not tested.** It is paid software and was not
-  chosen for this test. No claim is made about it.
+- **Internet Download Manager was not raced here.** The comparison above uses
+  times somebody else published for it.
 - XDM was downloaded but not raced, because its window could not be driven
   automatically. Motrix was not raced: it asks for an agreement to be accepted
   first. It runs on the aria2 engine.
