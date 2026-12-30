@@ -1,4 +1,8 @@
-//! Unpacking a finished zip, in this process, into a folder beside it.
+//! Unpacking a finished archive into a folder beside it.
+//!
+//! A zip is read in this process. A .rar or a .7z is read by a
+//! library of Windows', in another process, and what comes out of it is held to
+//! the same rules: see `archive_reader`.
 //!
 //! The counterpart to `archive`, which reads a zip's index over HTTP to show
 //! somebody what is in it. This one has the whole file and does the real
@@ -77,16 +81,34 @@ pub enum Unpacked {
     Not { why: String },
 }
 
+impl Unpacked {
+    /// What to tell somebody, when it is not simply that it worked.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Self::Into { skipped: 0, .. } => None,
+            Self::Into { files, skipped, .. } => Some(format!(
+                "Unpacked, except for {skipped} of {} that could not be written safely.",
+                files + skipped
+            )),
+            Self::Not { why } => Some(format!("Not unpacked: {why}.")),
+        }
+    }
+}
+
 /// Whether this is a file worth offering to unpack.
 ///
 /// Extension only. Sniffing the first bytes would be a better test of what
 /// the file *is*, and a worse test of what the user expects: somebody who
 /// renamed something to `.bin` did not want it unpacked, and a `.docx` is a
 /// zip that nobody means to explode into a folder.
-pub fn looks_like_a_zip(file: &Path) -> bool {
+pub fn can_be_unpacked(file: &Path) -> bool {
+    has_extension(file, &["zip", "rar", "7z"])
+}
+
+fn has_extension(file: &Path, any: &[&str]) -> bool {
     file.extension()
         .and_then(|part| part.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        .is_some_and(|ext| any.iter().any(|one| ext.eq_ignore_ascii_case(one)))
 }
 
 /// Turns an entry's stored name into a relative path, or refuses it.
@@ -182,7 +204,7 @@ pub fn folder_for(archive: &Path) -> Option<PathBuf> {
         .find(|candidate| !candidate.exists())
 }
 
-/// Unpacks a zip into a new folder beside it.
+/// Unpacks an archive into a new folder beside it.
 ///
 /// On a blocking thread, because inflate is real CPU work and a four-
 /// gigabyte archive would otherwise hold an async worker for the duration.
@@ -195,6 +217,9 @@ pub async fn unpack(archive: &Path) -> Unpacked {
 }
 
 fn unpack_now(archive: &Path) -> Unpacked {
+    if !has_extension(archive, &["zip"]) {
+        return unpack_by_reader(archive);
+    }
     let file = match std::fs::File::open(archive) {
         Ok(file) => file,
         Err(error) => return Unpacked::Not { why: error.to_string() },
@@ -205,10 +230,6 @@ fn unpack_now(archive: &Path) -> Unpacked {
         Ok(zip) => zip,
         Err(error) => return Unpacked::Not { why: format!("it could not be read: {error}") },
     };
-
-    if zip.len() > MOST_ENTRIES {
-        return Unpacked::Not { why: format!("it holds more than {MOST_ENTRIES} entries") };
-    }
 
     // Before anything is written: a bomb should be refused on what it says
     // about itself, not discovered four gigabytes in.
@@ -225,132 +246,233 @@ fn unpack_now(archive: &Path) -> Unpacked {
             promised = promised.saturating_add(entry.size());
         }
     }
-    if promised > MOST_UNPACKED_BYTES {
-        return Unpacked::Not {
-            why: format!(
-                "it would unpack to {promised} bytes, over the {MOST_UNPACKED_BYTES} limit"
-            ),
-        };
-    }
-    if packed > 0 && promised / packed.max(1) > MOST_EXPANSION {
-        return Unpacked::Not {
-            why: format!("it claims to expand more than {MOST_EXPANSION} times over"),
-        };
+    if let Some(why) = too_much(zip.len(), promised, packed) {
+        return Unpacked::Not { why };
     }
 
-    let Some(folder) = folder_for(archive) else {
-        return Unpacked::Not { why: "there was nowhere to put it".into() };
+    let (folder, root) = match make_folder(archive) {
+        Ok(made) => made,
+        Err(why) => return Unpacked::Not { why },
     };
-    if let Err(error) = std::fs::create_dir_all(&folder) {
-        return Unpacked::Not { why: format!("could not make {}: {error}", folder.display()) };
-    }
-    // Resolved once, and every destination is checked against this rather
-    // than against the path as written: a folder reached through a junction
-    // is a different string and the same place.
-    let root = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
-
-    let mut files = 0;
-    let mut skipped = 0;
-    let mut written: u64 = 0;
-    // Allocated once rather than per entry: a fresh 64 KiB vector for each
-    // of twenty thousand entries is a gigabyte of zero-filling to no end.
-    let mut buffer = vec![0u8; 64 << 10];
-    // Parent folder as written, to the same folder as the file system calls
-    // it. Nearly every entry shares a parent with the one before, and
-    // canonicalising is an open-and-resolve each time.
-    let mut settled: HashMap<PathBuf, PathBuf> = HashMap::new();
-
+    let mut into = Filling::new(folder, root);
     for index in 0..zip.len() {
-        match one_entry(&mut zip, index, &folder, &root, &mut settled, &mut buffer, written) {
-            Taken::Wrote(bytes) => {
-                written += bytes;
-                files += 1;
-            }
-            Taken::Folder => {}
-            Taken::Skipped => skipped += 1,
-        }
+        let Ok(mut entry) = zip.by_index(index) else {
+            into.skipped += 1;
+            continue;
+        };
+        let kind = if entry.is_symlink() {
+            Entry::Other
+        } else if entry.is_dir() {
+            Entry::Folder
+        } else {
+            Entry::File
+        };
+        // A name that is not even valid text is one nobody meant.
+        let name = entry.name().map(|name| name.into_owned()).unwrap_or_default();
+        into.take(&name, kind, &mut entry);
     }
-
-    Unpacked::Into { folder, files, skipped }
+    into.done()
 }
 
-/// What became of one entry.
-enum Taken {
-    Wrote(u64),
-    /// A directory entry, which is neither written nor refused.
-    Folder,
-    Skipped,
+/// Why an archive is not to be unpacked at all, going by what it promises.
+fn too_much(entries: usize, promised: u64, packed: u64) -> Option<String> {
+    if entries > MOST_ENTRIES {
+        return Some(format!("it holds more than {MOST_ENTRIES} entries"));
+    }
+    if promised > MOST_UNPACKED_BYTES {
+        return Some(format!(
+            "it would unpack to {:.1} GB, and this stops at {} GB",
+            promised as f64 / f64::from(1 << 30),
+            MOST_UNPACKED_BYTES >> 30
+        ));
+    }
+    if packed > 0 && promised / packed > MOST_EXPANSION {
+        return Some(format!("it claims to expand more than {MOST_EXPANSION} times over"));
+    }
+    None
 }
 
-/// Takes one entry out, or refuses it.
+/// Makes the folder an archive goes into, and says what it is really called.
 ///
-/// Its own function because the guards are the substance here: eight of
-/// them, each of which has to both refuse the entry and count it. Inline,
-/// that was eight copies of `skipped += 1; continue;` with the line that
-/// does the work buried underneath, and a guard added in the middle could
-/// easily be written without the counter.
-#[allow(clippy::too_many_arguments)]
-fn one_entry<R: Read + std::io::Seek>(
-    zip: &mut zip::ZipArchive<R>,
-    index: usize,
-    folder: &Path,
-    root: &Path,
-    settled: &mut HashMap<PathBuf, PathBuf>,
-    buffer: &mut [u8],
-    already: u64,
-) -> Taken {
-    let Ok(mut entry) = zip.by_index(index) else {
-        return Taken::Skipped;
-    };
-    // A symlink in a zip is a path pointing wherever it likes, and
-    // following one after the fact would undo every check above.
-    if entry.is_symlink() {
-        return Taken::Skipped;
-    }
-    // A name that is not even valid text is one nobody meant.
-    let Ok(stored) = entry.name() else {
-        return Taken::Skipped;
-    };
-    let Some(relative) = safe_name(&stored) else {
-        return Taken::Skipped;
-    };
-    let destination = folder.join(&relative);
+/// Resolved once, and every destination is checked against that rather than
+/// against the path as written: a folder reached through a junction is a
+/// different string and the same place.
+fn make_folder(archive: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let folder = folder_for(archive).ok_or("there was nowhere to put it")?;
+    std::fs::create_dir_all(&folder)
+        .map_err(|error| format!("could not make {}: {error}", folder.display()))?;
+    let root = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+    Ok((folder, root))
+}
 
-    if entry.is_dir() {
-        if std::fs::create_dir_all(&destination).is_err() {
-            return Taken::Skipped;
+/// What an archive says an entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    File,
+    Folder,
+    /// A link or a device. A link in an archive is a path pointing wherever
+    /// it likes, and following one would undo every check here.
+    Other,
+}
+
+/// The folder being filled, and what has gone into it.
+///
+/// One for every kind of archive, because the guards are the substance here
+/// and a format that arrived later must not arrive with a second copy of
+/// them.
+struct Filling {
+    folder: PathBuf,
+    /// The same folder as the file system calls it.
+    root: PathBuf,
+    /// Parent folder as written, to the same folder as the file system calls
+    /// it. Nearly every entry shares a parent with the one before, and
+    /// canonicalising is an open-and-resolve each time.
+    settled: HashMap<PathBuf, PathBuf>,
+    /// Allocated once rather than per entry: a fresh 64 KiB vector for each
+    /// of twenty thousand entries is a gigabyte of zero-filling to no end.
+    buffer: Vec<u8>,
+    written: u64,
+    files: usize,
+    skipped: usize,
+}
+
+impl Filling {
+    fn new(folder: PathBuf, root: PathBuf) -> Self {
+        Self {
+            folder,
+            root,
+            settled: HashMap::new(),
+            buffer: vec![0u8; 64 << 10],
+            written: 0,
+            files: 0,
+            skipped: 0,
         }
-        return Taken::Folder;
     }
 
-    let Some(parent) = destination.parent() else {
-        return Taken::Skipped;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return Taken::Skipped;
-    }
-
-    // The belt to `safe_name`'s braces. `safe_name` already refuses
-    // everything that could climb; this proves it on the path that was
-    // actually built, after the file system has had its say about short
-    // names, junctions and the rest.
-    let real = match settled.get(parent) {
-        Some(known) => known.clone(),
-        None => {
-            let Ok(found) = std::fs::canonicalize(parent) else {
-                return Taken::Skipped;
-            };
-            settled.insert(parent.to_path_buf(), found.clone());
-            found
+    /// Takes one entry out, or refuses it and counts it.
+    fn take(&mut self, name: &str, kind: Entry, body: &mut impl Read) {
+        if self.try_take(name, kind, body).is_none() {
+            self.skipped += 1;
         }
-    };
-    if !real.starts_with(root) {
-        return Taken::Skipped;
     }
 
-    match write_entry(&mut entry, &destination, buffer, already) {
-        Ok(bytes) => Taken::Wrote(bytes),
-        Err(_) => Taken::Skipped,
+    fn try_take(&mut self, name: &str, kind: Entry, body: &mut impl Read) -> Option<()> {
+        if kind == Entry::Other {
+            return None;
+        }
+        // The archive's own top, which some writers list. It is here already.
+        if kind == Entry::Folder && matches!(name.trim_end_matches('/'), "" | ".") {
+            return Some(());
+        }
+        let destination = self.folder.join(safe_name(name)?);
+        if kind == Entry::Folder {
+            return std::fs::create_dir_all(&destination).ok();
+        }
+
+        let parent = destination.parent()?;
+        std::fs::create_dir_all(parent).ok()?;
+        // The belt to `safe_name`'s braces. `safe_name` already refuses
+        // everything that could climb; this proves it on the path that was
+        // actually built, after the file system has had its say about short
+        // names, junctions and the rest.
+        let real = match self.settled.get(parent) {
+            Some(known) => known.clone(),
+            None => {
+                let found = std::fs::canonicalize(parent).ok()?;
+                self.settled.insert(parent.to_path_buf(), found.clone());
+                found
+            }
+        };
+        if !real.starts_with(&self.root) {
+            return None;
+        }
+
+        match write_entry(body, &destination, &mut self.buffer, self.written) {
+            Ok(bytes) => self.written += bytes,
+            Err(_) => {
+                // Half of it, or not what the archive says it should be.
+                let _ = std::fs::remove_file(&destination);
+                return None;
+            }
+        }
+        self.files += 1;
+        Some(())
+    }
+
+    fn done(self) -> Unpacked {
+        Unpacked::Into { folder: self.folder, files: self.files, skipped: self.skipped }
+    }
+}
+
+/// Whether a name says this is one volume of an archive split over several.
+fn is_one_of_several(archive: &Path) -> bool {
+    let stem = archive.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+    stem.rsplit_once('.').is_some_and(|(_, part)| {
+        let part = part.to_ascii_lowercase();
+        part.strip_prefix("part")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }) || archive.with_extension("r00").exists()
+}
+
+/// The program asked to read an archive: this one, unless a test says.
+pub static READER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Unpacks a .rar or a .7z.
+///
+/// Another process does the reading and nothing else: see `archive_reader`.
+/// Every entry it hands over is judged here, by the same rules as a zip's.
+fn unpack_by_reader(archive: &Path) -> Unpacked {
+    use crate::archive_reader::{Incoming, Next};
+
+    let refuse = |why: String| Unpacked::Not { why };
+    if is_one_of_several(archive) {
+        return refuse("it is one part of several, which have to be opened together".into());
+    }
+    let program = match READER.get().cloned().map_or_else(std::env::current_exe, Ok) {
+        Ok(program) => program,
+        Err(error) => return refuse(error.to_string()),
+    };
+    let mut child = match crate::archive_reader::command(&program, archive).spawn() {
+        Ok(child) => child,
+        Err(error) => return refuse(format!("it could not be opened: {error}")),
+    };
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let outcome = take_all(archive, std::io::BufReader::with_capacity(256 << 10, stdout));
+    // Finished with, however it went. One that has already ended does not
+    // mind being told to.
+    let _ = child.kill();
+    let _ = child.wait();
+    return outcome.unwrap_or_else(refuse);
+
+    fn take_all(archive: &Path, from: impl Read) -> Result<Unpacked, String> {
+        let mut incoming = Incoming::open(from)?;
+        let packed = std::fs::metadata(archive).map(|data| data.len()).unwrap_or(0);
+        let entries = usize::try_from(incoming.entries).unwrap_or(usize::MAX);
+        if let Some(why) = too_much(entries, incoming.promised, packed) {
+            return Err(why);
+        }
+
+        let (folder, root) = make_folder(archive)?;
+        let mut into = Filling::new(folder, root);
+        let why = loop {
+            match incoming.advance() {
+                Next::File(name) => {
+                    let mut body = incoming.body();
+                    into.take(&name, Entry::File, &mut body);
+                    body.skip();
+                }
+                Next::Folder(name) => into.take(&name, Entry::Folder, &mut std::io::empty()),
+                Next::Other => into.skipped += 1,
+                Next::End => return Ok(into.done()),
+                Next::Broken(why) => break why,
+            }
+        };
+        if into.files == 0 {
+            // Made a moment ago, and only removed if it is still empty.
+            let _ = std::fs::remove_dir(&into.folder);
+            return Err(why);
+        }
+        Err(format!("only part of it came out, {} files, because {why}", into.files))
     }
 }
 
@@ -475,10 +597,10 @@ mod tests {
 
     #[test]
     fn only_a_zip_is_offered() {
-        assert!(looks_like_a_zip(Path::new("x.zip")));
-        assert!(looks_like_a_zip(Path::new("X.ZIP")));
-        assert!(!looks_like_a_zip(Path::new("x.docx")));
-        assert!(!looks_like_a_zip(Path::new("x.bin")));
-        assert!(!looks_like_a_zip(Path::new("x")));
+        assert!(can_be_unpacked(Path::new("x.zip")));
+        assert!(can_be_unpacked(Path::new("X.ZIP")));
+        assert!(!can_be_unpacked(Path::new("x.docx")));
+        assert!(!can_be_unpacked(Path::new("x.bin")));
+        assert!(!can_be_unpacked(Path::new("x")));
     }
 }

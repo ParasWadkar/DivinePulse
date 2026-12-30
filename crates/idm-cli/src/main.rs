@@ -329,6 +329,60 @@ fn print_json_error(kind: ErrorKind, message: &str) {
     );
 }
 
+/// What a download over anything but HTTP came to, for [`report`].
+struct Arrived {
+    path: PathBuf,
+    bytes: u64,
+    resumed_bytes: u64,
+    /// For a script: how it came, in one word.
+    protocol: &'static str,
+    /// For a person, after the name and the size.
+    how: String,
+}
+
+/// Says how a download ended, the same way whatever it came over.
+fn report(
+    args: &Args,
+    started: std::time::Instant,
+    outcome: Result<Arrived, (ErrorKind, String)>,
+) -> std::process::ExitCode {
+    match outcome {
+        Ok(got) => {
+            if args.json {
+                let seconds = started.elapsed().as_secs_f64();
+                let fetched = got.bytes.saturating_sub(got.resumed_bytes) as f64;
+                println!(
+                    concat!(
+                        "{{\"ok\":true,\"path\":\"{}\",\"total_bytes\":{},\"elapsed_secs\":{:.4},",
+                        "\"bytes_per_sec\":{:.1},\"resumed_bytes\":{},\"protocol\":\"{}\"}}"
+                    ),
+                    escape(&got.path.display().to_string()),
+                    got.bytes,
+                    seconds,
+                    if seconds > 0.0 { fetched / seconds } else { 0.0 },
+                    got.resumed_bytes,
+                    got.protocol,
+                );
+            } else if !args.quiet {
+                eprintln!("{} — {} {}", got.path.display(), human_bytes(got.bytes), got.how);
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Err((kind, why)) => {
+            if args.json {
+                print_json_error(kind, &why);
+            }
+            eprintln!("error: {why}");
+            std::process::ExitCode::from(kind.code())
+        }
+    }
+}
+
+/// How much of a file was here already, said only when some was.
+fn already_here(bytes: u64) -> String {
+    if bytes > 0 { format!(", {} already on disk", human_bytes(bytes)) } else { String::new() }
+}
+
 /// Escapes a string for a JSON value. Hand-rolled, like the rest of this.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -376,6 +430,10 @@ fn print_json(report: &DownloadReport) {
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    // Started by itself, to read an archive for the engine it is running.
+    if idm_engine::archive_reader::ran_as_reader() {
+        return std::process::ExitCode::SUCCESS;
+    }
     let args = Args::parse();
     tracing_subscriber_init();
 
@@ -447,6 +505,11 @@ async fn main() -> std::process::ExitCode {
     config.mirrors = args.mirrors.clone();
     config.referrer = args.referrer.clone();
     config.cookies = args.cookies.clone();
+    if let Some(user) = &args.user {
+        let password = args.password.as_deref().unwrap_or_default();
+        let login = idm_net::auth::HttpCredential::new(user, password);
+        config.http.auth = Some(std::sync::Arc::new(idm_net::auth::AuthState::new(login)));
+    }
 
     let show_progress = !args.quiet && !args.json && std::io::stderr().is_terminal();
     let mut last_render = std::time::Instant::now();
@@ -838,7 +901,7 @@ async fn download_sftp(
         idm_net::sftp::UnknownHost::Refuse
     };
 
-    let quiet = args.quiet;
+    let started = std::time::Instant::now();
     let outcome = idm_net::sftp::download(url, &options, |done, total| {
         if show_progress {
             match total {
@@ -859,27 +922,14 @@ async fn download_sftp(
         eprintln!();
     }
 
-    match outcome {
-        Ok(report) => {
-            if !quiet {
-                let resumed = if report.resumed_bytes > 0 {
-                    format!(", {} already on disk", human_bytes(report.resumed_bytes))
-                } else {
-                    String::new()
-                };
-                eprintln!(
-                    "{} — {} over SFTP{resumed}",
-                    report.path.display(),
-                    human_bytes(report.bytes)
-                );
-            }
-            std::process::ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("error: {error}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    let outcome = outcome.map_err(|error| (error.kind(), error.to_string())).map(|got| Arrived {
+        how: format!("over SFTP{}", already_here(got.resumed_bytes)),
+        path: got.path,
+        bytes: got.bytes,
+        resumed_bytes: got.resumed_bytes,
+        protocol: "sftp",
+    });
+    report(args, started, outcome)
 }
 
 /// Downloads over FTP or FTPS.
@@ -895,7 +945,7 @@ async fn download_ftp(
     options.username = args.user.clone();
     options.password = args.password.clone();
 
-    let quiet = args.quiet;
+    let started = std::time::Instant::now();
     let outcome = idm_net::ftp::download(url, &options, move |done, total| {
         if show_progress {
             match total {
@@ -916,28 +966,17 @@ async fn download_ftp(
         eprintln!();
     }
 
-    match outcome {
-        Ok(report) => {
-            if !quiet {
-                let how = if report.secure { "FTPS" } else { "FTP" };
-                let resumed = if report.resumed_bytes > 0 {
-                    format!(", {} already on disk", human_bytes(report.resumed_bytes))
-                } else {
-                    String::new()
-                };
-                eprintln!(
-                    "{} — {} over {how}{resumed}",
-                    report.path.display(),
-                    human_bytes(report.bytes)
-                );
-            }
-            std::process::ExitCode::SUCCESS
+    let outcome = outcome.map_err(|error| (error.kind(), error.to_string())).map(|got| {
+        let (protocol, name) = if got.secure { ("ftps", "FTPS") } else { ("ftp", "FTP") };
+        Arrived {
+            how: format!("over {name}{}", already_here(got.resumed_bytes)),
+            path: got.path,
+            bytes: got.bytes,
+            resumed_bytes: got.resumed_bytes,
+            protocol,
         }
-        Err(error) => {
-            eprintln!("error: {error}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    });
+    report(args, started, outcome)
 }
 
 /// Downloads a stream: manifest, rendition, segments, one file.
@@ -957,7 +996,7 @@ async fn download_stream(
     // fetched from the window is found here too rather than only there.
     options.sidecar_dir = Some(idm_engine::sidecars::dir());
 
-    let quiet = args.quiet;
+    let started = std::time::Instant::now();
     let outcome = idm_net::stream::download(url, &options, move |progress| {
         if show_progress && progress.segments_total > 0 {
             eprint!(
@@ -975,29 +1014,21 @@ async fn download_stream(
         eprintln!();
     }
 
-    match outcome {
-        Ok(report) => {
-            if !quiet {
-                eprintln!(
-                    "{} — {} from {} segments ({})",
-                    report.path.display(),
-                    human_bytes(report.bytes),
-                    report.segments,
-                    report.label
-                );
-                // Said plainly rather than left for the user to discover: the
-                // file is playable, just not in the shape they expected.
-                if let Some(note) = &report.note {
-                    eprintln!("note: {note}");
-                }
-            }
-            std::process::ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("error: {error}");
-            std::process::ExitCode::FAILURE
-        }
+    // Said plainly rather than left for the user to discover: the file is
+    // playable, just not in the shape they expected.
+    let note = outcome.as_ref().ok().and_then(|got| got.note.clone());
+    let outcome = outcome.map_err(|error| (error.kind(), error.to_string())).map(|got| Arrived {
+        how: format!("from {} segments ({})", got.segments, got.label),
+        path: got.path,
+        bytes: got.bytes,
+        resumed_bytes: 0,
+        protocol: "stream",
+    });
+    let code = report(args, started, outcome);
+    if let Some(note) = note.filter(|_| !args.quiet) {
+        eprintln!("note: {note}");
     }
+    code
 }
 
 /// Reads `--limit`, accepting the forms people actually type.

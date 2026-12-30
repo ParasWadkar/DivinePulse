@@ -160,6 +160,11 @@ pub struct DownloadConfig {
     /// See [`crate::topology`] for why the measuring is so cautious.
     pub learn_topology: bool,
 
+    /// Refuse a web page, instead of saving it, when the server would let
+    /// it be fetched like any file. Set by a caller with something better to
+    /// do with a page than keep a copy of it.
+    pub refuse_pages: bool,
+
     /// Whether to fetch over HTTP/3, and who decides.
     pub http3: Http3,
 }
@@ -217,6 +222,7 @@ impl DownloadConfig {
             profiles: None,
             notes: None,
             learn_topology: false,
+            refuse_pages: false,
             http3: Http3::default(),
         }
     }
@@ -423,6 +429,11 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    /// Whether an I/O failure was the network's or the disk's.
+    pub(crate) fn of_io(error: &std::io::Error) -> Self {
+        if is_transient_io(error) { Self::Network } else { Self::Storage }
+    }
+
     /// The name that goes in `--json` output.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1080,6 +1091,9 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     let (target, mut opening) = match answer {
         Answer::Ranged(opening) => {
             let Opening { target, response, holds } = *opening;
+            if config.refuse_pages && !begun && is_a_page(&response) {
+                return Err(DownloadError::WebPage);
+            }
             (target, (!begun).then_some((response, holds)))
         }
         Answer::Refused { error, whole } if one_connection_may_do(&error) => {

@@ -26,7 +26,9 @@ use idm_ipc::protocol::{
 };
 use idm_ipc::server::{ClientInfo, Handler};
 use idm_ipc::{IpcServer, SessionToken};
-use idm_net::download::{DownloadConfig, Progress, download_with_progress, sanitise_filename};
+use idm_net::download::{
+    DownloadConfig, DownloadError, Progress, download_with_progress, sanitise_filename,
+};
 use tokio::sync::Mutex;
 
 struct JobRecord {
@@ -83,6 +85,9 @@ struct JobRecord {
     /// torrent the right answer. An empty list would mean somebody was
     /// asked and chose nothing, which is refused rather than stored.
     torrent_files: Option<Vec<usize>>,
+    /// Where yt-dlp said it would put the video, once it has. Its unfinished
+    /// parts are named after this.
+    video_at: Option<PathBuf>,
 }
 
 /// What a job that has been handed a slot is spending its time on.
@@ -409,7 +414,6 @@ impl Engine {
         start_stall_watchdog(Arc::clone(&engine.inner));
         start_progress_writer(Arc::clone(&engine.inner));
         start_bandwidth_schedule(Arc::clone(&engine.inner));
-        start_sharing_the_limit(Arc::clone(&engine.inner));
         engine
     }
 
@@ -803,6 +807,7 @@ impl Engine {
                 picking: false,
                 pick_by: None,
                 torrent_files: None,
+                video_at: None,
             },
         )
         .await;
@@ -1097,6 +1102,7 @@ impl Engine {
                 // Whatever was chosen the first time. Asking again would be
                 // the better of the two mistakes, but the answer is known.
                 torrent_files: chosen_files(row.torrent_files.as_deref()),
+                video_at: None,
             },
         )
         .await;
@@ -1235,6 +1241,7 @@ impl Engine {
                     // torrent does not quietly start fetching the files
                     // somebody had left out.
                     torrent_files: chosen_files(row.torrent_files.as_deref()),
+                    video_at: None,
                 },
             )
             .await;
@@ -1500,10 +1507,25 @@ impl Engine {
                     record.status.error_kind = None;
                     record.waiting = false;
                     stop_asking(record);
-                    record.claimed.clone()
+                    (record.claimed.clone(), record.video_at.take())
                 }
             }
         };
+        let (claimed, video) = claimed;
+        if let Some(video) = video {
+            // yt-dlp is not killed, only no longer listened to, and stops at
+            // the next thing it says. See `video::fetch_with`.
+            tokio::spawn(async move {
+                for wait in [2, 5, 15] {
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    let video = video.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::video::clear_leftovers(&video);
+                    })
+                    .await;
+                }
+            });
+        }
 
         self.inner.pickers.lock().await.remove(&id);
         self.inner.readers.lock().await.remove(&id);
@@ -1610,73 +1632,8 @@ async fn apply_schedule(inner: &Arc<Inner>) -> bool {
 
     if let crate::schedule::Action::Limit(bytes) = action {
         inner.limiter.set_rate(bytes);
-        // The torrents too, which are not read through the limiter. Not
-        // waited for: a session being started holds this for seconds, and
-        // reads the limit for itself.
-        if let Ok(slot) = inner.torrents.try_lock()
-            && let Some(session) = slot.as_ref()
-        {
-            session.set_download_limit(bytes);
-        }
     }
     changed
-}
-
-/// What the torrents, and everything else, may have of one limit.
-///
-/// Each side gets whatever the other is not using, and never less than half.
-/// Halving it outright would waste half on a torrent nobody is sending, and
-/// giving each the whole of it is a limit twice as high as the one asked for.
-fn split_limit(limit: u64, others: u64, torrents: u64) -> (u64, u64) {
-    let half = limit / 2;
-    (limit - torrents.min(half), limit - others.min(half))
-}
-
-/// Keeps torrents and other downloads inside one limit between them.
-fn start_sharing_the_limit(inner: Arc<Inner>) {
-    // As the watchdog.
-    if tokio::runtime::Handle::try_current().is_err() {
-        return;
-    }
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-        let mut passed = 0;
-        let mut others = 0;
-        loop {
-            tick.tick().await;
-            // Averaged with the second before, because under a low limit
-            // whole seconds go by between one chunk and the next.
-            let now = inner.limiter.passed();
-            others = (others + (now - passed)) / 2;
-            passed = now;
-            share_the_limit(&inner, others).await;
-        }
-    });
-}
-
-async fn share_the_limit(inner: &Inner, others: u64) {
-    let crate::schedule::Action::Limit(limit) = *inner.in_force.lock().await else { return };
-    let session = inner.torrents.try_lock().ok().and_then(|slot| slot.clone());
-    let (Some(session), true) = (session, limit > 0) else {
-        inner.limiter.set_rate(limit);
-        return;
-    };
-    let running: Vec<JobId> = inner.live_torrents.lock().await.keys().copied().collect();
-    let torrents: f64 = {
-        let jobs = inner.jobs.lock().await;
-        running.iter().filter_map(|id| jobs.get(id)).map(|job| job.status.bytes_per_sec).sum()
-    };
-
-    // Left alone for less than a tenth. Changing either forgives what has
-    // been taken in advance, and doing that every second is a leak.
-    let retune = |now: u64, to: u64| now.abs_diff(to) > to / 10;
-    let (rest, theirs) = split_limit(limit, others, torrents as u64);
-    if retune(inner.limiter.rate(), rest) {
-        inner.limiter.set_rate(rest);
-    }
-    if retune(session.download_limit(), theirs) {
-        session.set_download_limit(theirs);
-    }
 }
 
 /// Keeps the speed limit in step with the time of day.
@@ -2187,16 +2144,39 @@ async fn run_file(
     let mut config = config.clone();
     config.notes = Some(notes);
 
-    let progress_inner = Arc::clone(inner);
-    let report = download_with_progress(&config, move |progress: Progress| {
-        record_progress(&progress_inner, id, &progress);
-    })
-    .await;
+    let mut changes = 0;
+    let report = loop {
+        let progress_inner = Arc::clone(inner);
+        let report = download_with_progress(&config, move |progress: Progress| {
+            record_progress(&progress_inner, id, &progress);
+        })
+        .await;
+        // Two versions of one file, which is a site part way through an
+        // update, or a network of servers that has not caught up with
+        // itself. The two are never mixed. One connection gets one of them.
+        if matches!(report, Err(DownloadError::RepresentationChanged)) && changes < 2 {
+            changes += 1;
+            config.fixed_connections = Some(1);
+            if let Some(notes) = &config.notes {
+                let _ = notes.send(
+                    "The file changed on the server, so this started again over one connection."
+                        .to_owned(),
+                );
+            }
+            continue;
+        }
+        break report;
+    };
 
     // Dropping the config drops the sender, which ends the reader.
     drop(config);
     let _ = reader.await;
     let report = report?;
+    // What was said was about how it was going, and it is over. What there is
+    // to say of a finished download comes after this.
+    if let Some(record) = inner.jobs.lock().await.get_mut(&id) {
+        record.status.note = None;
+    }
 
     if report.resumed_bytes > 0 {
         // Worth saying out loud: it is the difference between picking a
@@ -2231,6 +2211,25 @@ fn record_transfer(inner: &Inner, id: JobId, done: u64, total: Option<u64>) {
     }
 }
 
+/// A torrent's way through the limit every other download goes through: its
+/// own, inside its queue's, inside the one for everything.
+struct Gate(idm_net::limiter::Purse);
+
+impl Gate {
+    fn new(limiter: Arc<idm_net::limiter::RateLimiter>) -> Self {
+        Self(idm_net::limiter::Purse::new(limiter))
+    }
+}
+
+impl idm_torrent::Gate for Gate {
+    fn pass(
+        &self,
+        bytes: std::num::NonZeroU32,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(self.0.take(bytes.get() as usize))
+    }
+}
+
 /// The BitTorrent session, started on first use.
 ///
 /// Not a field set at construction, so that an app nobody torrents with
@@ -2256,12 +2255,11 @@ async fn torrent_session(
             forward_port: settings.torrent_forward_port,
             utp: settings.torrent_utp,
             trackers: settings.torrent_trackers.clone(),
-            // The one in force, which the schedule may have set.
-            download_limit_bps: inner.limiter.rate(),
         }
     };
+    let gate = Arc::new(Gate::new(Arc::clone(&inner.limiter)));
     let session =
-        idm_torrent::Torrents::start(&idm_ipc::state_dir(), inner.output_dir.clone(), &how)
+        idm_torrent::Torrents::start(&idm_ipc::state_dir(), inner.output_dir.clone(), &how, gate)
             .await
             .map(Arc::new)
             .map_err(Failure::from_transport)?;
@@ -2434,33 +2432,19 @@ async fn run_torrent(
             // fetched, unpicking it is a deletion rather than a choice.
             let chosen = settle_files(inner, id, &listing).await?;
 
-            // Read as late as it can be, so a cap set while the files were
-            // being chosen is the one that counts.
-            let cap = inner.jobs.lock().await.get(&id).map_or(0, |job| job.status.speed_limit);
+            let limiter =
+                config.fetch.limiter.clone().unwrap_or_else(|| Arc::clone(&inner.limiter));
             let torrent = Arc::new(
                 session
                     .start_listed(
                         &listing,
                         &folder_for(&listing, &output_dir),
                         chosen.as_deref(),
-                        cap,
+                        Arc::new(Gate::new(limiter)),
                     )
                     .await
                     .map_err(Failure::from_transport)?,
             );
-            if cap > 0
-                && !torrent.takes_its_own_cap()
-                && let Some(record) = inner.jobs.lock().await.get_mut(&id)
-            {
-                // Said, because the row still shows the cap somebody set and
-                // the speed is about to disagree with it.
-                record.status.note = Some(
-                    "The speed cap on this torrent does not survive a restart, so it is running \
-                     without one."
-                        .to_owned(),
-                );
-                record.status.speed_limit = 0;
-            }
             adopt_torrent_destination(inner, id, &listing, &output_dir).await;
             inner.live_torrents.lock().await.insert(id, Arc::clone(&torrent));
             torrent
@@ -2952,6 +2936,21 @@ fn worth_asking_yt_dlp(kind: crate::failure::Kind, url: &str) -> bool {
         && (url.starts_with("http://") || url.starts_with("https://"))
 }
 
+/// Whether to ask yt-dlp about an address before keeping a copy of the page.
+///
+/// Only when it is here to be asked, which is looked at and not run: this is
+/// on the path of every download. And not for an address that ends in the
+/// name of a page, which is somebody asking for that page.
+fn pages_are_videos(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://"))
+        && !matches!(
+            name_from_url(url).rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref(),
+            Some("html" | "htm" | "xhtml" | "mht" | "mhtml")
+        )
+        && idm_media::sidecar::find(idm_media::sidecar::Tool::YtDlp, Some(&crate::sidecars::dir()))
+            .is_some()
+}
+
 /// What a download is called when nobody has said: the end of its address.
 fn name_from_url(url: &str) -> String {
     url.split(['?', '#'])
@@ -2989,6 +2988,14 @@ async fn run_video(
         Err(crate::video::VideoError::Missing(_)) => return Err(None),
         Err(error) => return Err(Some(Failure::from_tool(error))),
     };
+    // One address must not quietly become ninety downloads, nor one row that
+    // stands for them all.
+    if crate::video::is_only_a_list(&config.url) {
+        return Err(Some(Failure::from_tool(
+            "A list of videos, not one. Paste its address in the box and press Get playlist to \
+             choose from it.",
+        )));
+    }
 
     let (quality, sorted) = {
         let settings = inner.settings.lock().await;
@@ -3036,6 +3043,7 @@ async fn run_video(
     let _relay = connect_video(&mut wanted, config).await;
 
     let name_inner = Arc::clone(inner);
+    let name_dir = wanted.output_dir.clone();
     let progress_inner = Arc::clone(inner);
     let fetched = crate::video::fetch_with(
         &program,
@@ -3060,6 +3068,7 @@ async fn run_video(
                 && let Some(record) = jobs.get_mut(&id)
             {
                 record.status.filename = name.to_owned();
+                record.video_at = Some(name_dir.join(name));
             }
         },
     )
@@ -3165,8 +3174,10 @@ async fn run_stream(
     .await
     .map_err(Failure::from_transport)?;
 
-    if let Some(note) = &report.note {
-        eprintln!("note: {note}");
+    if let Some(note) = report.note
+        && let Some(record) = inner.jobs.lock().await.get_mut(&id)
+    {
+        record.status.note = Some(note);
     }
     went_to(inner, id, &report.path, report.bytes).await;
     Ok(Some(report.bytes))
@@ -3284,7 +3295,8 @@ async fn pump_inner(inner: Arc<Inner>) {
 }
 
 /// Spawns the download task for a job that has just been given a slot.
-async fn start(inner: &Arc<Inner>, id: JobId, config: DownloadConfig) {
+async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
+    config.refuse_pages = pages_are_videos(&config.url);
     let task = {
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
@@ -3333,6 +3345,15 @@ async fn start(inner: &Arc<Inner>, id: JobId, config: DownloadConfig) {
                     set_stage(&inner, id, Stage::Supervised).await;
                     match run_video(&inner, id, &config).await {
                         Ok(total) => Ok(total),
+                        // Nothing on it that it knows. A page then, and to
+                        // be kept as one if the server lets it.
+                        Err(Some(theirs))
+                            if config.refuse_pages && theirs.detail.contains("Unsupported URL") =>
+                        {
+                            config.refuse_pages = false;
+                            set_stage(&inner, id, Stage::of(&config.url)).await;
+                            run_file(&inner, id, &config).await.map_err(|_| theirs)
+                        }
                         // Its refusal when it had a go, ours when it was
                         // never there to have one.
                         Err(Some(theirs)) => Err(theirs),
@@ -3466,6 +3487,11 @@ async fn after_the_bytes(inner: &Arc<Inner>, id: JobId) -> Option<Failure> {
     }
     if let Some(unpacked) = &report.unpacked {
         tracing::debug!(?unpacked, path = %path.display(), "unpacked a finished archive");
+        if let Some(note) = unpacked.note()
+            && let Some(record) = inner.jobs.lock().await.get_mut(&id)
+        {
+            record.status.note = Some(note);
+        }
     }
     if let Some(ran) = &report.hook {
         tracing::debug!(?ran, path = %path.display(), "ran the post-download hook");
@@ -3732,6 +3758,9 @@ impl Engine {
             let mut jobs = self.inner.jobs.lock().await;
             for job in jobs.values_mut() {
                 if job.queue == Some(id) {
+                    if let Some(own) = &job.config.fetch.limiter {
+                        own.move_within(Arc::clone(&self.inner.limiter));
+                    }
                     job.queue = None;
                     job.status.queue = None;
                 }
@@ -3745,20 +3774,11 @@ impl Engine {
     /// Moves a download into a queue, or out of one.
     /// Caps one download's rate, now rather than when it next starts.
     async fn set_job_limit(&self, id: JobId, bytes_per_sec: u64) -> Response {
-        let live = self.inner.live_torrents.lock().await.contains_key(&id);
         let limiter = {
             let mut jobs = self.inner.jobs.lock().await;
             let Some(record) = jobs.get_mut(&id) else {
                 return Response::Rejected { reason: "there is no such download".into() };
             };
-            // The torrent engine takes a torrent's cap once, as it adds it.
-            // Refused rather than stored, because a number that changes
-            // nothing looks exactly like one that worked.
-            if live {
-                return Response::Rejected {
-                    reason: "a torrent's speed cap can only be set before it starts".into(),
-                };
-            }
             record.status.speed_limit = bytes_per_sec;
             record.config.fetch.limiter.clone()
         };
@@ -3969,10 +3989,16 @@ impl Engine {
             }
         }
 
+        let limit = queue_limiter(&self.inner, queue).await;
         let moved = {
             let mut jobs = self.inner.jobs.lock().await;
             match jobs.get_mut(&id) {
                 Some(job) => {
+                    // Its speed as well as its turn, now rather than at the
+                    // next restart.
+                    if let Some(own) = &job.config.fetch.limiter {
+                        own.move_within(limit);
+                    }
                     job.queue = queue;
                     job.status.queue = queue;
                     Some(job.status.position)
@@ -4102,15 +4128,14 @@ impl Engine {
         text: &str,
         queue: Option<i64>,
     ) -> Response {
-        let wanted = crate::list::read(name, text);
+        let (wanted, mut skipped) = crate::list::read(name, text);
         if wanted.is_empty() {
             return Response::Rejected {
-                reason: "there were no web addresses in that file".into(),
+                reason: "there was nothing in that file that could be downloaded".into(),
             };
         }
 
         let mut added = 0;
-        let mut skipped = 0;
         for item in wanted {
             let request = idm_ipc::DownloadRequest {
                 url: item.url,
@@ -4147,6 +4172,10 @@ impl Engine {
             ..Default::default()
         };
 
+        if crate::video::is_a_list(&url) {
+            return Self::list_videos(&url, &http.proxy).await;
+        }
+
         let depth = match follow {
             idm_ipc::GrabDepth::ThisPage => crate::grab::Depth::ThisPage,
             idm_ipc::GrabDepth::AndWhatItLinksTo => crate::grab::Depth::AndWhatItLinksTo,
@@ -4169,6 +4198,45 @@ impl Engine {
                     .collect(),
                 pages: grab.pages.len(),
                 note: grab.note,
+                videos: false,
+            },
+            Err(error) => Response::Rejected { reason: error.to_string() },
+        }
+    }
+
+    /// The videos of a playlist, for the same picker as a page's links.
+    async fn list_videos(url: &str, proxy: &idm_net::client::ProxyMode) -> Response {
+        let tools = crate::sidecars::dir();
+        let program = match crate::video::find(&tools) {
+            Ok(program) => program,
+            Err(crate::video::VideoError::Missing(_)) => {
+                return Response::Rejected {
+                    reason: "To see the videos in a list, get yt-dlp in Settings, Video tools"
+                        .into(),
+                };
+            }
+            Err(error) => return Response::Rejected { reason: error.to_string() },
+        };
+        let proxy = match proxy {
+            idm_net::client::ProxyMode::Manual(address) => Some(address.as_str()),
+            _ => None,
+        };
+        let deno = crate::video::find_deno(&tools);
+        match crate::video::list_with(&program, url, deno.as_deref(), proxy).await {
+            Ok(videos) => Response::Grabbed {
+                note: (videos.len() >= crate::grab::MOST_LINKS)
+                    .then(|| format!("only the first {} are shown", crate::grab::MOST_LINKS)),
+                links: videos
+                    .into_iter()
+                    .map(|video| idm_ipc::GrabbedLinkView {
+                        category: Some("Video".into()),
+                        url: video.url,
+                        text: video.title,
+                        from: url.to_owned(),
+                    })
+                    .collect(),
+                pages: 1,
+                videos: true,
             },
             Err(error) => Response::Rejected { reason: error.to_string() },
         }
@@ -5035,6 +5103,7 @@ mod tests {
             picking: false,
             pick_by: None,
             torrent_files: None,
+            video_at: None,
         }
     }
 
@@ -5282,8 +5351,9 @@ mod tests {
             .await
             .insert(id, gone_quiet(file.to_str().unwrap(), std::time::Duration::ZERO));
         publish_files(&engine.inner, id, &listing, false).await;
-        let torrent =
-            Arc::new(session.start_listed(&listing, &folder, None, 0).await.expect("should start"));
+        let gate = Arc::new(Gate::new(Arc::clone(&engine.inner.limiter)));
+        let started = session.start_listed(&listing, &folder, None, gate).await;
+        let torrent = Arc::new(started.expect("should start"));
         for _ in 0..200 {
             if torrent.progress().phase != idm_torrent::Phase::Preparing {
                 break;
@@ -5378,13 +5448,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_torrent_already_running_refuses_a_speed_cap_rather_than_ignoring_it() {
+    async fn a_torrent_already_running_takes_a_speed_cap() {
         let (dir, engine) = engine();
         let (id, _) = a_running_torrent(&engine, dir.path()).await;
         let reply =
             engine.handle(&desktop(), Request::SetJobLimit { id, bytes_per_sec: 1 << 20 }).await;
-        assert!(matches!(reply, Response::Rejected { .. }), "{reply:?}");
-        assert_eq!(engine.inner.jobs.lock().await.get(&id).unwrap().status.speed_limit, 0);
+        assert!(matches!(reply, Response::Status { .. }), "{reply:?}");
+        assert_eq!(engine.inner.jobs.lock().await.get(&id).unwrap().status.speed_limit, 1 << 20);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6874,7 +6944,16 @@ mod tests {
         };
         assert_eq!(engine.waiting().await, 1);
 
+        let own = || async {
+            let jobs = engine.inner.jobs.lock().await;
+            jobs.get(&id).unwrap().config.fetch.limiter.clone().expect("a limiter")
+        };
+        engine
+            .handle(&desktop(), Request::SetQueueLimit { id: overnight, bytes_per_sec: 1 << 20 })
+            .await;
+        assert_eq!(own().await.tightest(), 1 << 20);
         engine.handle(&desktop(), Request::AssignQueue { id, queue: None }).await;
+        assert_eq!(own().await.tightest(), 0, "and its speed goes with it");
         assert_eq!(engine.waiting().await, 0, "out of the queue, the global limit governs it");
     }
 
@@ -7627,34 +7706,6 @@ mod tests {
         assert!(!maybe_arm(&engine.inner).await.unwrap().1, "and this one did not");
     }
 
-    #[test]
-    fn torrents_and_the_rest_divide_one_limit() {
-        assert_eq!(split_limit(1000, 0, 0), (1000, 1000), "whoever starts first may have it all");
-        assert_eq!(split_limit(1000, 1000, 1000), (500, 500), "both wanting it get half each");
-        assert_eq!(split_limit(1000, 1000, 100), (900, 500), "what one leaves, the other has");
-        assert_eq!(split_limit(0, 5000, 5000), (0, 0), "no limit is no limit");
-    }
-
-    #[tokio::test]
-    async fn a_new_limit_reaches_torrents_already_running() {
-        let (dir, engine) = engine();
-        let session = Arc::new(
-            idm_torrent::Torrents::offline(dir.path(), dir.path().to_path_buf()).await.unwrap(),
-        );
-        *engine.inner.torrents.lock().await = Some(Arc::clone(&session));
-        assert_eq!(session.download_limit(), 0);
-
-        let settings = Settings { speed_limit_bytes_per_sec: 1_000_000, ..Settings::default() };
-        engine.set_settings(settings).await;
-        assert_eq!(session.download_limit(), 1_000_000, "it used to wait for a restart");
-
-        // Something else using the whole of it leaves them half.
-        share_the_limit(&engine.inner, 1_000_000).await;
-        assert_eq!(session.download_limit(), 500_000);
-        engine.set_settings(Settings::default()).await;
-        assert_eq!(session.download_limit(), 0, "and lifted, it is lifted for them");
-    }
-
     #[tokio::test]
     async fn a_download_somebody_paused_is_still_paused_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -8067,7 +8118,7 @@ milk
         assert!(items >= 1, "{text}");
         assert!(text.contains("https://mirror.invalid/film.mp4"), "{text}");
 
-        let read = crate::list::read("downloads.txt", &text);
+        let (read, _) = crate::list::read("downloads.txt", &text);
         let film = read
             .iter()
             .find(|item| item.url == "https://example.invalid/film.mp4")

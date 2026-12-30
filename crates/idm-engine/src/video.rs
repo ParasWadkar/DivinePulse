@@ -198,7 +198,9 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
         // An extension yt-dlp chooses, because the container depends on
         // which streams it ends up merging and a name ending `.mp4` on a
         // `.webm` would be a lie this program tells about its own output.
-        Some(name) => format!("{}.%(ext)s", strip_extension(name)),
+        // A percent sign in a title is a percent sign, and to yt-dlp the
+        // start of a field.
+        Some(name) => format!("{}.%(ext)s", strip_extension(name).replace('%', "%%")),
         None => "%(title)s.%(ext)s".to_owned(),
     };
 
@@ -308,6 +310,134 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
     args.push("--".to_owned());
     args.push(wanted.url.clone());
     args
+}
+
+/// One video of a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub url: String,
+    pub title: String,
+}
+
+/// How many of a list's videos are asked for. As many as the picker shows.
+const MOST_LISTED: usize = crate::grab::MOST_LINKS;
+
+/// How long a site has to say what is in a list.
+const LONGEST_LISTING: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// The marker on a line naming one video of a list.
+const ITEM: &str = "idmitem ";
+
+/// Whether an address is a list of videos, or a video opened from one.
+///
+/// By site, because nothing else about an address says so, and asking
+/// yt-dlp costs seconds that every other page would wait for nothing.
+pub fn is_a_list(url: &str) -> bool {
+    let Ok(url) = idm_net::Url::parse(url) else { return false };
+    let host = url.host_str().unwrap_or_default().trim_start_matches("www.").to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    match host.as_str() {
+        "youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be" => {
+            url.query_pairs().any(|(key, value)| key == "list" && !value.is_empty())
+                || ["/@", "/channel/", "/c/", "/user/"].iter().any(|start| path.starts_with(start))
+        }
+        "vimeo.com" => ["/showcase/", "/album/", "/channels/"].iter().any(|p| path.starts_with(p)),
+        "dailymotion.com" => path.starts_with("/playlist/"),
+        "soundcloud.com" => path.contains("/sets/"),
+        host => host.ends_with(".bandcamp.com") && path.starts_with("/album/"),
+    }
+}
+
+/// Whether an address is only a list, with no one video it could mean.
+pub fn is_only_a_list(url: &str) -> bool {
+    let one = idm_net::Url::parse(url).is_ok_and(|url| {
+        url.query_pairs().any(|(key, _)| key == "v")
+            || (url.host_str() == Some("youtu.be") && url.path().len() > 1)
+    });
+    is_a_list(url) && !one
+}
+
+fn read_item(line: &str) -> Option<Listed> {
+    let (url, title) = line.trim().strip_prefix(ITEM)?.split_once('\t')?;
+    let wanted = url.starts_with("http://") || url.starts_with("https://");
+    // What a site says of one that is private or gone. It cannot be fetched,
+    // and it has no name to be ticked by.
+    let there = !matches!(title, "[Private video]" | "[Deleted video]");
+    (wanted && there).then(|| Listed {
+        url: url.to_owned(),
+        title: if title == UNKNOWN { String::new() } else { title.to_owned() },
+    })
+}
+
+/// The videos of a list, without fetching any of them.
+pub async fn list_with(
+    program: &Path,
+    url: &str,
+    deno: Option<&Path>,
+    proxy: Option<&str>,
+) -> Result<Vec<Listed>, VideoError> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(["--encoding", "utf-8", "--no-colors", "--flat-playlist", "--yes-playlist"])
+        .args(["--playlist-end", &MOST_LISTED.to_string()])
+        .args(["--print", &format!("{ITEM}%(webpage_url,url)s\t%(title)s")])
+        .args(["--js-runtimes", "node"]);
+    if let Some(deno) = deno {
+        command.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
+    }
+    if let Some(proxy) = proxy {
+        command.args(["--proxy", proxy]);
+    }
+    command.args(["--", url]).stdin(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+
+    let output =
+        tokio::time::timeout(LONGEST_LISTING, command.output()).await.map_err(|_| {
+            VideoError::Failed("the site took too long to say what is in that list".into())
+        })??;
+    let found: Vec<Listed> =
+        String::from_utf8_lossy(&output.stdout).lines().filter_map(read_item).collect();
+    if found.is_empty() {
+        let said: Vec<String> =
+            String::from_utf8_lossy(&output.stderr).lines().map(str::to_owned).collect();
+        return Err(refusal(&said, || "there are no videos in that list".into()));
+    }
+    Ok(found)
+}
+
+/// Removes what an abandoned fetch of `video` left in its folder.
+///
+/// The parts yt-dlp was writing, by the names it gives them: the video's own
+/// with `.part` or `.ytdl` after it, and each track's with `.f` and the
+/// format before the extension. Never the finished video.
+pub fn clear_leftovers(video: &Path) {
+    let (Some(dir), Some(stem)) =
+        (video.parent(), video.file_stem().and_then(|stem| stem.to_str()))
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(|name| is_left_over(name, stem)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn is_left_over(name: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix(stem).and_then(|rest| rest.strip_prefix('.')) else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let first = parts.next().unwrap_or_default();
+    let last = rest.rsplit('.').next().unwrap_or_default();
+    let unfinished = last == "part" || last == "ytdl" || last.starts_with("part-Frag");
+    let track = first.len() > 1
+        && first.starts_with('f')
+        && first[1..].starts_with(|c: char| c.is_ascii_digit())
+        && parts.next().is_some();
+    (unfinished && rest.contains('.')) || track
 }
 
 fn strip_extension(name: &str) -> &str {
@@ -458,6 +588,16 @@ fn refusal(said: &[String], otherwise: impl FnOnce() -> String) -> VideoError {
             "The site suspects a robot: leave it for an hour, then try again. ({why})"
         ));
     }
+    // What it says when a site has changed under it, which is what a newer
+    // one is for.
+    if ["Unable to extract", "please report this issue", "nsig extraction", "Failed to parse JSON"]
+        .iter()
+        .any(|sign| why.contains(sign))
+    {
+        return VideoError::Outdated(format!(
+            "yt-dlp could not read this page. A newer one may: Settings, Video tools. ({why})"
+        ));
+    }
     VideoError::Failed(why)
 }
 
@@ -539,6 +679,57 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["--proxy", "socks5h://127.0.0.1:1"]));
         assert!(args.windows(2).any(|pair| pair == ["--limit-rate", "500000"]));
         assert_eq!(args.last().map(String::as_str), Some("https://x.invalid/v"));
+    }
+
+    #[test]
+    fn a_list_is_told_from_a_video_and_from_everything_else() {
+        for (url, list, only) in [
+            ("https://www.youtube.com/playlist?list=PL1", true, true),
+            ("https://www.youtube.com/watch?v=a&list=PL1", true, false),
+            ("https://youtu.be/abc?list=PL1", true, false),
+            ("https://www.youtube.com/@somebody/videos", true, true),
+            ("https://www.youtube.com/watch?v=a", false, false),
+            ("https://soundcloud.com/a/sets/b", true, true),
+            ("https://example.com/list?list=1", false, false),
+            ("not an address", false, false),
+        ] {
+            assert_eq!((is_a_list(url), is_only_a_list(url)), (list, only), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_line_about_a_video_is_read_and_one_that_is_gone_is_left_out() {
+        let read = read_item("idmitem https://x.invalid/v?a=1\tOne: 100%").unwrap();
+        assert_eq!(
+            (read.url.as_str(), read.title.as_str()),
+            ("https://x.invalid/v?a=1", "One: 100%")
+        );
+        assert_eq!(read_item("idmitem https://x.invalid/v\tNA").unwrap().title, "");
+        assert_eq!(read_item("idmitem https://x.invalid/v\t[Private video]"), None);
+        assert_eq!(read_item("idmitem NA\tOne"), None);
+    }
+
+    #[test]
+    fn a_percent_sign_in_a_name_stays_one() {
+        let wanted = Wanted { filename: Some("100% real.mp4".into()), ..plain() };
+        assert!(arguments(&wanted).iter().any(|arg| arg == "100%% real.%(ext)s"));
+    }
+
+    #[test]
+    fn only_the_unfinished_parts_of_that_video_are_left_overs() {
+        for name in [
+            "A talk.mp4.part",
+            "A talk.f137.mp4.part",
+            "A talk.f251-drc.webm",
+            "A talk.f137.mp4.ytdl",
+            "A talk.f137.mp4.part-Frag12",
+        ] {
+            assert!(is_left_over(name, "A talk"), "{name}");
+        }
+        for name in ["A talk.mp4", "A talk.final.mp4", "A talk 2.mp4.part", "A talk.part", "A talk"]
+        {
+            assert!(!is_left_over(name, "A talk"), "{name}");
+        }
     }
 
     #[test]

@@ -120,7 +120,7 @@ async fn links(
     follow: GrabDepth,
 ) -> (Vec<idm_ipc::GrabbedLinkView>, usize, Option<String>) {
     match engine.handle(&desktop(), Request::GrabLinks { url, follow }).await {
-        Response::Grabbed { links, pages, note } => (links, pages, note),
+        Response::Grabbed { links, pages, note, .. } => (links, pages, note),
         other => panic!("expected a list of links, got {other:?}"),
     }
 }

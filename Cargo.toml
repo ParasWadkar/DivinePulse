@@ -12,9 +12,10 @@ members = [
     "crates/idm-torrent",
     "app/src-tauri",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
-version = "0.7.5"
+version = "0.7.6"
 edition = "2024"
 # Let-chains, which this code uses throughout, stabilised in 1.88. The
 # declared 1.85 was never true: the workspace would not build on it.
@@ -58,3 +59,7 @@ inherits = "release"
 debug = true
 strip = false
 panic = "unwind"
+
+# librqbit with a few changes of ours: see vendor/librqbit/CHANGES.md.
+[patch.crates-io]
+librqbit = { path = "vendor/librqbit" }

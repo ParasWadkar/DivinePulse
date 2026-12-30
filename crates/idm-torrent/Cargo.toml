@@ -34,6 +34,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "ti
 tracing.workspace = true
 
 [dev-dependencies]
+# The limit torrents are held to by the app, for a test of being held to it.
+idm-net = { path = "../idm-net" }
 tempfile.workspace = true
 
 [lints.rust]

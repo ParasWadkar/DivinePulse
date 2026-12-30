@@ -627,9 +627,6 @@ function ordered(jobs) {
  */
 const cards = new Map();
 
-/** Whether a download is a torrent, before and after its metadata arrives. */
-const torrentish = (job) => Boolean(job.torrent) || isTorrent(job.url);
-
 /**
  * Everything that decides which controls a row has.
  *
@@ -816,18 +813,10 @@ function fillCard(card, job) {
     foot.append(pick);
   }
 
-  // The torrent engine takes a torrent's cap as it adds the torrent and
-  // never again, so for one of those this is offered only until then. A
-  // control that was refused every time would be worse than none.
-  const torrent = torrentish(job);
-  const settable =
-    !torrent || choosing || (job.state === "queued" && !job.torrent?.file_count);
-  if (!seeding && settable) {
+  if (!seeding) {
     const pick = limitPicker(
       job,
-      torrent
-        ? "Hold this torrent to a speed. It has to be set before the torrent starts, and restarting the app lifts it."
-        : "Hold this one download to a speed. The app-wide limit still applies.",
+      "Hold this one download to a speed. The app-wide limit still applies.",
     );
     pick.dataset.key = "limit";
     foot.append(pick);
@@ -972,6 +961,8 @@ function fillCard(card, job) {
     controls.append(toggle);
   }
 
+  // Before its metadata arrives as well as after.
+  const torrent = Boolean(job.torrent) || isTorrent(job.url);
   const cancel = iconButton("close", "Cancel", { quiet: true });
   cancel.dataset.key = "cancel";
   // It cannot be undone, and the tooltip saying so is invisible until a
@@ -1004,13 +995,14 @@ function fillCard(card, job) {
   return (job) => {
     // An unknown total means the server never told us; a moving
     // indeterminate bar is honest where a percentage would be invented. But
-    // nothing is moving once it has failed, so nor is the bar.
+    // nothing is moving once it has failed or been paused, so nor is the bar.
     const known = typeof job.total === "number" && job.total > 0;
     const fraction = known ? Math.min(job.downloaded / job.total, 1) : 0;
     size.textContent = known
       ? `${bytes(job.downloaded)} / ${bytes(job.total)}`
       : bytes(job.downloaded);
-    bar.className = known || failed ? "bar" : "bar indeterminate";
+    const still = failed || job.state === "paused" || job.state === "cancelled";
+    bar.className = known || still ? "bar" : "bar indeterminate";
     filled.style.width = `${(fraction * 100).toFixed(1)}%`;
     pct.textContent = known ? `${Math.floor(fraction * 100)}%` : "";
 
@@ -1118,6 +1110,12 @@ function doneRow(job) {
     );
 
   row.append(tick, name, meta, check, open);
+  if (job.note) {
+    const note = document.createElement("span");
+    note.className = "note";
+    note.textContent = job.note;
+    row.append(note);
+  }
   return row;
 }
 
@@ -1190,7 +1188,7 @@ function renderLanded(jobs) {
     .sort((a, b) => landedAt.get(b.id) - landedAt.get(a.id))
     .slice(0, RECENT_DONE);
 
-  const signature = JSON.stringify(recent.map((job) => [job.id, job.filename, job.downloaded]));
+  const signature = JSON.stringify(recent.map((job) => [job.id, job.filename, job.downloaded, job.note]));
   if (signature === doneSignature) return;
   doneSignature = signature;
 
@@ -3274,10 +3272,21 @@ function looksLikeAWebAddress(url) {
   }
 }
 
+/** Whether an address is a YouTube playlist, and not a video opened from one. */
+function isOnlyAPlaylist(url) {
+  try {
+    const { hostname, pathname, searchParams } = new URL(url);
+    return /(^|\.)youtube\.com$/.test(hostname) && pathname === "/playlist" && searchParams.has("list");
+  } catch {
+    return false;
+  }
+}
+
 function showPeekButton() {
   const url = $("url").value.trim();
   $("peek").hidden = !looksLikeAnArchive(url);
   $("grab").hidden = !looksLikeAWebAddress(url);
+  $("grab").querySelector("span").textContent = /[?&]list=/.test(url) ? "Get playlist" : "Get links";
 }
 
 // ----------------------------------------------------- lists in and out
@@ -3355,12 +3364,13 @@ async function runGrab(url, follow, button) {
     grabbed.links = result.links ?? [];
     grabbed.pages = result.pages ?? 0;
     grabbed.note = result.note ?? null;
+    grabbed.videos = result.videos === true;
     // Only the ones still present stay ticked.
     const present = new Set(grabbed.links.map((link) => link.url));
     grabbed.chosen = new Set([...grabbed.chosen].filter((url) => present.has(url)));
     // A deeper grab reads nothing new when the page linked to no pages, and
     // offering it again would just read them again.
-    $("links-deeper").hidden = follow !== "this_page";
+    $("links-deeper").hidden = follow !== "this_page" || grabbed.videos;
     openLinks();
   } catch (error) {
     toast(String(error), true);
@@ -3426,8 +3436,14 @@ function openLinks() {
     add.disabled = true;
     try {
       const queue = $("queue-pick").value;
+      // A video from a list starts out under its title. A page's link is
+      // named by its address, as ever: its words are "click here".
+      const titles = new Map(grabbed.links.map((link) => [link.url, link.text]));
       const queued = await invoke("add_links", {
         urls,
+        names: grabbed.videos
+          ? urls.map((url) => (titles.get(url) ? `${titles.get(url).replace(/[\\/]/g, "-")}.mp4` : null))
+          : null,
         queue: queue === "" ? null : Number(queue),
       });
       finish();
@@ -3504,10 +3520,12 @@ function renderLinks() {
   }
 
   const pages = grabbed.pages === 1 ? "page" : "pages";
-  const counted = `${grabbed.links.length} link${grabbed.links.length === 1 ? "" : "s"}`;
+  const thing = grabbed.videos ? "video" : "link";
+  const counted = `${grabbed.links.length} ${thing}${grabbed.links.length === 1 ? "" : "s"}`;
+  const where = grabbed.videos ? "in this list" : `on ${grabbed.pages} ${pages}`;
   $("links-message").textContent = grabbed.note
-    ? `${counted} on ${grabbed.pages} ${pages} — ${grabbed.note}.`
-    : `${counted} on ${grabbed.pages} ${pages}.`;
+    ? `${counted} ${where} — ${grabbed.note}.`
+    : `${counted} ${where}.`;
 
   // Ticked when everything shown is ticked, and only then.
   $("links-every").checked =
@@ -3989,6 +4007,12 @@ $("add").addEventListener("submit", async (event) => {
   // Without the quotes Explorer's "Copy as path" puts round a file's name.
   const url = field.value.trim().replace(/^"(.*)"$/, "$1");
   if (!url) return;
+  // A list of videos with no one video in it to download: choosing from it
+  // is the only thing the address can mean.
+  if (isOnlyAPlaylist(url)) {
+    $("grab").click();
+    return;
+  }
   const box = $("mirrors");
   const mirrors = box.value
     .split("\n")
@@ -5271,6 +5295,8 @@ function sidecarRow(tool) {
   line.append(dot, name, status, spacer);
 
   const busy = fetching.has(tool.name);
+  // The one that goes out of date by itself, as sites change under it.
+  const isYtDlp = tool.name === "yt-dlp";
   const button = document.createElement("button");
   // An outdated copy is not used at all, so replacing it is the thing to do
   // and not an afterthought.
@@ -5281,11 +5307,15 @@ function sidecarRow(tool) {
     : tool.outdated
       ? `Update (${bytes(tool.bytes)})`
       : tool.present
-        ? "Fetch again"
+        ? isYtDlp
+          ? "Check for a newer one"
+          : "Fetch again"
         : `Get it (${bytes(tool.bytes)})`;
   // The size is in the label rather than a tooltip, because it is the whole
   // of what somebody is agreeing to and a tooltip is not an agreement.
-  button.title = tool.present
+  button.title = isYtDlp
+    ? "Get the newest yt-dlp from its publisher, checked against the publisher's signature"
+    : tool.present
     ? `Download ${tool.name} ${tool.version} again and replace what is here`
     : `Download ${bytes(tool.bytes)} from the publisher, checked against the build DivinePulse pins`;
   button.onclick = () => getSidecar(tool);
@@ -5306,9 +5336,13 @@ function sidecarRow(tool) {
 async function getSidecar(tool) {
   if (fetching.has(tool.name)) return;
 
+  const newest = tool.name === "yt-dlp";
   const sure = await confirmDialog(
-    `Download ${tool.name} ${tool.version} — ${bytes(tool.bytes)} — and install it for DivinePulse to use? ` +
-      `It is fetched from its publisher and refused unless it matches the build this app pins.`,
+    newest
+      ? `Get the newest yt-dlp, about ${bytes(tool.bytes)}, for DivinePulse to use? ` +
+          "It is fetched from its publisher and refused unless it carries the publisher's signature."
+      : `Download ${tool.name} ${tool.version} — ${bytes(tool.bytes)} — and install it for DivinePulse to use? ` +
+          "It is fetched from its publisher and refused unless it matches the build this app pins.",
     { confirm: "Download it" },
   );
   if (!sure) return;
@@ -5319,7 +5353,12 @@ async function getSidecar(tool) {
     // The reply is the fresh list: a fetch changes exactly one line of it,
     // and asking again separately would show a list from another instant.
     sidecarRows = await invoke("fetch_sidecar", { name: tool.name });
-    toast(`${tool.name} is installed`);
+    const now = sidecarRows.find((row) => row.name === tool.name);
+    toast(
+      newest && tool.present && now?.detail === tool.detail
+        ? "You already have the newest yt-dlp"
+        : `${tool.name} is installed`,
+    );
   } catch (error) {
     toast(String(error), true);
   } finally {

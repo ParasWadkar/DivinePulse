@@ -18,11 +18,14 @@
 //!    cannot produce a working executable nobody pinned.
 //! 4. Only then is it moved into place.
 //!
-//! Three things this deliberately does not do. It is never automatic: a
+//! yt-dlp is the one that moves faster than this app does, so for that one
+//! the newest release is asked for first. What stands in for the pin is its
+//! publisher's signature: see [`idm_media::signed`].
+//!
+//! Two things this deliberately does not do. It is never automatic: a
 //! hundred megabytes is the user's bandwidth and the user's disk, and the
 //! sidecar module's own rules say a missing tool is reported rather than
-//! fixed behind somebody's back. It does not update anything — a newer
-//! build is an edit to the manifest, which is a change somebody reviews.
+//! fixed behind somebody's back.
 //! And it refuses browser clients, because "download and install an
 //! executable" is not something a web page gets to ask for.
 
@@ -161,7 +164,7 @@ pub fn views() -> Vec<SidecarView> {
                     // By what it says it is, not by its hash, for the reason
                     // above. Only a copy of ours: somebody's own is used as
                     // it stands, whatever its age.
-                    let outdated = ours && !version.starts_with(&spec.version);
+                    let outdated = ours && is_older(&version, &spec.version);
                     (
                         true,
                         outdated,
@@ -191,6 +194,88 @@ pub fn views() -> Vec<SidecarView> {
             }
         })
         .collect()
+}
+
+/// Whether one version comes before another, number by number.
+///
+/// A copy that is newer than the pin is not one that needs updating to it.
+fn is_older(version: &str, than: &str) -> bool {
+    let numbers = |text: &str| -> Vec<u64> {
+        text.split('-')
+            .next()
+            .unwrap_or_default()
+            .split('.')
+            .map_while(|part| part.parse().ok())
+            .collect()
+    };
+    numbers(version) < numbers(than)
+}
+
+/// Where yt-dlp's newest release is. The address for "the latest", and not
+/// GitHub's API, which allows an address sixty questions an hour and counts
+/// everybody behind one router as the same person.
+const NEWEST_YT_DLP: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+
+/// No build of it has come near this.
+const LARGEST_YT_DLP: u64 = 100 << 20;
+
+/// Installs yt-dlp's newest release, if its publisher signed it.
+///
+/// `Ok(None)` when there is nothing to do but the pinned one: the newest is
+/// the pinned one, or could not be asked about.
+async fn newest_yt_dlp(scratch: &Path, destination: &Path) -> Result<Option<String>, String> {
+    use idm_media::signed;
+
+    let (list, signature) = (scratch.join(signed::LIST), scratch.join(signed::SIGNATURE));
+    let asked = async {
+        download(&format!("{NEWEST_YT_DLP}/SHA2-256SUMS"), &list, Size::AtMost(1 << 20)).await?;
+        download(&format!("{NEWEST_YT_DLP}/SHA2-256SUMS.sig"), &signature, Size::AtMost(1 << 20))
+            .await
+    };
+    if let Err(why) = asked.await {
+        tracing::info!(%why, "could not ask which yt-dlp is newest");
+        return Ok(None);
+    }
+    let Some(expected) = signed::checksum_in(scratch, "yt-dlp.exe") else {
+        return Err("What came back as the newest yt-dlp is not signed by its publisher, so \
+                    nothing was installed."
+            .into());
+    };
+    if sidecar::pinned_hash("yt-dlp.exe").is_some_and(|pinned| pinned == expected) {
+        return Ok(None);
+    }
+
+    let installed = destination.join("yt-dlp.exe");
+    if sidecar::verify_checksum(&installed, &expected).is_ok() {
+        return Ok(Some("the newest yt-dlp is already here".into()));
+    }
+    let arrived = scratch.join("yt-dlp.exe");
+    download(&format!("{NEWEST_YT_DLP}/yt-dlp.exe"), &arrived, Size::AtMost(LARGEST_YT_DLP))
+        .await?;
+    sidecar::verify_checksum(&arrived, &expected).map_err(|_| {
+        "What arrived is not the yt-dlp its publisher signed. Nothing was installed.".to_owned()
+    })?;
+
+    // The program first. Interrupted between the two, it is refused and
+    // offered again, and is never something unsigned that runs.
+    put_in_place(&arrived, &installed)?;
+    put_in_place(&list, &destination.join(signed::LIST))?;
+    put_in_place(&signature, &destination.join(signed::SIGNATURE))?;
+    Ok(Some(format!("the newest yt-dlp is installed in {}", destination.display())))
+}
+
+/// Moves a checked file to where it is run from.
+///
+/// One that is running cannot be deleted and can be renamed, so that a video
+/// on its way does not stop an update.
+fn put_in_place(from: &Path, to: &Path) -> Result<(), String> {
+    let aside = to.with_extension("old");
+    let _ = std::fs::remove_file(&aside);
+    if std::fs::remove_file(to).is_err() && to.exists() {
+        let _ = std::fs::rename(to, &aside);
+    }
+    std::fs::rename(from, to)
+        .map_err(|error| format!("could not put {} in place: {error}", to.display()))
 }
 
 /// Fetches the named sidecar and installs it, or says why it did not.
@@ -223,7 +308,13 @@ pub async fn fetch(name: &str) -> Result<String, String> {
     std::fs::create_dir_all(&scratch)
         .map_err(|error| format!("could not make a scratch folder: {error}"))?;
 
-    let outcome = fetch_into(spec, &scratch, &destination).await;
+    let newest =
+        if spec.name == "yt-dlp" { newest_yt_dlp(&scratch, &destination).await } else { Ok(None) };
+    let outcome = match newest {
+        Ok(Some(done)) => Ok(done),
+        Ok(None) => fetch_into(spec, &scratch, &destination).await,
+        Err(why) => Err(why),
+    };
     // Whatever happened: an unverified executable left lying about is the
     // thing this whole module exists to avoid.
     let _ = std::fs::remove_dir_all(&scratch);
@@ -232,7 +323,7 @@ pub async fn fetch(name: &str) -> Result<String, String> {
 
 async fn fetch_into(spec: &Spec, scratch: &Path, destination: &Path) -> Result<String, String> {
     let archive = scratch.join(format!("{}.download", spec.name));
-    download(&spec.url, &archive, spec.bytes).await?;
+    download(&spec.url, &archive, Size::Exactly(spec.bytes)).await?;
 
     // Before unpacking, not after. The reason to check at all is that these
     // bytes came off the internet, and an archive reader is the first thing
@@ -277,9 +368,7 @@ async fn fetch_into(spec: &Spec, scratch: &Path, destination: &Path) -> Result<S
         // Replaced rather than refused if something is already there: the
         // bytes have just been checked against the lock, so what lands is
         // what this app would accept either way.
-        let _ = std::fs::remove_file(&final_path);
-        std::fs::rename(&taken, &final_path)
-            .map_err(|error| format!("could not put {leaf} in place: {error}"))?;
+        put_in_place(&taken, &final_path)?;
         installed.push(leaf.to_owned());
     }
 
@@ -292,13 +381,22 @@ async fn fetch_into(spec: &Spec, scratch: &Path, destination: &Path) -> Result<S
     ))
 }
 
+/// How much is expected of a fetch.
+#[derive(Debug, Clone, Copy)]
+enum Size {
+    Exactly(u64),
+    AtMost(u64),
+}
+
 /// Streams a URL to a file, refusing one that is not the size it should be.
 ///
 /// Written out as it arrives rather than collected first: a hundred
 /// megabytes in memory to then write it to disk anyway is a waste the
 /// fetch script already learned about the hard way.
-async fn download(url: &str, to: &Path, expected_bytes: u64) -> Result<(), String> {
+async fn download(url: &str, to: &Path, size: Size) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
+
+    let (Size::Exactly(most) | Size::AtMost(most)) = size;
 
     let client = reqwest::Client::builder()
         .user_agent(concat!("DivinePulse/", env!("CARGO_PKG_VERSION")))
@@ -319,10 +417,13 @@ async fn download(url: &str, to: &Path, expected_bytes: u64) -> Result<(), Strin
     // download. The hash is still the check that matters; this one only
     // saves the wait.
     if let Some(stated) = response.content_length()
-        && stated != expected_bytes
+        && match size {
+            Size::Exactly(expected) => stated != expected,
+            Size::AtMost(most) => stated > most,
+        }
     {
         return Err(format!(
-            "{url} offers {stated} bytes where this app pins {expected_bytes}, \
+            "{url} offers {stated} bytes where this app expects {most}, \
              so it is not the build that was checked"
         ));
     }
@@ -338,8 +439,8 @@ async fn download(url: &str, to: &Path, expected_bytes: u64) -> Result<(), Strin
         response.chunk().await.map_err(|error| format!("the fetch stopped partway: {error}"))?
     {
         written += chunk.len() as u64;
-        if written > expected_bytes {
-            return Err(format!("{url} sent more than the {expected_bytes} bytes it stated"));
+        if written > most {
+            return Err(format!("{url} sent more than the {most} bytes expected of it"));
         }
         file.write_all(&chunk)
             .await
@@ -347,8 +448,10 @@ async fn download(url: &str, to: &Path, expected_bytes: u64) -> Result<(), Strin
     }
     file.flush().await.map_err(|error| format!("could not finish writing: {error}"))?;
 
-    if written != expected_bytes {
-        return Err(format!("the fetch ended after {written} of {expected_bytes} bytes"));
+    if let Size::Exactly(expected) = size
+        && written != expected
+    {
+        return Err(format!("the fetch ended after {written} of {expected} bytes"));
     }
     Ok(())
 }

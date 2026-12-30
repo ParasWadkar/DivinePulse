@@ -237,6 +237,10 @@ fn vet_selection(listing: &Listing, chosen: &[usize]) -> Result<Vec<usize>> {
     Ok(picked)
 }
 
+/// What a torrent waits for before it asks anybody for data: the app's own
+/// speed limit, whatever that is made of. See `vendor/librqbit/CHANGES.md`.
+pub use librqbit::limits::DownloadGate as Gate;
+
 /// How the session meets the rest of the internet.
 ///
 /// Gathered into one argument rather than five, because every one of these is
@@ -254,8 +258,6 @@ pub struct Connectivity {
     /// Trackers to add to every public torrent. Already vetted; see
     /// [`vet_trackers`].
     pub trackers: Vec<String>,
-    /// A ceiling on the download rate for everything in the session.
-    pub download_limit_bps: u64,
 }
 
 /// Checks tracker addresses before they reach a session.
@@ -319,10 +321,14 @@ impl Torrents {
     /// Deliberately not called until the first torrent is added: someone who
     /// never uses one should not have this app listening on a port, joining a
     /// DHT or announcing itself to anybody.
+    ///
+    /// `gate` is for the torrents it puts back by itself from the last run,
+    /// until each is asked for and given one of its own.
     pub async fn start(
         state_dir: &Path,
         download_dir: PathBuf,
         how: &Connectivity,
+        gate: Arc<dyn Gate>,
     ) -> Result<Self> {
         let options = |port: u16| SessionOptions {
             // librqbit's own resume data -- which pieces are verified, which
@@ -384,7 +390,7 @@ impl Torrents {
             fastresume: true,
             // Unlimited upward at the start, because starting is downloading.
             // `set_upload_limit` is what changes that once seeding begins.
-            ratelimits: limits(how.download_limit_bps, 0),
+            download_gate: Some(Arc::clone(&gate)),
             ..Default::default()
         };
 
@@ -631,12 +637,14 @@ impl Torrents {
     /// torrent: librqbit adds one only when it is left to pick the place
     /// itself. A caller with a torrent of several files wants to have named
     /// one -- see [`Listing::is_one_file`].
+    ///
+    /// Everything it fetches waits for `gate`, from the first block on.
     pub async fn start_listed(
         &self,
         listing: &Listing,
         output_dir: &Path,
         only_files: Option<&[usize]>,
-        limit_bps: u64,
+        gate: Arc<dyn Gate>,
     ) -> Result<Torrent> {
         let chosen = only_files.map(|chosen| vet_selection(listing, chosen)).transpose()?;
         self.add_bytes(
@@ -644,7 +652,7 @@ impl Torrents {
             output_dir,
             Some(listing.peers.clone()),
             chosen,
-            limit_bps,
+            Some(gate),
         )
         .await
     }
@@ -657,7 +665,7 @@ impl Torrents {
     /// where the same list is only a suggestion.
     pub async fn add(&self, source: &Source, output_dir: &Path) -> Result<Torrent> {
         let add = self.describe(source)?;
-        self.add_bytes(add, output_dir, None, None, 0).await
+        self.add_bytes(add, output_dir, None, None, None).await
     }
 
     async fn add_bytes(
@@ -666,13 +674,9 @@ impl Torrents {
         output_dir: &Path,
         initial_peers: Option<Vec<std::net::SocketAddr>>,
         only_files: Option<Vec<usize>>,
-        limit_bps: u64,
+        gate: Option<Arc<dyn Gate>>,
     ) -> Result<Torrent> {
         let options = AddTorrentOptions {
-            // This torrent's own cap, inside the session's. librqbit applies
-            // both in turn, and takes this one only here: there is no way to
-            // change it on a torrent that already exists.
-            ratelimits: limits(limit_bps, 0),
             initial_peers,
             // Padding is deliberately not added back in. It holds no data of
             // anybody's -- it exists to line real files up with piece
@@ -699,13 +703,15 @@ impl Torrents {
 
         // Already held is the ordinary case after a restart: librqbit put
         // it back from its own records before anybody asked for it, and
-        // every option above was ignored.
-        let restored = matches!(response, AddTorrentResponse::AlreadyManaged(..));
+        // every option above was ignored. The gate is set on either.
         let handle = response
             .into_handle()
             .ok_or_else(|| TorrentError::Refused("the torrent was listed, not started".into()))?;
 
-        Ok(Torrent { session: Arc::clone(&self.session), handle, capped: !restored })
+        if let Some(gate) = gate {
+            handle.set_download_gate(gate);
+        }
+        Ok(Torrent { session: Arc::clone(&self.session), handle })
     }
 
     /// Stops the session, giving librqbit the chance to write its resume data.
@@ -714,17 +720,6 @@ impl Torrents {
     /// torrent, because `fastresume` has nothing to read.
     pub async fn stop(&self) {
         self.session.stop().await;
-    }
-
-    /// Caps what every torrent here fetches between them, in bytes a second.
-    /// Zero lifts the cap. Takes hold at once, on torrents already running.
-    pub fn set_download_limit(&self, bytes_per_sec: u64) {
-        self.session.ratelimits.set_download_bps(limits(bytes_per_sec, 0).download_bps);
-    }
-
-    /// The cap on fetching now in force; zero for none.
-    pub fn download_limit(&self) -> u64 {
-        self.session.ratelimits.get_download_bps().map_or(0, |bps| bps.get().into())
     }
 
     /// Caps what this hands out, in bytes a second. Zero lifts the cap.
@@ -736,9 +731,7 @@ impl Torrents {
     ///
     /// Retuned live, so nothing is torn down to change it.
     pub fn set_upload_limit(&self, bytes_per_sec: u64) {
-        self.session
-            .ratelimits
-            .set_upload_bps(NonZeroU32::new(bytes_per_sec.try_into().unwrap_or(u32::MAX)));
+        self.session.ratelimits.set_upload_bps(upload_limit(bytes_per_sec));
     }
 }
 
@@ -767,36 +760,23 @@ async fn open(
     session.map_err(|error| TorrentError::Session(error.to_string()))
 }
 
-/// Maps the app's speed limits onto librqbit's.
+/// The most this hands out, as librqbit wants it: zero is no limit.
 ///
-/// Zero means no limit on either side, which is what `NonZeroU32::new(0)`
-/// happens to give and what librqbit reads `None` as.
-///
-/// The upload side stays unlimited while anything is still *downloading*,
-/// and the caller is the one who knows that. BitTorrent's choking algorithm
-/// is reciprocal: throttling what this hands out throttles what the swarm
-/// hands back, so an upload limit applied mid-download would quietly make
-/// the download slow. Once a torrent is only seeding there is nothing left
-/// to slow down, and a limit is simply somebody's connection back.
-///
-/// Never less down than one block, the least a torrent can ask for: librqbit
-/// allows a second's worth at a time, and a request for more than that is an
-/// error to it and not a wait.
-fn limits(download_bps: u64, upload_bps: u64) -> librqbit::limits::LimitsConfig {
-    const BLOCK: u64 = 16 * 1024;
-    let download_bps = if download_bps == 0 { 0 } else { download_bps.max(BLOCK) };
-    librqbit::limits::LimitsConfig {
-        download_bps: NonZeroU32::new(download_bps.try_into().unwrap_or(u32::MAX)),
-        upload_bps: NonZeroU32::new(upload_bps.try_into().unwrap_or(u32::MAX)),
-    }
+/// It is left at none while anything is still *downloading*, and the caller
+/// is the one who knows that. BitTorrent's choking algorithm is reciprocal:
+/// throttling what this hands out throttles what the swarm hands back, so an
+/// upload limit applied mid-download would quietly make the download slow.
+/// Once a torrent is only seeding there is nothing left to slow down, and a
+/// limit is simply somebody's connection back.
+fn upload_limit(bytes_per_sec: u64) -> Option<NonZeroU32> {
+    // Past what it can hold it saturates, rather than wrapping to something tiny.
+    NonZeroU32::new(bytes_per_sec.try_into().unwrap_or(u32::MAX))
 }
 
 /// One running torrent.
 pub struct Torrent {
     session: Arc<Session>,
     handle: Arc<ManagedTorrent>,
-    /// Whether the speed cap it was started with took.
-    capped: bool,
 }
 
 impl Torrent {
@@ -821,15 +801,6 @@ impl Torrent {
             eta: self.handle.live().and_then(|live| live.down_speed_estimator().time_remaining()),
             ..translate(self.handle.stats())
         }
-    }
-
-    /// Whether the speed cap passed when it was started is in force.
-    ///
-    /// Not when librqbit had the torrent already, which is every torrent
-    /// carried over a restart: it does not write caps down, and takes one
-    /// only as a torrent is added.
-    pub fn takes_its_own_cap(&self) -> bool {
-        self.capped
     }
 
     /// Changes which files are wanted, while it runs.
@@ -1042,7 +1013,29 @@ fn swarm_split(peers: u32, seeders: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use idm_net::limiter::{Purse, RateLimiter};
     use librqbit::TorrentStats;
+
+    struct Limit(Purse);
+
+    impl Limit {
+        fn new(limiter: Arc<RateLimiter>) -> Arc<Self> {
+            Arc::new(Self(Purse::new(limiter)))
+        }
+    }
+
+    impl Gate for Limit {
+        fn pass(
+            &self,
+            bytes: NonZeroU32,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(self.0.take(bytes.get() as usize))
+        }
+    }
+
+    fn no_limit() -> Arc<dyn Gate> {
+        Limit::new(Arc::default())
+    }
 
     fn stats(state: TorrentStatsState, finished: bool) -> TorrentStats {
         TorrentStats {
@@ -1241,16 +1234,116 @@ mod tests {
         assert_eq!(running.uploaded, 64);
     }
 
-    #[test]
-    fn no_speed_limit_means_no_limit_rather_than_a_limit_of_zero() {
-        // `NonZeroU32::new(0)` is `None`, which is librqbit's "unlimited" --
-        // the right answer, but by coincidence, so it is worth pinning.
-        assert_eq!(limits(0, 0).download_bps, None);
-        assert_eq!(limits(1 << 20, 0).download_bps, NonZeroU32::new(1 << 20));
-        assert_eq!(limits(1000, 0).download_bps, NonZeroU32::new(1 << 14), "a block still fits");
-        // The app's limit is a u64 and librqbit's is a u32: a limit larger
-        // than 4 GB/s saturates rather than wrapping to something tiny.
-        assert_eq!(limits(u64::MAX, 0).download_bps, NonZeroU32::new(u32::MAX));
+    /// A file in a folder of its own, and the torrent of it.
+    async fn something_to_share(dir: &Path, size: usize) -> (PathBuf, Vec<u8>, Vec<u8>) {
+        let shared = dir.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let body: Vec<u8> =
+            (0..size as u32).map(|n| (n.wrapping_mul(2654435761) >> 24) as u8).collect();
+        std::fs::write(shared.join("film.bin"), &body).unwrap();
+        let made = librqbit::create_torrent(
+            &shared.join("film.bin"),
+            librqbit::CreateTorrentOptions { piece_length: Some(2 << 20), ..Default::default() },
+            &librqbit::spawn_utils::BlockingSpawner::new(2),
+        )
+        .await
+        .unwrap();
+        (shared, body, made.as_bytes().unwrap().to_vec())
+    }
+
+    /// Somebody who has all of it and gives it away at `speed`, on this
+    /// machine and nowhere else: no DHT, no trackers.
+    async fn sharer(
+        shared: &Path,
+        torrent: &[u8],
+        speed: Option<u32>,
+    ) -> (Arc<Session>, std::net::SocketAddr) {
+        let options = SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            persistence: None,
+            ratelimits: librqbit::limits::LimitsConfig {
+                upload_bps: speed.and_then(NonZeroU32::new),
+                download_bps: None,
+            },
+            listen: Some(librqbit::ListenerOptions {
+                mode: librqbit::ListenerMode::TcpOnly,
+                listen_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let session = Session::new_with_opts(shared.to_owned(), options).await.unwrap();
+        let has_it = AddTorrentOptions {
+            output_folder: Some(shared.display().to_string()),
+            overwrite: true,
+            ..Default::default()
+        };
+        let seed = session
+            .add_torrent(AddTorrent::from_bytes(torrent.to_vec()), Some(has_it))
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        seed.wait_until_completed().await.unwrap();
+        let port = session.listen_addr().unwrap().port();
+        (session, (std::net::Ipv4Addr::LOCALHOST, port).into())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_torrent_and_a_download_share_one_limit_evenly() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        use std::time::Duration;
+
+        const LIMIT: u64 = 4 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, _, torrent) = something_to_share(dir.path(), 40 << 20).await;
+        let (_sharer, door) = sharer(&shared, &torrent, None).await;
+
+        let everything = Arc::new(RateLimiter::new(LIMIT));
+        let read = Arc::new(AtomicU64::new(0));
+        // Over eight connections, as a download is.
+        let own = Arc::new(RateLimiter::within(0, Arc::clone(&everything)));
+        let mut download = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let mut reader = idm_net::limiter::Reader::new(Some(Arc::clone(&own)));
+            let read = Arc::clone(&read);
+            download.spawn(async move {
+                loop {
+                    reader.took(64 << 10).await;
+                    read.fetch_add(64 << 10, Relaxed);
+                }
+            });
+        }
+        let taker = Torrents::offline(dir.path(), dir.path().join("got")).await.unwrap();
+        let gate = Limit::new(Arc::new(RateLimiter::within(0, everything)));
+        let running = taker
+            .add_bytes(
+                AddTorrent::from_bytes(torrent),
+                &dir.path().join("got"),
+                Some(vec![door]),
+                None,
+                Some(gate),
+            )
+            .await
+            .unwrap();
+        let bytes =
+            || (running.peers().iter().map(|peer| peer.fetched).sum::<u64>(), read.load(Relaxed));
+        while bytes().0 == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (before, started) = (bytes(), std::time::Instant::now());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let (after, seconds) = (bytes(), started.elapsed().as_secs_f64());
+        download.abort_all();
+
+        let part = |now: u64, then: u64| (now - then) as f64 / seconds / LIMIT as f64;
+        let (torrent, download) = (part(after.0, before.0), part(after.1, before.1));
+        println!("of the limit: torrent {torrent:.3}, download {download:.3}");
+        assert!((0.85..1.08).contains(&(torrent + download)), "{torrent:.3} + {download:.3}");
+        assert!((0.35..0.65).contains(&torrent), "{torrent:.3}");
     }
 
     /// Two sessions on this machine and nobody else: no DHT, no trackers.
@@ -1260,56 +1353,18 @@ mod tests {
 
         const SIZE: usize = 24 << 20;
         let dir = tempfile::tempdir().unwrap();
-        let shared = dir.path().join("shared");
-        std::fs::create_dir(&shared).unwrap();
-        let body: Vec<u8> =
-            (0..SIZE as u32).map(|n| (n.wrapping_mul(2654435761) >> 24) as u8).collect();
-        std::fs::write(shared.join("film.bin"), &body).unwrap();
-
-        let options = SessionOptions {
-            dht: None,
-            disable_trackers: true,
-            disable_local_service_discovery: true,
-            persistence: None,
-            listen: Some(librqbit::ListenerOptions {
-                mode: librqbit::ListenerMode::TcpOnly,
-                listen_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let sharer = Session::new_with_opts(shared.clone(), options).await.unwrap();
-        let made = librqbit::create_torrent(
-            &shared.join("film.bin"),
-            Default::default(),
-            &librqbit::spawn_utils::BlockingSpawner::new(2),
-        )
-        .await
-        .unwrap();
-        let torrent = made.as_bytes().unwrap();
-        let has_it = AddTorrentOptions {
-            output_folder: Some(shared.display().to_string()),
-            overwrite: true,
-            ..Default::default()
-        };
-        let seed = sharer
-            .add_torrent(AddTorrent::from_bytes(torrent.clone()), Some(has_it))
-            .await
-            .unwrap()
-            .into_handle()
-            .unwrap();
-        seed.wait_until_completed().await.unwrap();
-        let door = (std::net::Ipv4Addr::LOCALHOST, sharer.listen_addr().unwrap().port()).into();
+        let (shared, body, torrent) = something_to_share(dir.path(), SIZE).await;
+        let (_sharer, door) = sharer(&shared, &torrent, None).await;
 
         let taker = Torrents::offline(dir.path(), dir.path().join("got")).await.unwrap();
-        taker.set_download_limit(1 << 20);
+        let limit = Arc::new(RateLimiter::new(1 << 20));
         let running = taker
             .add_bytes(
                 AddTorrent::from_bytes(torrent),
                 &dir.path().join("got"),
                 Some(vec![door]),
                 None,
-                0,
+                Some(Limit::new(Arc::clone(&limit))),
             )
             .await
             .unwrap();
@@ -1320,7 +1375,7 @@ mod tests {
         let held = running.progress().downloaded;
         assert!(held < 8 << 20, "{held} bytes in three seconds at a megabyte a second");
 
-        taker.set_download_limit(0);
+        limit.set_rate(0);
         tokio::time::timeout(Duration::from_secs(10), running.wait_until_done())
             .await
             .expect("sixteen megabytes would take sixteen seconds under the old limit")
@@ -1328,16 +1383,47 @@ mod tests {
         assert_eq!(std::fs::read(dir.path().join("got").join("film.bin")).unwrap(), body);
     }
 
-    #[test]
-    fn a_download_limit_never_throttles_the_upload_side() {
-        // Replaces a test that pinned "upload is never limited at all".
-        // What actually has to hold is narrower and still load-bearing:
-        // limiting the download must not limit the upload, because
-        // BitTorrent's choking is reciprocal and throttling what goes out
-        // would throttle what comes back.
-        for limit in [0, 1 << 10, u64::MAX] {
-            assert_eq!(limits(limit, 0).upload_bps, None, "a download limit of {limit} reached up");
+    /// How much is fetched twice when one peer is quick and the others are not,
+    /// which is an ordinary swarm. Printed as well as checked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_peers_cost_little_beside_a_quick_one() {
+        const SIZE: usize = 64 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, body, torrent) = something_to_share(dir.path(), SIZE).await;
+        let (mut sharers, mut doors) = (Vec::new(), Vec::new());
+        for speed in [12 << 20, 300 << 10, 300 << 10, 300 << 10, 300 << 10, 300 << 10] {
+            let (sharer, door) = sharer(&shared, &torrent, Some(speed)).await;
+            sharers.push(sharer);
+            doors.push(door);
         }
+
+        let taker = Torrents::offline(dir.path(), dir.path().join("got")).await.unwrap();
+        let started = std::time::Instant::now();
+        let running = taker
+            .add_bytes(
+                AddTorrent::from_bytes(torrent),
+                &dir.path().join("got"),
+                Some(doors),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        // Looked at all along: a peer with nothing left to give hangs up, and
+        // what it sent goes from the list with it.
+        let mut from = std::collections::HashMap::new();
+        while running.progress().phase != Phase::Finished {
+            for peer in running.peers() {
+                from.insert(peer.address, peer.fetched);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let took = started.elapsed().as_secs_f64();
+        let fetched: u64 = from.values().sum();
+        let extra = (fetched as f64 / SIZE as f64 - 1.0) * 100.0;
+        println!("{took:.2} s, {extra:.1}% fetched twice");
+        assert!(extra < 10.0, "{extra:.1}% fetched twice; it was 12 before, and 3 after");
+        assert_eq!(std::fs::read(dir.path().join("got").join("film.bin")).unwrap(), body);
     }
 
     #[test]
@@ -1362,10 +1448,10 @@ mod tests {
     }
 
     #[test]
-    fn the_seed_limit_saturates_like_the_download_limit() {
-        assert_eq!(limits(0, 0).upload_bps, None);
-        assert_eq!(limits(0, 1 << 20).upload_bps, NonZeroU32::new(1 << 20));
-        assert_eq!(limits(0, u64::MAX).upload_bps, NonZeroU32::new(u32::MAX));
+    fn the_seed_limit_saturates_rather_than_wrapping() {
+        assert_eq!(upload_limit(0), None);
+        assert_eq!(upload_limit(1 << 20), NonZeroU32::new(1 << 20));
+        assert_eq!(upload_limit(u64::MAX), NonZeroU32::new(u32::MAX));
     }
 
     /// A `.torrent` for a folder that already holds its content, which is
@@ -1630,7 +1716,7 @@ mod tests {
         let (a, b) = (at("a.mkv"), at("b.mkv"));
 
         let output = dir.path().join("Two.Files");
-        let torrent = session.start_listed(&listing, &output, None, 0).await.unwrap();
+        let torrent = session.start_listed(&listing, &output, None, no_limit()).await.unwrap();
         let before = settled(&torrent).await;
         assert_eq!(before.file_progress.len(), listing.files.len(), "one figure per file");
         assert!(before.file_progress[a] > before.file_progress[b], "{:?}", before.file_progress);
@@ -1659,13 +1745,11 @@ mod tests {
         let listing = session.inspect(&source).await.unwrap();
         let output = dir.path().join("Two.Files");
 
-        let first = session.start_listed(&listing, &output, None, 0).await.unwrap();
-        assert!(first.takes_its_own_cap(), "a torrent just added takes its cap");
+        let first = session.start_listed(&listing, &output, None, no_limit()).await.unwrap();
         settled(&first).await;
         first.pause().await.unwrap();
 
-        let again = session.start_listed(&listing, &output, None, 1_000).await.unwrap();
-        assert!(!again.takes_its_own_cap(), "one already held cannot be given a cap");
+        let again = session.start_listed(&listing, &output, None, no_limit()).await.unwrap();
         assert_eq!(again.progress().phase, Phase::Paused);
         again.resume().await.unwrap();
         assert_eq!(again.progress().phase, Phase::Running);

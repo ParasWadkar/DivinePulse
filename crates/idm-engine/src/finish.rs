@@ -89,7 +89,7 @@ pub async fn run(
 
     // Before the hook, so a hook that wants to look at what was in the
     // archive finds it there.
-    if settings.extract_zips && unpack::looks_like_a_zip(file) {
+    if settings.extract_zips && unpack::can_be_unpacked(file) {
         report.unpacked = Some(unpack::unpack(file).await);
     }
 

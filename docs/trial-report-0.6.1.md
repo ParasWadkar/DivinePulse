@@ -4,7 +4,8 @@ Tested 25 December 2026 on the installed, published 0.6.1, with an empty data
 folder so nobody's real downloads were involved.
 
 **Items 1 to 3 have been fixed since**, in 0.6.2.
-Each says what changed. Items 4 to 15 stand, except where noted.
+Each says what changed. **Items 4 to 15 have been fixed too**: 6 and 8 in 0.7.5,
+the rest in 0.7.6. They are left here as they were written.
 
 ## Broken: fixed first
 
@@ -68,6 +69,8 @@ as incomplete. That is fixed as well.
    not written, but the count only goes to a debug log. The README says it is
    reported.
 
+Fixed: 4 and 5 for every kind of download; 7 shows on the finished download.
+
 ## Works, but awkward
 
 8. **Paused downloads start again when the app reopens**, with "Pick up
@@ -89,6 +92,10 @@ as incomplete. That is fixed as well.
 14. **A stream that can't be joined leaves a `.hls.parts` folder behind.**
 15. **An unticked torrent file can still appear, incomplete.** Torrent pieces
     span neighbouring files, so this is normal, but nothing explains it.
+
+Fixed: 9 holds from the first second; 10 hands pages to yt-dlp when it is
+there; 11 starts again by itself, over one connection; 12, 13 and 14 are gone;
+15 is explained where the files are chosen.
 
 ## Worked
 

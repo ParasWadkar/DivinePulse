@@ -76,7 +76,11 @@ impl Watcher {
             job.filename.clone()
         }));
         notices.extend(about(&finished, "Download finished", "downloads finished", |job| {
-            job.filename.clone()
+            // An archive that was not unpacked, a video in two pieces.
+            match &job.note {
+                Some(note) => format!("{}\n{note}", job.filename),
+                None => job.filename.clone(),
+            }
         }));
         notices.extend(about(&stopped, "Download stopped", "downloads stopped", |job| {
             let why = job.error.as_deref().unwrap_or("stopped unexpectedly");

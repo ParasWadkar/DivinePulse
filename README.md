@@ -99,6 +99,10 @@ an extension you have not approved.
   up to your router, and nothing here can ask it. When somebody does get
   through, it says so. Seeding is there too, and is off until you switch it
   on.
+- **Holding downloads to a speed.** There is one limit for everything in
+  Settings, one for each queue, and one for each download on its row. Torrents
+  answer to all three like anything else, and each can be changed while they
+  run. Whatever is downloading at the time shares a limit evenly.
 - **How it looks.** Settings → **Appearance** has a light and a dark theme,
   five accent colours, tighter spacing, speeds in megabits or megabytes, and
   a switch for the animations. The window opens where you last left it.
@@ -132,9 +136,12 @@ an extension you have not approved.
   needs **deno** from the same place as well. Nothing installs them for you:
   without them you are told what is missing and where to get it, because a
   download manager that quietly installs a program in order to perform a
-  download is not a fair trade. When an update of DivinePulse moves to a newer
-  yt-dlp, Settings offers **Update** beside it, and it is not used until then.
-  One address gives one video, not a whole playlist.
+  download is not a fair trade. YouTube changes often and yt-dlp follows it,
+  so **Check for a newer one** beside it in Settings fetches the latest at any
+  time. It is used only if its publisher's signature is good.
+- **A whole playlist.** Paste its address, press **Get playlist** and tick
+  which of its videos you want. For a video opened from a playlist,
+  **Download** gives that one and **Get playlist** the rest.
 - **A video in front of you.** Open the extension's popup on a page with a
   video and press **Grab**, or switch on **Show a download button on videos on
   this site** to have a button on the video itself. Where the video has an
@@ -181,10 +188,6 @@ Being straight about this so nothing surprises you:
   download is before you agree to it; a copy already on your PATH is used
   instead. Single-track video, and every ordinary file download, work without
   it either way.
-- **Hold a torrent to its queue's speed limit, or change its own while it is
-  running.** Torrents follow the limit in Settings and the schedule at once,
-  and share that limit with everything else. A cap on one torrent can only be
-  set before it starts, and does not outlast the app being closed.
 - **Removing a file a virus scanner objected to.** DivinePulse hands each
   finished download to Windows Defender and never lets it delete or
   quarantine anything: a detection fails the download, says what was found,
@@ -234,16 +237,17 @@ Being straight about this so nothing surprises you:
   since the same address fetched plainly is a different file -- usually a
   login page saved under the right name. A name in a list is reduced to
   its last part, so a list cannot choose where a download lands.
-- **Unpacking anything but a `.zip`.** Switch it on in Settings and a
-  finished `.zip` is unpacked into a folder of the same name beside it --
-  numbered if one is already there, since two archives of the same name are
-  not the same archive. `.rar` and `.7z` are not unpacked. The archive is
-  kept. An entry whose name points outside that folder, or names a Windows
-  device, or is a symbolic link, is skipped rather than written, and the
-  count of skipped entries is reported; an archive that claims to expand to
-  more than a few gigabytes is refused before anything is written at all.
-  Off by default, because writing files you did not ask for into a folder
-  you did not name is hard to undo.
+- **Unpacking an archive that needs a password, or one split into parts.**
+  Otherwise, switch it on in Settings and a finished `.zip`, `.rar` or `.7z` is
+  unpacked into a folder of the same name beside it -- numbered if one is
+  already there, since two archives of the same name are not the same archive.
+  `.rar` and `.7z` are read by a part of Windows 11 (23H2 or later); on an older
+  Windows you are told they were not unpacked. The archive is kept. An entry
+  whose name points outside that folder, or names a Windows device, or is a
+  symbolic link, is skipped rather than written, and the download says how many
+  were; an archive that claims to expand to more than a few gigabytes is refused
+  before anything is written at all. Off by default, because writing files you
+  did not ask for into a folder you did not name is hard to undo.
 - **Running a command line when a download finishes.** DivinePulse runs a
   program, not a command. Settings takes the full path to a `.exe` and a list
   of arguments, one per line, and hands each line to the program as one

@@ -195,7 +195,12 @@ fn probe_in(tool: Tool, trusted: Option<&Path>, managed: Option<&Path>) -> Resul
         && let Some(name) = path.file_name().and_then(|name| name.to_str())
         && let Some(expected) = pinned_hash(name)
     {
-        verify_checksum(&path, expected)?;
+        // The pinned build, or a later one its publisher signed.
+        let newer = path.parent().and_then(|dir| crate::signed::checksum_in(dir, name));
+        let actual = sha256_hex(&std::fs::read(&path)?);
+        if newer.is_none_or(|newer| newer != actual) {
+            matches(&path, &actual, expected)?;
+        }
     }
 
     let output = quiet(&path)
@@ -249,8 +254,10 @@ fn quiet(program: &Path) -> Command {
 /// point is to notice if it was replaced in between, and a check that
 /// happened earlier cannot.
 pub fn verify_checksum(path: &Path, expected_hex: &str) -> Result<()> {
-    let bytes = std::fs::read(path)?;
-    let actual = sha256_hex(&bytes);
+    matches(path, &sha256_hex(&std::fs::read(path)?), expected_hex)
+}
+
+fn matches(path: &Path, actual: &str, expected_hex: &str) -> Result<()> {
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
         return Err(MediaError::Sidecar(format!(
             "{} does not match its pinned checksum (expected {expected_hex}, found {actual})",

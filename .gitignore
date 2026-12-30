@@ -4,6 +4,7 @@
 !/sidecars/.gitkeep
 !/sidecars/manifest.json
 !/sidecars/sidecars.lock
+!/sidecars/yt-dlp.key.der
 /app/ui/node_modules
 /app/ui/dist
 /app/src-tauri/gen

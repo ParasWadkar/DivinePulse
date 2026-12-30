@@ -1642,6 +1642,10 @@ pub enum Response {
         /// Why it stopped short, when it did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// These are the videos of a list, each with its title for a name,
+        /// and not the links on a page.
+        #[serde(default)]
+        videos: bool,
     },
     Archive {
         entries: Vec<ArchiveEntryView>,

@@ -134,10 +134,11 @@ async fn grab_links(
         _ => idm_ipc::GrabDepth::ThisPage,
     };
     match state.request(Request::GrabLinks { url, follow }).await {
-        Response::Grabbed { links, pages, note } => Ok(serde_json::json!({
+        Response::Grabbed { links, pages, note, videos } => Ok(serde_json::json!({
             "links": links,
             "pages": pages,
             "note": note,
+            "videos": videos,
         })),
         Response::Rejected { reason } => Err(reason),
         Response::Error { message } => Err(message),
@@ -295,6 +296,7 @@ async fn import_list(
 async fn add_links(
     state: State<'_, AppState>,
     urls: Vec<String>,
+    names: Option<Vec<Option<String>>>,
     queue: Option<i64>,
 ) -> Result<usize, String> {
     if urls.len() > idm_engine::grab::MOST_LINKS {
@@ -303,8 +305,10 @@ async fn add_links(
 
     let mut queued = 0;
     let mut failed: Option<String> = None;
+    let mut names = names.unwrap_or_default().into_iter();
     for url in urls {
-        match state.add_download(url, None, Vec::new(), queue, Default::default()).await {
+        let name = names.next().flatten();
+        match state.add_download(url, name, Vec::new(), queue, Default::default()).await {
             Ok(_) => queued += 1,
             Err(error) => failed = failed.or(Some(error)),
         }
@@ -1052,6 +1056,11 @@ fn quit(app: AppHandle) {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    // Before anything else, and above all before looking for a copy that is
+    // already running: that copy is what started this one.
+    if idm_engine::archive_reader::ran_as_reader() {
+        return;
+    }
     // Tauri runs its own tokio runtime, so there is no second one here. The
     // engine's download tasks and the IPC server both live on it.
     tauri::Builder::default()

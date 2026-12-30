@@ -40,7 +40,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -76,7 +76,7 @@ pub struct RateLimiter {
     /// Everything that has come through, limited or not.
     passed: AtomicU64,
     /// A wider limit this one sits inside, charged for the same bytes.
-    parent: Option<Arc<RateLimiter>>,
+    parent: RwLock<Option<Arc<RateLimiter>>>,
 }
 
 /// What one download owes. Both only ever grow, so a reader can wait for its
@@ -207,7 +207,7 @@ impl RateLimiter {
             waits: AtomicU64::new(0),
             holding: AtomicU32::new(0),
             passed: AtomicU64::new(0),
-            parent: None,
+            parent: RwLock::new(None),
         }
     }
 
@@ -218,7 +218,18 @@ impl RateLimiter {
     /// more than the shared ceiling allows. Zero means this one adds no
     /// limit of its own and only the wider one applies.
     pub fn within(bytes_per_sec: u64, parent: Arc<RateLimiter>) -> Self {
-        Self { parent: Some(parent), ..Self::new(bytes_per_sec) }
+        Self { parent: RwLock::new(Some(parent)), ..Self::new(bytes_per_sec) }
+    }
+
+    /// Puts this inside another limit than it was, for a download that changed
+    /// queue. Whatever is reading through it answers to the new one from its
+    /// next chunk on.
+    pub fn move_within(&self, parent: Arc<RateLimiter>) {
+        *self.parent.write().unwrap_or_else(|poison| poison.into_inner()) = Some(parent);
+    }
+
+    fn parent(&self) -> Option<Arc<RateLimiter>> {
+        self.parent.read().unwrap_or_else(|poison| poison.into_inner()).clone()
     }
 
     pub fn rate(&self) -> u64 {
@@ -228,7 +239,7 @@ impl RateLimiter {
     /// The lowest limit in force here or further out; zero for none. For a
     /// program that can only be told a number and not read through this.
     pub fn tightest(&self) -> u64 {
-        let wider = self.parent.as_ref().map_or(0, |parent| parent.tightest());
+        let wider = self.parent().map_or(0, |parent| parent.tightest());
         match (self.rate(), wider) {
             (0, rate) | (rate, 0) => rate,
             (own, wider) => own.min(wider),
@@ -240,7 +251,7 @@ impl RateLimiter {
     /// its own limit, and the measurement is equally not worth keeping.
     pub fn waits(&self) -> u64 {
         let mine = self.waits.load(Ordering::Relaxed);
-        mine + self.parent.as_ref().map_or(0, |parent| parent.waits())
+        mine + self.parent().map_or(0, |parent| parent.waits())
     }
 
     /// Whether something reading through this limiter is being held back now,
@@ -304,10 +315,10 @@ impl RateLimiter {
         // Then every wider limit this one sits inside. Charged even when
         // this limiter is unlimited, or a download with no limit of its own
         // would slip the shared ceiling entirely.
-        let mut inner = self;
-        while let Some(limit) = inner.parent.as_deref() {
-            limit.charge(inner.id, bytes, due).await;
-            inner = limit;
+        let (mut from, mut wider) = (self.id, self.parent());
+        while let Some(limit) = wider {
+            limit.charge(from, bytes, due).await;
+            (from, wider) = (limit.id, limit.parent());
         }
     }
 
@@ -384,15 +395,50 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let mut limit = self.limiter.as_deref();
-        let mut account = limit.map_or(0, |limit| limit.id);
+        let mut limit = self.limiter.take();
+        let mut account = limit.as_ref().map_or(0, |limit| limit.id);
         while let Some(this) = limit {
             if this.rate() > 0 {
                 this.accounts().give_back(account, self.ahead as f64);
             }
             account = this.id;
-            limit = this.parent.as_deref();
+            limit = this.parent();
         }
+    }
+}
+
+/// Many small takers going through a limiter as one: a torrent's peers.
+///
+/// Each asks for sixteen kilobytes at a time. Paid for one by one, there is a
+/// gap after every payment in which nothing is owed, and what is not owed
+/// goes to the downloads beside it, which left a torrent four tenths of a
+/// limit instead of half. So a larger amount is paid for and handed out.
+#[derive(Debug)]
+pub struct Purse {
+    limiter: Arc<RateLimiter>,
+    /// Paid for and not handed out. Waited for in turn, so no taker starves.
+    ahead: tokio::sync::Mutex<usize>,
+}
+
+impl Purse {
+    pub fn new(limiter: Arc<RateLimiter>) -> Self {
+        Self { limiter, ahead: tokio::sync::Mutex::new(0) }
+    }
+
+    /// Returns once `bytes` more may be fetched.
+    pub async fn take(&self, bytes: usize) {
+        if self.limiter.tightest() == 0 {
+            // Counted, and nothing to wait for.
+            return self.limiter.take(bytes).await;
+        }
+        let mut ahead = self.ahead.lock().await;
+        if *ahead < bytes {
+            let eighth = usize::try_from(self.limiter.tightest() / 8).unwrap_or(usize::MAX);
+            let amount = eighth.clamp(bytes, bytes.max(LARGEST_CHUNK));
+            self.limiter.take(amount).await;
+            *ahead += amount;
+        }
+        *ahead -= bytes;
     }
 }
 
@@ -457,6 +503,17 @@ mod tests {
         reader.abort();
         let _ = reader.await;
         assert!(!own.is_holding(), "a cancelled reader is not being held");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_that_changes_queue_answers_to_the_new_one() {
+        let slow = Arc::new(RateLimiter::new(1 << 20));
+        let quick = Arc::new(RateLimiter::new(4 << 20));
+        let own = RateLimiter::within(0, slow);
+        let before = time_to_pass(&own, 4 << 20, 16 << 10).await.as_secs_f64();
+        own.move_within(quick);
+        let after = time_to_pass(&own, 4 << 20, 16 << 10).await.as_secs_f64();
+        assert!(before > 3.5 && after < 1.1, "{before:.2} s, then {after:.2} s");
     }
 
     #[tokio::test(start_paused = true)]

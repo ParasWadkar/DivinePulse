@@ -11,3 +11,5 @@
 *.exe binary
 *.dll binary
 *.pdb binary
+*.der binary
+crates/idm-media/tests/signed/* binary

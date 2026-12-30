@@ -534,10 +534,10 @@
 
             <label
               class="row switch"
-              data-help="A finished .zip is unpacked into a folder of the same name beside it. The archive is kept. Entries with a name that points outside that folder are skipped rather than written."
+              data-help="A finished .zip, .rar or .7z is unpacked into a folder of the same name beside it. The archive is kept. Anything inside with a name that points outside that folder is left out, and the download says so."
             >
               <input type="checkbox" id="extract-zips" />
-              <span>Unpack a finished .zip into a folder beside it</span>
+              <span>Unpack a finished .zip, .rar or .7z into a folder beside it</span>
             </label>
 
             <!-- A program and a list of arguments, not a command line. See
@@ -1158,6 +1158,13 @@
           <small id="pick-total"></small>
         </div>
         <div id="pick-list" class="links-list"></div>
+        <!-- Said here because here is where it can be known in advance. It
+             looks like the choice being ignored otherwise. -->
+        <p class="hint">
+          A file you leave out may still appear, incomplete. Torrents come in
+          pieces, and one piece can hold the end of one file and the start of
+          the next.
+        </p>
         <p id="pick-left" class="note"></p>
         <div class="modal-actions">
           <button id="pick-cancel" class="ghost">Not now</button>

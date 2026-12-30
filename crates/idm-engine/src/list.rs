@@ -91,16 +91,21 @@ pub fn write(items: &[Wanted]) -> String {
 /// Dispatched on the name rather than sniffed, because the two text
 /// formats are read by the same function anyway and `.ef2` is the only one
 /// that needs telling apart.
-pub fn read(name: &str, text: &str) -> Vec<Wanted> {
+///
+/// With how many entries were left out: a line that is not an address, one
+/// that needs a form sent, one past [`MOST_ENTRIES`].
+pub fn read(name: &str, text: &str) -> (Vec<Wanted>, usize) {
     if name.to_ascii_lowercase().ends_with(".ef2") { read_ef2(text) } else { read_text(text) }
 }
 
 /// Reads a bare list of addresses, or an aria2 input file.
-pub fn read_text(text: &str) -> Vec<Wanted> {
+pub fn read_text(text: &str) -> (Vec<Wanted>, usize) {
     let mut items: Vec<Wanted> = Vec::new();
+    let mut left_out = 0;
 
     for line in text.lines().take(MOST_ENTRIES * 4) {
         if line.len() > LONGEST_LINE {
+            left_out += 1;
             continue;
         }
         let trimmed = line.trim();
@@ -117,12 +122,10 @@ pub fn read_text(text: &str) -> Vec<Wanted> {
         }
 
         let mut addresses = trimmed.split('\t').map(str::trim).filter(|part| is_address(part));
-        let Some(url) = addresses.next() else {
+        let Some(url) = addresses.next().filter(|_| items.len() < MOST_ENTRIES) else {
+            left_out += 1;
             continue;
         };
-        if items.len() >= MOST_ENTRIES {
-            break;
-        }
         items.push(Wanted {
             url: url.to_owned(),
             mirrors: addresses.map(str::to_owned).collect(),
@@ -130,7 +133,7 @@ pub fn read_text(text: &str) -> Vec<Wanted> {
         });
     }
 
-    items
+    (items, left_out)
 }
 
 /// One `key=value` from an aria2 input file, where it is one we honour.
@@ -155,8 +158,9 @@ fn apply_option(item: &mut Wanted, option: &str) {
 }
 
 /// Reads IDM's export format.
-pub fn read_ef2(text: &str) -> Vec<Wanted> {
+pub fn read_ef2(text: &str) -> (Vec<Wanted>, usize) {
     let mut items = Vec::new();
+    let mut left_out = 0;
     let mut current: Option<Wanted> = None;
     let mut posted = false;
 
@@ -174,12 +178,12 @@ pub fn read_ef2(text: &str) -> Vec<Wanted> {
         if trimmed == ">" {
             // See the module docs: a form submission fetched as a GET is a
             // different file, usually a login page under the right name.
-            if let Some(item) = current.take()
-                && !item.url.is_empty()
-                && !posted
-                && items.len() < MOST_ENTRIES
-            {
-                items.push(item);
+            if let Some(item) = current.take() {
+                if !item.url.is_empty() && !posted && items.len() < MOST_ENTRIES {
+                    items.push(item);
+                } else {
+                    left_out += 1;
+                }
             }
             continue;
         }
@@ -215,7 +219,7 @@ pub fn read_ef2(text: &str) -> Vec<Wanted> {
         }
     }
 
-    items
+    (items, left_out)
 }
 
 /// The leaf of a suggested name, or nothing.
@@ -248,6 +252,26 @@ fn is_address(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(name: &str, text: &str) -> Vec<Wanted> {
+        super::read(name, text).0
+    }
+    fn read_text(text: &str) -> Vec<Wanted> {
+        super::read_text(text).0
+    }
+    fn read_ef2(text: &str) -> Vec<Wanted> {
+        super::read_ef2(text).0
+    }
+
+    #[test]
+    fn what_was_left_out_is_counted() {
+        let text = "# a comment\nhttps://a.invalid/1\n  out=one\nnot an address\nfile:///c:/x\n";
+        let (items, left_out) = super::read_text(text);
+        assert_eq!((items.len(), left_out), (1, 2));
+        let form = "<\nhttps://a.invalid/1\npostdata: a=1\n>\n<\nhttps://a.invalid/2\n>\n";
+        let (items, left_out) = super::read("x.ef2", form);
+        assert_eq!((items.len(), left_out), (1, 1));
+    }
 
     fn one(url: &str) -> Wanted {
         Wanted { url: url.to_owned(), ..Wanted::default() }

@@ -1,0 +1,244 @@
+// Runs the window's own script over a download in every state, and fails if
+// drawing any of them throws.
+//
+// This exists because a variable was tidied away from `fillCard` while a line
+// further down still read it. A name that is not there is not a syntax error,
+// so window-script.mjs was content; the guards that lift single functions out
+// of app.js did not lift that one; and the window showed "engine unavailable"
+// and an empty list whatever was downloading.
+//
+// So this loads the real file, against a page that says yes to everything. It
+// proves nothing about how a row looks -- only that there is one.
+//
+//   node window-rows.mjs
+
+import { copyFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+let failures = 0;
+function check(label, ok, detail = "") {
+  console.log(`${ok ? "  ok  " : "  FAIL"}  ${label}${detail ? ` — ${detail}` : ""}`);
+  if (!ok) failures += 1;
+}
+
+/** An element that has whatever it is asked for. */
+function element(tag = "div") {
+  const own = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    dataset: {},
+    listeners: {},
+    value: "",
+    textContent: "",
+    className: "",
+    hidden: false,
+    checked: false,
+    disabled: false,
+    isConnected: true,
+    style: { setProperty() {}, removeProperty() {} },
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    parentElement: null,
+    append(...nodes) {
+      own.children.push(...nodes);
+    },
+    replaceChildren(...nodes) {
+      own.children = nodes;
+    },
+    insertBefore(node) {
+      own.children.push(node);
+    },
+    addEventListener(kind, listener) {
+      own.listeners[kind] = listener;
+    },
+    querySelector: () => element(),
+    querySelectorAll: () => [],
+    closest: () => element(),
+    contains: () => false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }),
+    getContext: () => element("context"),
+    cloneNode: () => element(tag),
+    animate: () => ({ finished: Promise.resolve(), cancel() {}, addEventListener() {} }),
+  };
+  return new Proxy(own, {
+    get(target, key) {
+      if (key in target || typeof key === "symbol") return target[key];
+      if (["childNodes", "options", "rows", "files"].includes(key)) return target.children;
+      if (key === "firstChild" || key === "firstElementChild") return target.children[0] ?? null;
+      if (key === "lastChild" || key === "lastElementChild") return target.children.at(-1) ?? null;
+      if (/Sibling$/.test(key)) return null;
+      if (/^(on|aria)/.test(key)) return null;
+      if (/(Width|Height|Top|Left|Index|Start|End)$|^(width|height)$/.test(key)) return 0;
+      return () => element();
+    },
+  });
+}
+
+const byId = new Map();
+const find = (id) => {
+  if (!byId.has(id)) byId.set(id, element());
+  return byId.get(id);
+};
+
+const job = (id, state, more = {}) => ({
+  id,
+  state,
+  url: `https://example.invalid/${id}.bin`,
+  filename: `${id}.bin`,
+  output_dir: "C:\\Downloads",
+  downloaded: 500,
+  total: 1000,
+  bytes_per_sec: 10,
+  connections: 4,
+  position: id,
+  speed_limit: 0,
+  ...more,
+});
+const torrent = (more = {}) => ({
+  uploaded: 1,
+  upload_bytes_per_sec: 1,
+  seeders: 3,
+  leechers: 2,
+  seeding: false,
+  choosing: false,
+  known: 9,
+  connecting: 1,
+  file_count: 2,
+  ...more,
+});
+const jobs = [
+  job(1, "running"),
+  job(2, "running", { total: undefined }),
+  job(3, "queued"),
+  job(4, "paused", { total: undefined, note: "Something to say." }),
+  job(5, "failed", { error: "It went away.", error_kind: "link.expired" }),
+  job(6, "failed", { error: "Who are you?", error_kind: "auth.required" }),
+  job(7, "reconnecting", { error: "No answer." }),
+  job(8, "running", { torrent: torrent({ eta_secs: 60 }) }),
+  job(9, "running", { torrent: torrent({ choosing: true, choose_within_secs: 60 }) }),
+  job(10, "completed", { torrent: torrent({ seeding: true, seed_stops_in_secs: 60 }) }),
+  job(11, "paused", { torrent: torrent(), speed_limit: 1 << 20, queue: 1 }),
+  job(12, "queued", { url: "magnet:?xt=urn:btih:0" }),
+];
+const landed = job(13, "completed", { note: "Unpacked, except for 1 of 3." });
+
+const SNAPSHOT = {
+  armed: null,
+  jobs: [...jobs, job(13, "running")],
+  paired: [],
+  pending: [],
+  queues: [{ id: 1, name: "overnight", max_concurrent: 1, enabled: true, speed_limit: 0 }],
+  settings: { download_dir: "C:\\Downloads", hidden_browsers: [], hook_arguments: [], torrent_trackers: [] },
+  store_error: null,
+  torrent_port: 51413,
+  torrent_reached: true,
+  update_available: null,
+};
+
+const heard = {};
+const store = new Map();
+const globals = {
+  document: Object.assign(element("document"), {
+    getElementById: find,
+    createElement: element,
+    createElementNS: (_, tag) => element(tag),
+    createTextNode: (text) => ({ textContent: text }),
+    createDocumentFragment: () => element("fragment"),
+    documentElement: element("html"),
+    body: element("body"),
+    activeElement: null,
+    // The parts of the window that draw themselves over time have no window
+    // here to draw in.
+    hidden: true,
+  }),
+  localStorage: {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => store.set(key, String(value)),
+    removeItem: (key) => store.delete(key),
+  },
+  matchMedia: () => ({ matches: true, addEventListener() {} }),
+  addEventListener() {},
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame() {},
+  // One look at the clock is enough, and an interval would keep this running.
+  setInterval: () => 0,
+  innerWidth: 1200,
+  innerHeight: 800,
+  __TAURI__: {
+    core: { invoke: async (command) => (command === "snapshot" ? SNAPSHOT : []) },
+    event: {
+      listen: async (name, listener) => {
+        heard[name] = listener;
+        return () => {};
+      },
+    },
+  },
+};
+for (const [name, value] of Object.entries(globals)) {
+  Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+}
+for (const name of ["ResizeObserver", "IntersectionObserver", "MutationObserver"]) {
+  globalThis[name] = class {
+    observe() {}
+    disconnect() {}
+    unobserve() {}
+  };
+}
+globalThis.window = globalThis;
+
+console.log("window-rows");
+
+// Anything a part of the page this does not imitate rejects with is not what
+// is being looked at; what the list says of itself is.
+process.on("unhandledRejection", () => {});
+
+const scratch = mkdtempSync(join(tmpdir(), "idm-window-rows-"));
+// The one the page loads before it, which leaves `window.appearance` behind.
+copyFileSync(join(REPO, "app", "ui", "look.js"), join(scratch, "look.mjs"));
+await import(pathToFileURL(join(scratch, "look.mjs")).href);
+
+const copy = join(scratch, "app.mjs");
+copyFileSync(join(REPO, "app", "ui", "app.js"), copy);
+try {
+  await import(pathToFileURL(copy).href);
+} catch (error) {
+  check("the script runs", false, error.stack.split("\n").slice(0, 2).join(" "));
+}
+
+const show = heard.snapshot;
+check("the window listens for the list", typeof show === "function");
+
+/** What every id in the page holds, joined up. */
+const words = (node, seen = new Set()) => {
+  if (!node || seen.has(node)) return "";
+  seen.add(node);
+  return [node.textContent, ...(node.children ?? []).map((child) => words(child, seen))].join(" ");
+};
+const drawn = () => [...byId.values()].map((node) => words(node)).join(" ");
+
+if (typeof show === "function") {
+  for (const one of jobs) {
+    const what = `${one.state}${one.torrent ? " torrent" : ""} (${one.filename})`;
+    try {
+      show({ payload: { ...SNAPSHOT, jobs: [one] } });
+      check(`draws ${what}`, drawn().includes(one.filename));
+    } catch (error) {
+      check(`draws ${what}`, false, error.stack.split("\n").slice(0, 2).join(" "));
+    }
+  }
+  try {
+    show({ payload: SNAPSHOT });
+    show({ payload: { ...SNAPSHOT, jobs: [landed] } });
+    check("draws one that has just finished, with its note", drawn().includes(landed.note));
+  } catch (error) {
+    check("draws one that has just finished, with its note", false, String(error));
+  }
+}
+
+console.log(failures ? `\n${failures} failed` : "\nall good");
+process.exit(failures ? 1 : 0);

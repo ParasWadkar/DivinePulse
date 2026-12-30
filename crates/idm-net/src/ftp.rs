@@ -35,6 +35,22 @@ pub enum FtpError {
     Refused(String),
 }
 
+impl FtpError {
+    /// As [`crate::download::DownloadError::kind`], for the same readers.
+    pub fn kind(&self) -> crate::download::ErrorKind {
+        use crate::download::ErrorKind;
+        match self {
+            // The library says both in words, and only the words differ.
+            Self::Protocol(said) if said.to_ascii_lowercase().contains("connect") => {
+                ErrorKind::Network
+            }
+            Self::Protocol(_) => ErrorKind::Server,
+            Self::Io(error) => ErrorKind::of_io(error),
+            Self::Refused(_) => ErrorKind::Unsupported,
+        }
+    }
+}
+
 type Result<T> = std::result::Result<T, FtpError>;
 
 #[derive(Debug, Clone)]

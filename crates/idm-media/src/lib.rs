@@ -16,6 +16,7 @@ pub mod crypto;
 pub mod dash;
 pub mod hls;
 pub mod sidecar;
+pub mod signed;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {

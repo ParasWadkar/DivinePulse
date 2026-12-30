@@ -57,6 +57,8 @@ windows = { version = "0.62", features = [
     # rather than by a setting. See src/pac.rs for why this rather than an
     # embedded JavaScript engine.
     "Win32_Networking_WinHttp",
+    # LoadLibraryExW, for the library Windows opens .rar and .7z with.
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     # GetLocalTime, for the bandwidth schedule: the machine's own idea of
     # what day and time it is, including when the clocks go forward.

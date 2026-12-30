@@ -2766,7 +2766,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "idm-app"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "digest 0.10.7",
  "idm-core",
@@ -2793,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "idm-cli"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "clap",
  "idm-core",
@@ -2812,7 +2812,7 @@ dependencies = [
 
 [[package]]
 name = "idm-core"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "bytes",
  "crc32c",
@@ -2826,7 +2826,7 @@ dependencies = [
 
 [[package]]
 name = "idm-engine"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "axum",
  "idm-core",
@@ -2850,7 +2850,7 @@ dependencies = [
 
 [[package]]
 name = "idm-host"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "idm-ipc",
  "serde",
@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "idm-ipc"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "rand 0.9.5",
  "serde",
@@ -2876,9 +2876,10 @@ dependencies = [
 
 [[package]]
 name = "idm-media"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "aes",
+ "aws-lc-rs",
  "cbc",
  "m3u8-rs",
  "quick-xml 0.41.0",
@@ -2890,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "idm-net"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "bytes",
  "httpdate",
@@ -2912,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "idm-store"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "idm-core",
  "rusqlite",
@@ -2923,9 +2924,10 @@ dependencies = [
 
 [[package]]
 name = "idm-torrent"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "bytes",
+ "idm-net",
  "librqbit",
  "tempfile",
  "thiserror 2.0.21",
@@ -3317,8 +3319,6 @@ dependencies = [
 [[package]]
 name = "librqbit"
 version = "9.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e35a06e481e854f69141928d067406397b3ad7a47bfdc095bc31325f44f5d13"
 dependencies = [
  "anyhow",
  "arc-swap",

@@ -34,6 +34,18 @@ pub enum StreamError {
     Refused(String),
 }
 
+impl StreamError {
+    /// As [`crate::download::DownloadError::kind`], for the same readers.
+    pub fn kind(&self) -> crate::download::ErrorKind {
+        use crate::download::ErrorKind;
+        match self {
+            Self::Media(_) | Self::Refused(_) => ErrorKind::Unsupported,
+            Self::Http(_) => ErrorKind::Network,
+            Self::Io(error) => ErrorKind::of_io(error),
+        }
+    }
+}
+
 type Result<T> = std::result::Result<T, StreamError>;
 
 #[derive(Debug, Clone)]
@@ -269,8 +281,9 @@ where
         .unwrap_or_else(|| stem_from(url));
 
     std::fs::create_dir_all(&options.output_dir)?;
-    let scratch = options.output_dir.join(format!(".{stem}.parts"));
-    std::fs::create_dir_all(&scratch)?;
+    let scratch = Scratch(options.output_dir.join(format!(".{stem}.parts")));
+    let scratch = scratch.0.as_path();
+    std::fs::create_dir_all(scratch)?;
 
     let client = manifest_client(options)?;
     let total = plan.segment_count();
@@ -280,7 +293,7 @@ where
     let video_parts = fetch_track(
         &client,
         &plan.video,
-        &scratch,
+        scratch,
         "v",
         options,
         &done,
@@ -291,29 +304,19 @@ where
     .await?;
     let audio_parts = match &plan.audio {
         Some(audio) => Some(
-            fetch_track(
-                &client,
-                audio,
-                &scratch,
-                "a",
-                options,
-                &done,
-                &bytes,
-                total,
-                &mut progress,
-            )
-            .await?,
+            fetch_track(&client, audio, scratch, "a", options, &done, &bytes, total, &mut progress)
+                .await?,
         ),
         None => None,
     };
 
     // Joining is concatenation, which needs nothing installed.
-    let video_file = assemble::part_name(&scratch, &stem, "video", plan.video.container);
+    let video_file = assemble::part_name(scratch, &stem, "video", plan.video.container);
     assemble::concatenate(&video_parts, &video_file)?;
 
     let audio_file = match (&plan.audio, &audio_parts) {
         (Some(audio), Some(parts)) => {
-            let path = assemble::part_name(&scratch, &stem, "audio", audio.container);
+            let path = assemble::part_name(scratch, &stem, "audio", audio.container);
             assemble::concatenate(parts, &path)?;
             Some(path)
         }
@@ -323,9 +326,45 @@ where
     let (path, muxed, note) = finish(&stem, options, &plan, &video_file, audio_file.as_deref())?;
 
     let written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let _ = std::fs::remove_dir_all(&scratch);
 
     Ok(StreamReport { path, bytes: written, segments: total, label: plan.label, muxed, note })
+}
+
+/// The folder a stream's pieces are kept in, gone when the download is.
+///
+/// However it ends: nothing in it is ever read by another attempt, and a
+/// download that failed or was cancelled used to leave it behind.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+            return;
+        }
+        // A piece was being written that moment. It is stopped by now, and
+        // lets go of its file a moment later.
+        let folder = std::mem::take(&mut self.0);
+        std::thread::spawn(move || {
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if std::fs::remove_dir_all(&folder).is_ok() || !folder.exists() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// Fetches that end with the download that wanted them.
+///
+/// A task that is only let go of carries on: a stream that was paused went
+/// on fetching every piece of itself, unseen.
+struct Crew(Vec<tokio::task::JoinHandle<Result<PathBuf>>>);
+
+impl Drop for Crew {
+    fn drop(&mut self) {
+        self.0.iter().for_each(tokio::task::JoinHandle::abort);
+    }
 }
 
 /// Whether these two directories are the same, or one is inside the other.
@@ -385,11 +424,19 @@ fn finish(
         None => sidecar::probe(Tool::Ffmpeg, None),
     };
 
-    match found {
-        Ok(ffmpeg) => {
-            ffmpeg.run(sidecar::mux_arguments(video, audio, &target))?;
-            Ok((target, true, None))
+    let joined = found.and_then(|ffmpeg| {
+        let done = ffmpeg.run(sidecar::mux_arguments(video, audio, &target));
+        if done.is_err() {
+            // Half a video under the name of a whole one.
+            let _ = std::fs::remove_file(&target);
         }
+        done
+    });
+
+    match joined {
+        Ok(()) => Ok((target, true, None)),
+        // Missing or beaten by what is in the stream, the pieces are all
+        // here and worth having.
         Err(why) => {
             let kept = free(&options.output_dir, stem, plan.video.container);
             std::fs::rename(video, &kept)?;
@@ -453,7 +500,7 @@ where
     };
 
     let limit = Arc::new(Semaphore::new(options.concurrency.max(1)));
-    let mut tasks = Vec::with_capacity(urls.len());
+    let mut tasks = Crew(Vec::with_capacity(urls.len()));
 
     for (index, url) in urls {
         // Numbered by position, not by the server's name for it: two
@@ -474,7 +521,7 @@ where
             _ => None,
         };
 
-        tasks.push(tokio::spawn(async move {
+        tasks.0.push(tokio::spawn(async move {
             let _permit = limit.acquire().await;
             let body = get_limited(&client, &url, referrer.as_deref(), cookies.as_deref(), limiter)
                 .await?;
@@ -491,8 +538,8 @@ where
         }));
     }
 
-    let mut parts = Vec::with_capacity(tasks.len());
-    for task in tasks {
+    let mut parts = Vec::with_capacity(tasks.0.len());
+    for task in &mut tasks.0 {
         parts.push(task.await.map_err(|error| StreamError::Http(error.to_string()))??);
         progress(StreamProgress {
             segments_done: done.load(Ordering::Relaxed) as usize,

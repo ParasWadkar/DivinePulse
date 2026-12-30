@@ -21,6 +21,7 @@
 //! It stops as soon as the metadata resolves and a peer connects. It does not
 //! download the files.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use idm_torrent::{Connectivity, Phase, Source, Torrents};
@@ -28,6 +29,18 @@ use idm_torrent::{Connectivity, Phase, Source, Torrents};
 /// What a real run uses, minus the tracker list, which is a user's choice
 /// rather than part of the wiring. Port zero so two copies of this test do
 /// not fight over 51413, and so a developer's own client can keep it.
+/// No limit of any kind.
+struct Free;
+
+impl idm_torrent::Gate for Free {
+    fn pass(
+        &self,
+        _: std::num::NonZeroU32,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
 fn like_the_app() -> Connectivity {
     Connectivity { port: 0, forward_port: true, utp: true, ..Default::default() }
 }
@@ -45,9 +58,10 @@ async fn a_magnet_resolves_its_own_name_and_size_from_the_swarm() {
     let source = Source::parse(&magnet).expect("that is not a torrent address");
 
     let dir = tempfile::tempdir().unwrap();
-    let session = Torrents::start(dir.path(), dir.path().join("files"), &like_the_app())
-        .await
-        .expect("the session should start");
+    let session =
+        Torrents::start(dir.path(), dir.path().join("files"), &like_the_app(), Arc::new(Free))
+            .await
+            .expect("the session should start");
 
     // The one thing a unit test cannot check, and the thing that was wrong
     // until 0.4.0: whether anybody can reach us. A session with no port is

@@ -45,6 +45,21 @@ pub enum SftpError {
     HostKey(String),
 }
 
+impl SftpError {
+    /// As [`crate::download::DownloadError::kind`], for the same readers.
+    pub fn kind(&self) -> crate::download::ErrorKind {
+        use crate::download::ErrorKind;
+        match self {
+            Self::Ssh(_) => ErrorKind::Network,
+            Self::Sftp(_) => ErrorKind::Server,
+            Self::Io(error) => ErrorKind::of_io(error),
+            Self::Refused(_) => ErrorKind::Unsupported,
+            // Somebody else may be answering for that server.
+            Self::HostKey(_) => ErrorKind::Integrity,
+        }
+    }
+}
+
 type Result<T> = std::result::Result<T, SftpError>;
 
 /// What to do about a host that is not in `known_hosts`.

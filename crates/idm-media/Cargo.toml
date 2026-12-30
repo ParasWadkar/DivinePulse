@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 aes = "0.9.2"
+# Checks the signature on yt-dlp's checksums. Already in the build: the torrent
+# engine hashes with it.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 cbc = { version = "0.2.1", features = ["alloc"] }
 m3u8-rs = "6.0.1"
 quick-xml = "0.41.0"

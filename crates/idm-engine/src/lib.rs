@@ -7,6 +7,7 @@
 //! engine could not live in one.
 
 pub mod archive;
+pub mod archive_reader;
 pub mod batch;
 pub mod browsers;
 pub mod category;
