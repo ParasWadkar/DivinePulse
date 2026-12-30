@@ -49,9 +49,14 @@ Write-Host "    $declared" -ForegroundColor DarkGray
 # times over. The encoded form because the path may contain a space, which is
 # what the ordinary RUSTFLAGS splits on. It replaces .cargo/config.toml's
 # flags rather than adding to them, so the cfg from there is repeated.
+#
+# crt-static puts Microsoft's C runtime inside the programs. Otherwise they need
+# VCRUNTIME140.dll, which most PCs have because something else brought it, and
+# on one that does not have it none of the three will start.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
 $env:CARGO_ENCODED_RUSTFLAGS = @(
     "--cfg", "reqwest_unstable",
+    "-C", "target-feature=+crt-static",
     "--remap-path-prefix", "$cargoHome=cargo",
     "--remap-path-prefix", "$PSScriptRoot=divinepulse"
 ) -join [char]0x1f
@@ -75,12 +80,15 @@ if ($LASTEXITCODE -ne 0) { throw "cargo tauri build failed" }
 
 # Checked rather than trusted: a dependency's C code has its own ways of
 # recording where it was compiled.
-Write-Host "==> Checking the programs for personal paths" -ForegroundColor Cyan
+Write-Host "==> Checking the programs for personal paths and missing pieces" -ForegroundColor Cyan
 $latin1 = [Text.Encoding]::GetEncoding(28591)
 $profiles = $env:USERPROFILE, $folders.GetFolder($env:USERPROFILE).ShortPath
 $profiles += $profiles | ForEach-Object { $_.Replace('\', '/') }
 foreach ($name in "divinepulse.exe", "idm.exe", "idm-host.exe") {
     $text = $latin1.GetString([IO.File]::ReadAllBytes((Resolve-Path "target/release/$name")))
+    if ($text -match "(?i)\b(VCRUNTIME|MSVCP)\d+(_\d+)?\.dll\0") {
+        throw "$name needs $($Matches[0].TrimEnd([char]0)), which not every PC has."
+    }
     # Without its zero bytes as well, which is how wide text reads as plain.
     $narrowed = $text.Replace("`0", "")
     foreach ($path in $profiles) {
