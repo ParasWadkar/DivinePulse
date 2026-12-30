@@ -21,8 +21,7 @@ four of the seven scenes, two of which it used to lose badly:
 It is about 2% behind on a limit shared by all connections, where a single plain
 connection wins. With no limits at all, on the same PC, that wins too.
 
-The fixes are in the source, **not in a released version yet**. 0.7.0 is the
-last release and has none of them.
+The fixes are in 0.7.1. Version 0.7.0 has none of them.
 
 ## Results
 
