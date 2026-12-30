@@ -26,6 +26,7 @@ async fn a_video_is_fetched_and_its_path_comes_back() {
         stub(),
         &Wanted::new("https://example.invalid/watch", dir.path()),
         |_| {},
+        |_| {},
     )
     .await
     .expect("the fetch should succeed");
@@ -45,9 +46,12 @@ async fn progress_arrives_while_it_runs() {
     // same as no progress bar.
     let dir = tempfile::tempdir().unwrap();
     let mut seen: Vec<Progress> = Vec::new();
-    video::fetch_with(stub(), &Wanted::new("https://example.invalid/watch", dir.path()), |p| {
-        seen.push(p)
-    })
+    video::fetch_with(
+        stub(),
+        &Wanted::new("https://example.invalid/watch", dir.path()),
+        |p| seen.push(p),
+        |_| {},
+    )
     .await
     .unwrap();
 
@@ -66,9 +70,12 @@ async fn a_stream_with_no_known_size_still_reports_what_it_has() {
     // a total has to survive the trip rather than arriving as a zero.
     let dir = tempfile::tempdir().unwrap();
     let mut seen: Vec<Progress> = Vec::new();
-    video::fetch_with(stub(), &Wanted::new("https://example.invalid/live", dir.path()), |p| {
-        seen.push(p)
-    })
+    video::fetch_with(
+        stub(),
+        &Wanted::new("https://example.invalid/live", dir.path()),
+        |p| seen.push(p),
+        |_| {},
+    )
     .await
     .unwrap();
 
@@ -82,6 +89,7 @@ async fn a_refusal_comes_back_as_one() {
     let error = video::fetch_with(
         stub(),
         &Wanted::new("https://example.invalid/refuse", dir.path()),
+        |_| {},
         |_| {},
     )
     .await
@@ -101,6 +109,7 @@ async fn a_chosen_name_is_honoured() {
             filename: Some("holiday.mp4".to_owned()),
             ..Wanted::new("https://example.invalid/watch", dir.path())
         },
+        |_| {},
         |_| {},
     )
     .await
@@ -137,6 +146,7 @@ async fn a_video_behind_a_sign_in_is_fetched_with_the_credentials_the_job_carrie
             ..Wanted::new("https://example.invalid/gated", dir.path())
         },
         |_| {},
+        |_| {},
     )
     .await
     .expect("with the credentials it should succeed");
@@ -154,9 +164,43 @@ async fn without_them_the_sign_in_wall_comes_back_as_the_reason() {
         stub(),
         &Wanted::new("https://example.invalid/gated", dir.path()),
         |_| {},
+        |_| {},
     )
     .await
     .expect_err("a stranger is refused");
 
     assert!(format!("{error}").contains("Sign in"), "{error}");
+}
+
+#[tokio::test]
+async fn the_name_is_known_before_the_first_byte() {
+    // Until it is, the row says "watch", which is every video there is.
+    let dir = tempfile::tempdir().unwrap();
+    let named = std::cell::RefCell::new(None);
+    let early = std::cell::Cell::new(false);
+    video::fetch_with(
+        stub(),
+        &Wanted::new("https://example.invalid/watch", dir.path()),
+        |_| early.set(named.borrow().is_some()),
+        |name| *named.borrow_mut() = Some(name.to_owned()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(named.borrow().as_deref(), Some("a video.mp4"));
+    assert!(early.get(), "it was said before the progress was");
+}
+
+#[tokio::test]
+async fn the_sound_is_counted_on_from_the_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seen = Vec::new();
+    video::fetch_with(
+        stub(),
+        &Wanted::new("https://example.invalid/two-parts", dir.path()),
+        |p| seen.push((p.downloaded, p.total)),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(seen[..3], [(500, Some(1000)), (1000, Some(1000)), (1050, Some(1200))]);
 }

@@ -15,6 +15,12 @@ use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Asked before every fetch, and an answer rather than a fetch: it used to
+    // leave a video behind in whatever folder the engine was started from.
+    if args == ["--version"] {
+        println!("2026.12.12");
+        return;
+    }
     let value_of = |flag: &str| -> Option<String> {
         args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
     };
@@ -50,6 +56,18 @@ fn main() {
     let template = value_of("-o").unwrap_or_else(|| "%(title)s.%(ext)s".into());
     let name = template.replace("%(title)s", "a video").replace("%(ext)s", "mp4");
     let path = dir.join(name);
+
+    // `--print before_dl:…`, with the name the file is about to have.
+    if args.iter().any(|a| a.starts_with("before_dl:idmname ")) {
+        println!("idmname {}", path.display());
+    }
+
+    // A picture, then the sound for it, each counted from nothing.
+    if url.contains("two-parts") {
+        println!("idmprogress downloading 500 1000 NA 100");
+        println!("idmprogress finished 1000 1000 NA NA");
+        println!("idmprogress downloading 50 200 NA 100");
+    }
 
     let total: u64 = 4096;
     let unknown = url.contains("live");

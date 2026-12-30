@@ -128,11 +128,18 @@ an extension you have not approved.
 - **A video on a page.** Paste the page's address rather than hunting for
   the file. DivinePulse tries to fetch it directly first; when the page
   turns out not to be a file at all, it hands the address to **yt-dlp** —
-  if you have fetched yt-dlp, in Settings, the same way as ffmpeg. Nothing
-  installs it for you: without it you are told the address is a web page and
-  not a file, because a download manager that quietly
-  installs a program in order to perform a download is not a fair trade.
+  if you have fetched yt-dlp, in Settings, the same way as ffmpeg. YouTube
+  needs **deno** from the same place as well. Nothing installs them for you:
+  without them you are told what is missing and where to get it, because a
+  download manager that quietly installs a program in order to perform a
+  download is not a fair trade. When an update of DivinePulse moves to a newer
+  yt-dlp, Settings offers **Update** beside it, and it is not used until then.
   One address gives one video, not a whole playlist.
+- **A video in front of you.** Open the extension's popup on a page with a
+  video and press **Grab**, or switch on **Show a download button on videos on
+  this site** to have a button on the video itself. Where the video has an
+  address of its own, that is what is fetched. Where it has not, as on YouTube,
+  the page is sent, and the same applies as when you paste its address.
 - **Driving it from something else.** Two ways, both off until you switch
   them on in Settings.
 
@@ -192,13 +199,8 @@ Being straight about this so nothing surprises you:
   put one on the videos of a site, but only a site you ask for, from its
   popup, while you are looking at it -- it asks for access to that one
   address and registers the script then, so on a browser where nobody has
-  asked, nothing of this runs anywhere. It also only works where the video
-  has an address something else could fetch. A player that streams in
-  pieces, which is most commercial video including YouTube and Netflix,
-  gives its `<video>` a `blob:` address that exists only inside that page;
-  the overlay says so there rather than offering a button that cannot
-  work. The stream watcher in the same popup is the one that helps with
-  those.
+  asked, nothing of this runs anywhere. On copy-protected video such as
+  Netflix the button is there and the download is refused.
 - **Learning which connection shape a site prefers.** The number of
   connections and how they are grouped comes from a table, and a download
   now records what it achieved so a later one could use the better shape --
@@ -303,13 +305,13 @@ Needs the Rust MSVC toolchain and Node.
 
 The installer lands in `target\release\bundle\nsis\`.
 
-`tools\fetch-sidecars.ps1` fetches ffmpeg and yt-dlp into `sidecars\` — the
+`tools\fetch-sidecars.ps1` fetches ffmpeg, yt-dlp and deno into `sidecars\` — the
 same job Settings → Video tools does at runtime, from the same manifest —
 checking each against the SHA-256 its publisher states before unpacking it
 and recording the hash of the program itself in `sidecars\sidecars.lock`.
 That second hash is checked again every time one of them is about to run,
 so a copy replaced after it was installed is not the one that executes. The
-two together come to about 130 MB, which is why they are fetched rather than
+three together come to about 230 MB, which is why they are fetched rather than
 kept in the repository, and why the installer does not carry them either.
 
 For development, `register-browser.ps1` points the installed browsers at your

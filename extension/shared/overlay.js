@@ -22,15 +22,15 @@
 // writes nothing to the page's own DOM beyond one container of its own, and
 // sends nothing anywhere unless the button is pressed.
 //
-// # Most video on the web cannot be downloaded this way
+// # Most video on the web has no address of its own
 //
 // A player using Media Source Extensions sets `video.src` to a `blob:` URL
 // that exists only inside that page: there is nothing at the other end of
-// it for anything else to fetch. That is how YouTube, Netflix and most
-// commercial players work, so this will have nothing to offer on them --
-// and it says so rather than showing a button that fails. The streams
-// feature in the popup, which watches for HLS and DASH manifests, is the
-// one that helps there.
+// it for anything else to fetch. That is how YouTube and most commercial
+// players work. What can be sent is the address of the page, which the app
+// gives to yt-dlp to find the video behind. So the button is there on those
+// too. This used to say "this player streams in pieces" and offer nothing,
+// on exactly the sites anybody would switch it on for.
 
 (() => {
   // Registered scripts are re-injected on every navigation, and a
@@ -74,12 +74,15 @@
       pointer-events: auto;
     }
     .pill[disabled] { cursor: default; opacity: 0.75; }
+    /* The display above would otherwise win over the attribute, and every
+       thumbnail that plays on hover would carry a button bigger than it. */
+    .pill[hidden] { display: none; }
     .pill:not([disabled]):hover { background: rgba(37, 99, 235, 0.92); }
   `;
   shade.append(sheet);
 
   /**
-   * The address of a video, or why there isn't one.
+   * The address of a video, or of the page it is on, or why there is none.
    *
    * `currentSrc` rather than the `src` attribute: a <video> with <source>
    * children has no src of its own, and the browser has already decided
@@ -87,14 +90,40 @@
    */
   function addressOf(video) {
     const src = video.currentSrc || video.src || "";
-    if (!src) return { why: "nothing is loaded yet" };
+    // Nothing until it is played, which is how YouTube's waits when it is not
+    // allowed to start by itself. The page is the answer either way.
+    if (!src) return { page: true };
     // See the header: there is nothing at the other end of these for
-    // anything outside the page to fetch.
+    // anything outside the page to fetch, so it is the page that goes.
     if (src.startsWith("blob:") || src.startsWith("data:") || src.startsWith("mediasource:")) {
-      return { why: "this player streams in pieces" };
+      return { page: true };
     }
     if (!/^https?:/i.test(src)) return { why: "not a web address" };
     return { url: src };
+  }
+
+  /**
+   * The part of the page a video fills, or is about to.
+   *
+   * YouTube keeps a video that has not been played one full height above the
+   * player, where the player's edge hides it. A button placed on the video
+   * itself went up there with it. So where a video lies wholly outside what
+   * it is in, it is what it is in that counts.
+   */
+  function boxOf(video) {
+    const own = video.getBoundingClientRect();
+    let around = video.parentElement;
+    for (let up = 0; around && up < 4; up += 1, around = around.parentElement) {
+      const box = around.getBoundingClientRect();
+      if (box.width < SMALLEST || box.height < 60) continue;
+      const outside =
+        own.bottom <= box.top ||
+        own.top >= box.bottom ||
+        own.right <= box.left ||
+        own.left >= box.right;
+      return outside ? box : own;
+    }
+    return own;
   }
 
   /**
@@ -108,7 +137,7 @@
    * move it.
    */
   function place(pill, video) {
-    const box = video.getBoundingClientRect();
+    const box = boxOf(video);
     pill.style.left = `${Math.round(box.left + window.scrollX + 10)}px`;
     pill.style.top = `${Math.round(box.top + window.scrollY + 10)}px`;
     // Hidden rather than removed when the video is off screen or collapsed,
@@ -118,6 +147,24 @@
 
   const pills = new Map();
 
+  // A player changes size without the window doing so: a wide view, a
+  // sidebar closing, the page still arranging itself around it.
+  const sizes = new ResizeObserver((entries) => {
+    for (const { target } of entries) {
+      const pill = pills.get(target);
+      if (pill) place(pill, target);
+    }
+  });
+
+  // And it can be moved without changing size, which is what happens to
+  // YouTube's when it is played.
+  const moves = new MutationObserver((records) => {
+    for (const video of new Set(records.map((record) => record.target))) {
+      const pill = pills.get(video);
+      if (pill) place(pill, video);
+    }
+  });
+
   function pillFor(video) {
     let pill = pills.get(video);
     if (!pill) {
@@ -126,6 +173,8 @@
       pill.type = "button";
       shade.append(pill);
       pills.set(video, pill);
+      sizes.observe(video);
+      moves.observe(video, { attributes: true, attributeFilter: ["style", "class"] });
     }
     return pill;
   }
@@ -151,11 +200,13 @@
           pill.disabled = true;
           pill.textContent = "Sending…";
           try {
-            const reply = await api.runtime.sendMessage({
-              type: "grabVideo",
-              url: found.url,
-              pageUrl: location.href,
-            });
+            // Read now rather than when the button was made: a site that
+            // changes video without loading a page keeps the same player.
+            const reply = await api.runtime.sendMessage(
+              found.page
+                ? { type: "grabPage", url: location.href }
+                : { type: "grabVideo", url: found.url, pageUrl: location.href },
+            );
             pill.textContent = reply?.ok ? "Sent to DivinePulse" : (reply?.reason ?? "Refused");
           } catch {
             pill.textContent = "DivinePulse is not running";
@@ -172,6 +223,7 @@
       if (!seen.has(video)) {
         pill.remove();
         pills.delete(video);
+        sizes.unobserve(video);
       }
     }
 
@@ -214,6 +266,16 @@
     childList: true,
     subtree: true,
   });
+  // A player is usually on the page before it has anything to play, and what
+  // it gets later arrives as a property, which is not a change to the page
+  // and so not something the observer above is told. Without this a button
+  // made for an empty player would go on sending the page after the player
+  // had been given a file. These do not bubble, but they can be caught on the
+  // way down.
+  for (const loaded of ["loadstart", "loadedmetadata"]) {
+    document.addEventListener(loaded, soon, { capture: true, passive: true });
+  }
+
   // There is no scroll handler, deliberately. There was one, and it
   // recomputed a position that scrolling cannot change -- a
   // `getBoundingClientRect` read and a style write per pill, forcing a

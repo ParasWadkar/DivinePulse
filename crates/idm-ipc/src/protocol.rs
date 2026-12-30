@@ -1552,6 +1552,10 @@ pub struct SidecarView {
     /// answer to "how much will this cost me" already in it.
     pub bytes: u64,
     pub present: bool,
+    /// Whether the copy this app fetched is from before the version it pins
+    /// now. It will not be run until it is fetched again.
+    #[serde(default)]
+    pub outdated: bool,
     /// Where a present copy came from, or why an absent one is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,

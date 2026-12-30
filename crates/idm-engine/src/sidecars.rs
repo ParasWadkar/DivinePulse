@@ -102,6 +102,8 @@ fn short_version(said: &str) -> String {
         .split_whitespace()
         .skip_while(|word| !word.eq_ignore_ascii_case("version"))
         .nth(1)
+        // Deno's way: "deno 2.9.10 (stable, release, x86_64-pc-windows-msvc)".
+        .or_else(|| said.strip_prefix("deno ")?.split_whitespace().next())
         .unwrap_or(said);
     // A build string can still be long. Enough to tell two builds apart,
     // short enough to sit on one line beside a name and a button.
@@ -118,6 +120,7 @@ fn tool_for(name: &str) -> Option<Tool> {
         "ffmpeg" => Some(Tool::Ffmpeg),
         "ffprobe" => Some(Tool::Ffprobe),
         "yt-dlp" => Some(Tool::YtDlp),
+        "deno" => Some(Tool::Deno),
         _ => None,
     }
 }
@@ -151,21 +154,29 @@ pub fn views() -> Vec<SidecarView> {
             let found = tool_for(&spec.name)
                 .map(|tool| sidecar::probe(tool, Some(&managed)).map_err(|e| e.to_string()));
 
-            let (present, detail, path) = match found {
+            let (present, outdated, detail, path) = match found {
                 Some(Ok(sidecar)) => {
                     let ours = sidecar.path.parent() == Some(managed.as_path());
+                    let version = short_version(&sidecar.version);
+                    // By what it says it is, not by its hash, for the reason
+                    // above. Only a copy of ours: somebody's own is used as
+                    // it stands, whatever its age.
+                    let outdated = ours && !version.starts_with(&spec.version);
                     (
                         true,
-                        Some(if ours {
-                            format!("{} — fetched by this app", short_version(&sidecar.version))
+                        outdated,
+                        Some(if outdated {
+                            format!("{version} — needs updating to {}", spec.version)
+                        } else if ours {
+                            format!("{version} — fetched by this app")
                         } else {
-                            format!("{} — already on this machine", short_version(&sidecar.version))
+                            format!("{version} — already on this machine")
                         }),
                         Some(sidecar.path.display().to_string()),
                     )
                 }
-                Some(Err(why)) => (false, Some(why), None),
-                None => (false, Some("this app has no use for it".into()), None),
+                Some(Err(why)) => (false, false, Some(why), None),
+                None => (false, false, Some("this app has no use for it".into()), None),
             };
 
             SidecarView {
@@ -174,6 +185,7 @@ pub fn views() -> Vec<SidecarView> {
                 why: spec.why.clone(),
                 bytes: spec.bytes,
                 present,
+                outdated,
                 detail,
                 path,
             }
@@ -204,7 +216,9 @@ pub async fn fetch(name: &str) -> Result<String, String> {
     // temp, for two reasons: the final move is a rename on the same volume
     // instead of a hundred-megabyte copy, and a half-finished fetch is
     // visible in the place it belongs to rather than left in a shared one.
-    let scratch = destination.join(format!(".fetch-{}", std::process::id()));
+    // One per tool: two are wanted for YouTube, so both buttons get pressed,
+    // and sharing a folder had the second empty it under the first.
+    let scratch = destination.join(format!(".fetch-{}-{}", std::process::id(), spec.name));
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch)
         .map_err(|error| format!("could not make a scratch folder: {error}"))?;
@@ -454,6 +468,10 @@ mod tests {
         );
         // yt-dlp says only the version, and must come through untouched.
         assert_eq!(short_version("2026.10.26"), "2026.10.26");
+        assert_eq!(
+            short_version("deno 2.9.10 (stable, release, x86_64-pc-windows-msvc)"),
+            "2.9.10"
+        );
         // Something phrased a third way is shown as it came rather than
         // blanked, because a blank version tells nobody anything.
         assert_eq!(short_version("some other tool, v4"), "some other tool, v4");

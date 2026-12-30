@@ -31,14 +31,25 @@
     },
     {
       "name": "yt-dlp",
-      "version": "2026.10.26",
-      "why": "finding the media behind a page the built-in parsers do not cover",
-      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.10.26/yt-dlp.exe",
-      "sha256": "f5389d3698ecde4ef06f4e6b1ce0294fe9ac1396228c8990b8d3416d6d177a7d",
-      "bytes": 23575744,
-      "source": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.10.26/SHA2-256SUMS",
+      "version": "2026.12.12",
+      "why": "finding the video on a page, on YouTube and many other sites",
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
+      "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+      "bytes": 23676803,
+      "source": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/SHA2-256SUMS",
       "archive": "none",
       "take": ["yt-dlp.exe"]
+    },
+    {
+      "name": "deno",
+      "version": "2.9.10",
+      "why": "YouTube, which yt-dlp can no longer read without it",
+      "url": "https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip",
+      "sha256": "a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d",
+      "bytes": 44231544,
+      "source": "https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip.sha256sum",
+      "archive": "zip",
+      "take": ["deno.exe"]
     }
   ]
 }

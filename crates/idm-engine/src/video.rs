@@ -48,10 +48,22 @@ const MARKER: &str = "idmprogress";
 /// What yt-dlp prints for a template field it has no value for.
 const UNKNOWN: &str = "NA";
 
+/// The marker on the line that says what the file will be called.
+const NAMED: &str = "idmname ";
+
 #[derive(Debug, thiserror::Error)]
 pub enum VideoError {
     #[error("{0}")]
     Missing(String),
+    /// Installed by this app, and older than the build it now runs.
+    #[error("{0}")]
+    Outdated(String),
+    /// YouTube, without anything to run its script with.
+    #[error("{0}")]
+    NeedsDeno(String),
+    /// It asked for a person, and there is only this program to answer.
+    #[error("{0}")]
+    Suspected(String),
     #[error("yt-dlp failed: {0}")]
     Failed(String),
     #[error("io: {0}")]
@@ -67,6 +79,8 @@ pub enum VideoError {
 pub struct Progress {
     pub downloaded: u64,
     pub total: Option<u64>,
+    /// Bytes a second, as yt-dlp measures it.
+    pub speed: Option<u64>,
     pub finished: bool,
 }
 
@@ -91,9 +105,10 @@ pub fn read_progress(line: &str) -> Option<Progress> {
     // Whichever of the two totals it has, preferring the real one. An
     // estimate is still worth a progress bar; being told the size twice,
     // once as a guess, is not worth refusing to draw one.
-    let total = number(fields.next().unwrap_or(UNKNOWN))
-        .or_else(|| number(fields.next().unwrap_or(UNKNOWN)));
-    Some(Progress { downloaded, total, finished: status == "finished" })
+    let exact = number(fields.next().unwrap_or(UNKNOWN));
+    let estimate = number(fields.next().unwrap_or(UNKNOWN));
+    let speed = number(fields.next().unwrap_or(UNKNOWN));
+    Some(Progress { downloaded, total: exact.or(estimate), speed, finished: status == "finished" })
 }
 
 fn number(field: &str) -> Option<u64> {
@@ -144,6 +159,10 @@ pub struct Wanted {
     /// state folder are in different directories, and there yt-dlp finds
     /// nothing.
     pub ffmpeg: Option<PathBuf>,
+    /// Deno, when there is one. YouTube hides a video's address behind a
+    /// script of its own, and without something to run that script yt-dlp
+    /// is refused, or offered only some of the versions.
+    pub deno: Option<PathBuf>,
 }
 
 impl Wanted {
@@ -156,6 +175,7 @@ impl Wanted {
             cookies: None,
             format: None,
             ffmpeg: None,
+            deno: None,
         }
     }
 }
@@ -179,6 +199,12 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
         // One line per update, never the redrawing bar.
         "--newline".to_owned(),
         "--no-colors".to_owned(),
+        // Otherwise it answers in the machine's old code page. A title with
+        // a letter that page lacks came back without the letter, naming a
+        // file that does not exist; one with a dash came back as something
+        // that was not text at all, and a finished video was a failed one.
+        "--encoding".to_owned(),
+        "utf-8".to_owned(),
         // Without this there is no progress at all. `--print`, below,
         // implies `--quiet`, and quiet silences the progress template
         // along with everything else -- so the download runs, succeeds,
@@ -189,7 +215,7 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
         "--progress-template".to_owned(),
         format!(
             "download:{MARKER} %(progress.status)s %(progress.downloaded_bytes)s \
-             %(progress.total_bytes)s %(progress.total_bytes_estimate)s"
+             %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s"
         ),
         // A page that is both a video and a playlist means the video. The
         // alternative is that one address quietly becomes ninety downloads.
@@ -205,6 +231,10 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
         // implies `--simulate`, which would print a name and fetch nothing;
         // `--no-simulate` is what keeps it a download.
         "--no-simulate".to_owned(),
+        // What it will be called, before the first byte: until this the row
+        // says "watch", which is every video there is.
+        "--print".to_owned(),
+        format!("before_dl:{NAMED}%(filename)s"),
         "--print".to_owned(),
         "after_move:filepath".to_owned(),
     ];
@@ -246,6 +276,15 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
     {
         args.push("--ffmpeg-location".to_owned());
         args.push(folder.display().to_string());
+    }
+
+    // Node as well, which yt-dlp uses only if it finds one and has no Deno:
+    // somebody who has it already need not fetch a hundred megabytes more.
+    args.push("--js-runtimes".to_owned());
+    args.push("node".to_owned());
+    if let Some(deno) = &wanted.deno {
+        args.push("--js-runtimes".to_owned());
+        args.push(format!("deno:{}", deno.display()));
     }
 
     // Last, and after `--`, so an address beginning with a dash is an
@@ -296,6 +335,7 @@ pub async fn fetch_with(
     program: &Path,
     wanted: &Wanted,
     mut on_progress: impl FnMut(Progress),
+    mut on_name: impl FnMut(&str),
 ) -> Result<Fetched, VideoError> {
     let mut command = tokio::process::Command::new(program);
     command
@@ -303,6 +343,10 @@ pub async fn fetch_with(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Not killed when this is dropped, which is what pausing does. It ends by
+    // itself at its next word, with nobody left to say it to, and clears up
+    // after itself as it goes. Killed, it would leave everything
+    // it unpacks to run behind in the temporary folder every time.
     #[cfg(windows)]
     {
         // No console flashing up behind the window for each fetch.
@@ -328,12 +372,28 @@ pub async fn fetch_with(
     });
 
     let mut landed: Option<PathBuf> = None;
-    let mut seen = Progress { downloaded: 0, total: None, finished: false };
+    let mut seen = Progress { downloaded: 0, total: None, speed: None, finished: false };
+    // The picture and the sound come one after the other, each counted from
+    // nothing. Counted on instead, so the bar does not fill and start again.
+    let mut before = 0;
     let mut lines = BufReader::new(stdout).lines();
     while let Some(line) = lines.next_line().await? {
         if let Some(progress) = read_progress(&line) {
-            seen = progress;
-            on_progress(progress);
+            seen = Progress {
+                downloaded: before + progress.downloaded,
+                total: progress.total.map(|total| before + total),
+                ..progress
+            };
+            if progress.finished {
+                before = seen.downloaded;
+            }
+            on_progress(seen);
+        } else if let Some(path) = line.strip_prefix(NAMED) {
+            if let Some(name) = Path::new(path.trim()).file_name().and_then(|name| name.to_str())
+                && name != UNKNOWN
+            {
+                on_name(name);
+            }
         } else if !line.trim().is_empty() {
             // The last non-progress line that looks like a path is the one
             // `--print after_move:filepath` wrote. Taken as the last rather
@@ -349,8 +409,7 @@ pub async fn fetch_with(
     let status = child.wait().await?;
     let said = complaints.await.unwrap_or_default();
     if !status.success() {
-        let why = said.last().cloned().unwrap_or_else(|| format!("exit {status}"));
-        return Err(VideoError::Failed(why));
+        return Err(refusal(&said, || format!("exit {status}")));
     }
 
     let path = landed.ok_or_else(|| {
@@ -362,11 +421,51 @@ pub async fn fetch_with(
     Ok(Fetched { path, bytes })
 }
 
+/// What went wrong, from everything it complained about.
+fn refusal(said: &[String], otherwise: impl FnOnce() -> String) -> VideoError {
+    let why = said
+        .iter()
+        .rev()
+        .find(|line| line.starts_with("ERROR"))
+        .or(said.last())
+        .cloned()
+        .unwrap_or_else(otherwise);
+    // The complaint that matters is a warning much further up: by the end it
+    // is only "403 Forbidden", which sends nobody to the right place.
+    if said.iter().any(|line| line.contains("No supported JavaScript runtime")) {
+        return VideoError::NeedsDeno(format!(
+            "YouTube needs Deno too: get it in Settings, Video tools. ({why})"
+        ));
+    }
+    if why.contains("not a bot") {
+        return VideoError::Suspected(format!(
+            "The site suspects a robot: leave it for an hour, then try again. ({why})"
+        ));
+    }
+    VideoError::Failed(why)
+}
+
 /// The managed yt-dlp, or a refusal naming what is missing.
 pub fn find(sidecar_dir: &Path) -> Result<PathBuf, VideoError> {
-    sidecar::probe_managed(Tool::YtDlp, sidecar_dir)
-        .map(|found| found.path)
-        .map_err(|error| VideoError::Missing(error.to_string()))
+    sidecar::probe_managed(Tool::YtDlp, sidecar_dir).map(|found| found.path).map_err(|error| {
+        // There, and not what is pinned. An update of this app does that to
+        // every copy fetched before it, and saying "a web page, not a file"
+        // about it would be telling somebody to stop trying.
+        let ours = sidecar_dir.join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX));
+        if ours.is_file() {
+            VideoError::Outdated(format!(
+                "yt-dlp needs updating: Settings, Video tools, Update. ({error})"
+            ))
+        } else {
+            VideoError::Missing(error.to_string())
+        }
+    })
+}
+
+/// Deno, if there is one this may use: ours when it is the build we pin, or
+/// one already on this machine.
+pub fn find_deno(sidecar_dir: &Path) -> Option<PathBuf> {
+    sidecar::probe_managed(Tool::Deno, sidecar_dir).ok().map(|found| found.path)
 }
 
 #[cfg(test)]
@@ -380,7 +479,45 @@ mod tests {
     #[test]
     fn a_progress_line_is_read() {
         let got = read_progress("idmprogress downloading 1024 4096 4096").unwrap();
-        assert_eq!(got, Progress { downloaded: 1024, total: Some(4096), finished: false });
+        assert_eq!(
+            got,
+            Progress { downloaded: 1024, total: Some(4096), speed: None, finished: false }
+        );
+        let got = read_progress("idmprogress downloading 1024 NA 4096 1048576.52").unwrap();
+        assert_eq!((got.total, got.speed), (Some(4096), Some(1048576)));
+    }
+
+    #[test]
+    fn a_refusal_for_want_of_deno_says_so() {
+        // What a person saw was "HTTP Error 403: Forbidden", which is true
+        // and is no help: the way out was in a warning nobody was shown.
+        let said = [
+            "WARNING: [youtube] No supported JavaScript runtime could be found.".to_owned(),
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden".to_owned(),
+        ];
+        let refused = refusal(&said, String::new);
+        assert!(matches!(refused, VideoError::NeedsDeno(_)), "{refused:?}");
+        assert!(refused.to_string().contains("403"), "and the reason is kept: {refused}");
+    }
+
+    #[test]
+    fn it_answers_in_utf_8_and_is_given_what_runs_scripts() {
+        let mut wanted = plain();
+        wanted.deno = Some("D:/tools/deno.exe".into());
+        let args = arguments(&wanted);
+        assert!(args.windows(2).any(|pair| pair == ["--encoding", "utf-8"]), "{args:?}");
+        assert!(
+            args.windows(2).any(|pair| pair == ["--js-runtimes", "deno:D:/tools/deno.exe"]),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn a_copy_of_ours_from_before_the_pin_is_outdated_not_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("yt-dlp{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(dir.path().join(name), b"last year's").unwrap();
+        assert!(matches!(find(dir.path()), Err(VideoError::Outdated(_))));
     }
 
     #[test]

@@ -172,6 +172,18 @@ impl Failure {
         }
     }
 
+    /// A page that might have a video on it, and nothing here to look.
+    ///
+    /// The refusal stays what it was. What is added is the way out, because
+    /// "a web page, not a file" reads as the end of the matter.
+    pub fn for_want_of_yt_dlp(mut self) -> Self {
+        if self.summary == A_PAGE {
+            self.summary =
+                "A web page. To get its video, add yt-dlp in Settings, Video tools".into();
+        }
+        self
+    }
+
     /// A download that stopped because nobody answered it.
     ///
     /// Permanent, and for the same reason [`Failure::from_tool`] is: trying
@@ -202,6 +214,9 @@ impl Failure {
         }
     }
 }
+
+/// The summary for an address that turned out to be a page.
+const A_PAGE: &str = "That address is a web page, not a file";
 
 impl From<DownloadError> for Failure {
     fn from(error: DownloadError) -> Self {
@@ -242,9 +257,7 @@ fn classify(error: &DownloadError) -> (Kind, String) {
         // The same code as no length, because it means the same thing to
         // whatever acts on it: this is a page, and what is wanted may be the
         // video it is about.
-        DownloadError::WebPage => {
-            (Kind::DownloadUnknownSize, "That address is a web page, not a file".into())
-        }
+        DownloadError::WebPage => (Kind::DownloadUnknownSize, A_PAGE.into()),
 
         DownloadError::Unusable(outcome) => from_probe(outcome),
 
@@ -540,6 +553,11 @@ mod tests {
         let failure = Failure::from(DownloadError::WebPage);
         assert_eq!(failure.kind, Kind::DownloadUnknownSize);
         assert!(!failure.transient);
+
+        // And without a yt-dlp to ask, it says where one comes from.
+        let told = failure.for_want_of_yt_dlp();
+        assert!(told.summary.contains("yt-dlp"), "{}", told.summary);
+        assert_eq!(told.kind, Kind::DownloadUnknownSize);
     }
 
     #[test]

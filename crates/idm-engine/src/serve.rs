@@ -451,15 +451,7 @@ impl Engine {
             .filename
             .as_deref()
             .and_then(sanitise_filename)
-            .or_else(|| {
-                request
-                    .url
-                    .split(['?', '#'])
-                    .next()
-                    .and_then(|path| path.rsplit('/').next())
-                    .and_then(sanitise_filename)
-            })
-            .unwrap_or_else(|| "download.bin".to_owned());
+            .unwrap_or_else(|| name_from_url(&request.url));
         Ok(name)
     }
 
@@ -2867,6 +2859,28 @@ fn worth_asking_yt_dlp(kind: crate::failure::Kind, url: &str) -> bool {
         && (url.starts_with("http://") || url.starts_with("https://"))
 }
 
+/// What a download is called when nobody has said: the end of its address.
+fn name_from_url(url: &str) -> String {
+    url.split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .and_then(sanitise_filename)
+        .unwrap_or_else(|| "download.bin".to_owned())
+}
+
+/// Whether a download's name is only the end of its address, with or without
+/// the counter that keeps two of them apart.
+fn named_after_address(name: &str, url: &str) -> bool {
+    let from_url = name_from_url(url);
+    let counted =
+        |attempt: &str| attempt.parse().is_ok_and(|attempt| numbered(&from_url, attempt) == name);
+    name == from_url
+        || name
+            .rsplit_once(" (")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .is_some_and(|(attempt, _)| counted(attempt))
+}
+
 /// Fetches the video a page is about, with yt-dlp.
 ///
 /// `Err(None)` means yt-dlp is not installed, which is not its failure and
@@ -2876,12 +2890,36 @@ async fn run_video(
     id: JobId,
     config: &DownloadConfig,
 ) -> std::result::Result<Option<u64>, Option<Failure>> {
-    let program = crate::video::find(&crate::sidecars::dir()).map_err(|_| None)?;
+    let tools = crate::sidecars::dir();
+    let program = match crate::video::find(&tools) {
+        Ok(program) => program,
+        Err(crate::video::VideoError::Missing(_)) => return Err(None),
+        Err(error) => return Err(Some(Failure::from_tool(error))),
+    };
+
+    let (quality, sorted) = {
+        let settings = inner.settings.lock().await;
+        (settings.video_quality, settings.sort_into_folders)
+    };
+    // Not sorted when it was queued, because "watch" is not a kind of file.
+    let output_dir = if sorted {
+        let kind = match quality {
+            idm_ipc::protocol::VideoQuality::AudioOnly => "a.m4a",
+            _ => "a.mp4",
+        };
+        let base = base_of(&config.output_dir);
+        crate::category::category_for(kind).map_or(base.clone(), |folder| base.join(folder))
+    } else {
+        config.output_dir.clone()
+    };
 
     let wanted = crate::video::Wanted {
         url: config.url.clone(),
-        output_dir: config.output_dir.clone(),
-        filename: config.filename.clone(),
+        output_dir,
+        // Only a name somebody chose. The one the download was queued under
+        // is the end of the page's address when nobody did, and holding
+        // yt-dlp to it saved every YouTube video as `watch.mp4`.
+        filename: config.filename.clone().filter(|name| !named_after_address(name, &config.url)),
         // The page is what yt-dlp has to read, and these are what made the
         // page readable. The engine has had both all along; this path threw
         // them away, so a video behind a sign-in failed with whatever the
@@ -2892,16 +2930,15 @@ async fn run_video(
         // rather than in the protocol: what "720p" means to yt-dlp is this
         // module's business, and what the person asked for is the
         // protocol's.
-        format: crate::video::selector(inner.settings.lock().await.video_quality),
+        format: crate::video::selector(quality),
         // Resolved by this engine's own search, which prefers a trusted
         // copy over whatever is on PATH, rather than leaving yt-dlp to the
         // reverse precedence.
-        ffmpeg: idm_media::sidecar::find(
-            idm_media::sidecar::Tool::Ffmpeg,
-            Some(&crate::sidecars::dir()),
-        ),
+        ffmpeg: idm_media::sidecar::find(idm_media::sidecar::Tool::Ffmpeg, Some(&tools)),
+        deno: crate::video::find_deno(&tools),
     };
 
+    let name_inner = Arc::clone(inner);
     let progress_inner = Arc::clone(inner);
     let fetched = crate::video::fetch_with(
         &program,
@@ -2911,6 +2948,7 @@ async fn run_video(
                 && let Some(record) = jobs.get_mut(&id)
             {
                 record.status.downloaded = progress.downloaded;
+                record.status.bytes_per_sec = progress.speed.unwrap_or(0) as f64;
                 // Only when it is known. A live stream has no size, and a
                 // bar drawn against a total nobody measured is a lie that
                 // reaches 100% and keeps going.
@@ -2918,6 +2956,13 @@ async fn run_video(
                     record.status.total = Some(total);
                 }
                 record.status.connections = 1;
+            }
+        },
+        move |name| {
+            if let Ok(mut jobs) = name_inner.jobs.try_lock()
+                && let Some(record) = jobs.get_mut(&id)
+            {
+                record.status.filename = name.to_owned();
             }
         },
     )
@@ -2929,11 +2974,19 @@ async fn run_video(
 
     // The name comes from the video's title, so the one guessed from the
     // address at enqueue is wrong by the time this finishes -- and it is
-    // the name every later step uses to find the file.
+    // the name every later step uses to find the file. In the stored row
+    // too, or History keeps "watch" and cannot open what it lists.
     if let Some(name) = fetched.path.file_name().and_then(|n| n.to_str()) {
+        let dir = fetched.path.parent().unwrap_or(&wanted.output_dir).display().to_string();
+        if let Some((store, row)) = row_of(inner, id).await
+            && let Err(error) = store.set_job_destination(row, name, &dir)
+        {
+            tracing::warn!(%error, "could not record where a video went");
+        }
         let mut jobs = inner.jobs.lock().await;
         if let Some(record) = jobs.get_mut(&id) {
             record.status.filename = name.to_owned();
+            record.status.output_dir = dir;
             record.status.downloaded = fetched.bytes;
             record.status.total = Some(fetched.bytes);
         }
@@ -3143,7 +3196,7 @@ async fn start(inner: &Arc<Inner>, id: JobId, config: DownloadConfig) {
                         // Its refusal when it had a go, ours when it was
                         // never there to have one.
                         Err(Some(theirs)) => Err(theirs),
-                        Err(None) => Err(failure),
+                        Err(None) => Err(failure.for_want_of_yt_dlp()),
                     }
                 }
                 other => other,
@@ -5745,6 +5798,16 @@ mod tests {
         let mut req = request("https://example.invalid/a.bin");
         req.filename = Some("CON".into());
         assert_eq!(engine.vet(&req, 0, false).unwrap(), "_CON");
+    }
+
+    #[test]
+    fn a_name_from_the_address_is_told_from_one_somebody_chose() {
+        let page = "https://www.youtube.com/watch?v=abc";
+        assert!(named_after_address("watch", page));
+        assert!(named_after_address("watch (3)", page), "the fourth of them");
+        assert!(!named_after_address("Talk about buttons.mp4", page));
+        assert!(!named_after_address("watch party (2)", page));
+        assert!(named_after_address("clip (1).html", "https://x.invalid/clip.html"));
     }
 
     #[test]

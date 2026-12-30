@@ -5276,7 +5276,7 @@ function sidecarRow(tool) {
   line.className = "browser-row";
 
   const dot = document.createElement("span");
-  dot.className = tool.present ? "dot good" : "dot";
+  dot.className = tool.present && !tool.outdated ? "dot good" : "dot";
   dot.setAttribute("aria-hidden", "true");
 
   const name = document.createElement("span");
@@ -5284,7 +5284,7 @@ function sidecarRow(tool) {
   name.textContent = tool.name;
 
   const status = document.createElement("span");
-  status.className = `browser-status ${tool.present ? "connected" : "not_connected"}`;
+  status.className = `browser-status ${tool.present && !tool.outdated ? "connected" : "not_connected"}`;
   // What it is, not a yes or no: a present copy may be the user's own build
   // at a different version, and that is worth seeing rather than hiding
   // behind a tick.
@@ -5296,9 +5296,17 @@ function sidecarRow(tool) {
 
   const busy = fetching.has(tool.name);
   const button = document.createElement("button");
-  button.className = tool.present ? "ghost" : "";
+  // An outdated copy is not used at all, so replacing it is the thing to do
+  // and not an afterthought.
+  button.className = tool.present && !tool.outdated ? "ghost" : "";
   button.disabled = busy;
-  button.textContent = busy ? "Fetching…" : tool.present ? "Fetch again" : `Get it (${bytes(tool.bytes)})`;
+  button.textContent = busy
+    ? "Fetching…"
+    : tool.outdated
+      ? `Update (${bytes(tool.bytes)})`
+      : tool.present
+        ? "Fetch again"
+        : `Get it (${bytes(tool.bytes)})`;
   // The size is in the label rather than a tooltip, because it is the whole
   // of what somebody is agreeing to and a tooltip is not an agreement.
   button.title = tool.present

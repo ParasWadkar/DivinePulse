@@ -28,6 +28,9 @@ pub enum Tool {
     Ffmpeg,
     Ffprobe,
     YtDlp,
+    /// What yt-dlp runs a site's own script with, to learn the address the
+    /// site's player would have used. Never run by this program directly.
+    Deno,
 }
 
 impl Tool {
@@ -36,6 +39,7 @@ impl Tool {
             Self::Ffmpeg => "ffmpeg",
             Self::Ffprobe => "ffprobe",
             Self::YtDlp => "yt-dlp",
+            Self::Deno => "deno",
         }
     }
 
@@ -45,6 +49,7 @@ impl Tool {
             Self::Ffmpeg => "combining audio and video, and converting containers",
             Self::Ffprobe => "inspecting what a stream contains",
             Self::YtDlp => "finding the media behind a page",
+            Self::Deno => "reading YouTube's pages",
         }
     }
 }
@@ -193,9 +198,9 @@ fn probe_in(tool: Tool, trusted: Option<&Path>, managed: Option<&Path>) -> Resul
         verify_checksum(&path, expected)?;
     }
 
-    let output = Command::new(&path)
+    let output = quiet(&path)
         .arg(match tool {
-            Tool::YtDlp => "--version",
+            Tool::YtDlp | Tool::Deno => "--version",
             _ => "-version",
         })
         .output()
@@ -219,6 +224,23 @@ fn probe_in(tool: Tool, trusted: Option<&Path>, managed: Option<&Path>) -> Resul
         .to_owned();
 
     Ok(Sidecar { tool, path, version })
+}
+
+/// A command that opens no window of its own.
+///
+/// These are console programs and the app is not, so without this Windows
+/// gives each one a black window, in front of whatever the person is doing,
+/// for as long as it takes to say what version it is.
+fn quiet(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 /// Checks a file against a pinned SHA-256.
@@ -248,7 +270,7 @@ impl Sidecar {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        let mut command = Command::new(&self.path);
+        let mut command = quiet(&self.path);
         command.args(arguments);
         command
     }

@@ -9,6 +9,19 @@ function ask(message) {
   return new Promise((resolve) => api.runtime.sendMessage(message, resolve));
 }
 
+/**
+ * Asks the browser for access, and has the background use it.
+ *
+ * Called straight from the click, with nothing waited for before the
+ * request: a browser takes one only as the direct answer to a click. What it
+ * is for is sent ahead, because the question may close this popup.
+ */
+async function askFor(want, access) {
+  void ask({ type: "accessWanted", want });
+  const granted = await api.permissions.request(access).catch(() => false);
+  return ask({ type: "accessAnswered", want, granted });
+}
+
 function render({ state = {}, settings = {} }) {
   const box = $("status");
   if (state.unavailable) {
@@ -78,12 +91,16 @@ function fileOf(url) {
  * `textContent`. The popup is a privileged context and must not become a
  * place where a page's own text can write markup.
  */
-function renderStreams({ streams = [], pageUrl } = {}) {
+function renderStreams({ streams = [], pageUrl, page } = {}) {
   const list = $("stream-list");
   list.replaceChildren();
-  $("streams").hidden = streams.length === 0;
+  // The page first: where a site hides its video's address, whatever else
+  // went past is more likely an advert than the thing somebody came for.
+  const offers = page ? [{ kind: "Video", name: page.title, url: page.url, page: true }] : [];
+  offers.push(...streams);
+  $("streams").hidden = offers.length === 0;
 
-  for (const stream of streams) {
+  for (const stream of offers) {
     const row = document.createElement("li");
 
     const kind = document.createElement("span");
@@ -92,7 +109,7 @@ function renderStreams({ streams = [], pageUrl } = {}) {
 
     const where = document.createElement("span");
     where.className = "where";
-    where.textContent = fileOf(stream.url);
+    where.textContent = stream.name || fileOf(stream.url);
     where.title = stream.url;
 
     const grab = document.createElement("button");
@@ -101,7 +118,11 @@ function renderStreams({ streams = [], pageUrl } = {}) {
     grab.addEventListener("click", async () => {
       grab.disabled = true;
       grab.textContent = "…";
-      const reply = await ask({ type: "grabStream", url: stream.url, pageUrl });
+      const reply = await ask(
+        stream.page
+          ? { type: "grabPage", url: stream.url }
+          : { type: "grabStream", url: stream.url, pageUrl },
+      );
       // Said on the button itself: the popup usually closes before any
       // other kind of notice could be read.
       grab.textContent = reply?.ok ? "Sent" : "Failed";
@@ -129,9 +150,8 @@ $("minSize").addEventListener("change", async (event) => {
 $("forwardCookies").addEventListener("change", async (event) => {
   if (event.target.checked) {
     // Permission is requested at the moment of use, not at install.
-    const { granted } = await ask({ type: "requestCookieAccess" });
-    event.target.checked = Boolean(granted);
-    if (!granted) return;
+    const reply = await askFor("cookies", { permissions: ["cookies"], origins: ["<all_urls>"] });
+    event.target.checked = Boolean(reply?.ok);
   } else {
     await ask({ type: "setSettings", settings: { forwardCookies: false } });
   }
@@ -140,9 +160,9 @@ $("forwardCookies").addEventListener("change", async (event) => {
 $("findStreams").addEventListener("change", async (event) => {
   if (event.target.checked) {
     // Seeing page requests is asked for here, not at install time.
-    const { granted } = await ask({ type: "requestStreamAccess" });
-    event.target.checked = Boolean(granted);
-    if (!granted) return;
+    const reply = await askFor("streams", { permissions: ["webRequest"], origins: ["<all_urls>"] });
+    event.target.checked = Boolean(reply?.ok);
+    if (!reply?.ok) return;
     renderStreams(await ask({ type: "getStreams" }));
   } else {
     await ask({ type: "setSettings", settings: { findStreams: false } });
@@ -156,7 +176,12 @@ $("findStreams").addEventListener("change", async (event) => {
  * settings page, a PDF -- because a checkbox that silently does nothing is
  * worse than one that is visibly not available.
  */
+// The site in the tab, as a pattern to ask for. Known before the click, so
+// that the click has nothing to look up.
+let overlaySite = null;
+
 async function renderOverlay(reply) {
+  overlaySite = reply?.pattern ?? null;
   const box = $("overlayHere");
   const hint = $("overlay-hint");
   box.checked = Boolean(reply?.on);
@@ -168,9 +193,13 @@ async function renderOverlay(reply) {
 
 $("overlayHere").addEventListener("change", async (event) => {
   if (event.target.checked) {
-    const reply = await ask({ type: "overlayHere" });
-    event.target.checked = Boolean(reply?.ok);
-    if (!reply?.ok && reply?.reason) $("overlay-hint").textContent = reply.reason;
+    // One site, named in the question, rather than every site.
+    const reply = await askFor(overlaySite, { origins: [overlaySite] });
+    if (!reply?.ok) {
+      event.target.checked = false;
+      if (reply?.reason) $("overlay-hint").textContent = reply.reason;
+      return;
+    }
   } else {
     await ask({ type: "overlayOff" });
   }

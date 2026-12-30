@@ -685,6 +685,59 @@ function originPattern(url) {
   }
 }
 
+/**
+ * Whether a page is about one video, as far as can be told from its address.
+ *
+ * Only YouTube is known by name, because it is where this matters: its front
+ * page, its searches and its channels all play a preview under the pointer,
+ * and yt-dlp given one of those would set about the whole list. Anywhere
+ * else a player on the page is the best evidence there is, except on a
+ * site's front page, which is never about one thing.
+ */
+function isVideoPage(url) {
+  try {
+    const { protocol, hostname, pathname, searchParams } = new URL(url);
+    if (protocol !== "https:" && protocol !== "http:") return false;
+    if (/(^|\.)youtube\.com$/i.test(hostname)) {
+      return pathname === "/watch"
+        ? searchParams.has("v")
+        : /^\/(shorts|live|embed)\/[\w-]+/.test(pathname);
+    }
+    return pathname !== "/";
+  } catch {
+    return false;
+  }
+}
+
+/** Runs in the page: whether it has a player with no address of its own. */
+function hasPlayer() {
+  return [...document.querySelectorAll("video")].some((video) => {
+    const src = video.currentSrc || video.src || "";
+    // Or none yet: a player that has not been started has nothing in it.
+    return /^(blob:|mediasource:|$)/i.test(src) && video.getBoundingClientRect().width >= 160;
+  });
+}
+
+/**
+ * The page in this tab, when what is on it is a video with no address.
+ *
+ * Asked when the popup opens, which is what `activeTab` allows, on the one
+ * tab the person is looking at. Nothing is watched and nothing is kept.
+ */
+async function pageVideo(tab) {
+  if (tab?.id === undefined || !isVideoPage(tab.url)) return null;
+  try {
+    const [answer] = await api.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: hasPlayer,
+    });
+    return answer?.result ? { url: tab.url, title: tab.title ?? "" } : null;
+  } catch {
+    // A page extensions may not look at. There is nothing to offer on it.
+    return null;
+  }
+}
+
 async function overlayOrigins() {
   return (await api.storage.local.get(OVERLAY_KEY))[OVERLAY_KEY] ?? [];
 }
@@ -750,6 +803,70 @@ async function restoreOverlays() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// What to do once access has been given
+// ---------------------------------------------------------------------------
+//
+// The asking is done by the popup, in the click itself. A browser allows it
+// nowhere else: from here it is refused as soon as anything has been waited
+// for first, and Firefox refuses it from here altogether. That is how the
+// download button on videos came to do nothing at all in Chrome and Brave:
+// this looked up which site the tab was on, and only then asked.
+//
+// But the browser's question takes the focus, and a popup that loses the
+// focus is closed, taking whatever it was about to do next with it. So what
+// was wanted is left here first, and finished from here when access arrives.
+
+const WANTED_KEY = "idmAccessWanted";
+/** Long enough to read the question; short enough not to outlive a refusal. */
+const WANTED_MS = 2 * 60 * 1000;
+
+// One at a time: the popup, when it survives, and the browser's own notice
+// both arrive to say the same access was given.
+let usingAccess = Promise.resolve();
+
+function useAccess(want) {
+  usingAccess = usingAccess
+    .catch(() => {})
+    .then(async () => {
+      if (want === "streams") {
+        await setSettings({ findStreams: true });
+        // Without this the switch would appear to do nothing until the
+        // worker next slept and woke.
+        await watchForStreams();
+      } else if (want === "cookies") {
+        await setSettings({ forwardCookies: true });
+      } else {
+        await showOverlay(want);
+      }
+      return { ok: true };
+    });
+  return usingAccess;
+}
+
+/** Puts the button on one site's videos, starting with the page in front. */
+async function showOverlay(pattern) {
+  await registerOverlay(pattern);
+  const origins = new Set(await overlayOrigins());
+  origins.add(pattern);
+  await api.storage.local.set({ [OVERLAY_KEY]: [...origins] });
+  // A registration applies from the next navigation, so without this the
+  // button would appear to do nothing until the page was reloaded.
+  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+  if (tab?.id !== undefined && originPattern(tab.url ?? "") === pattern) {
+    await api.scripting
+      .executeScript({ target: { tabId: tab.id }, files: [OVERLAY_SCRIPT] })
+      .catch(() => {});
+  }
+}
+
+api.permissions?.onAdded?.addListener(async () => {
+  const wanted = (await api.storage.session.get(WANTED_KEY))[WANTED_KEY];
+  if (!wanted || Date.now() - wanted.at > WANTED_MS) return;
+  await api.storage.session.remove(WANTED_KEY);
+  await useAccess(wanted.want);
+});
+
 api.runtime.onMessage.addListener((message, _sender, respond) => {
   (async () => {
     switch (message?.type) {
@@ -783,7 +900,11 @@ api.runtime.onMessage.addListener((message, _sender, respond) => {
         // all this wants. The url comes with it once host access is granted,
         // which it must have been for anything to have been noticed at all.
         const [tab] = await api.tabs.query({ active: true, currentWindow: true });
-        respond({ streams: tab ? await streamsFor(tab.id) : [], pageUrl: tab?.url });
+        respond({
+          streams: tab ? await streamsFor(tab.id) : [],
+          pageUrl: tab?.url,
+          page: await pageVideo(tab),
+        });
         break;
       }
       case "grabStream": {
@@ -800,18 +921,18 @@ api.runtime.onMessage.addListener((message, _sender, respond) => {
         respond({ ok: reply.type === "accepted", reason: reply.reason });
         break;
       }
-      case "requestStreamAccess": {
-        const granted = await api.permissions.request({
-          permissions: ["webRequest"],
-          origins: ["<all_urls>"],
-        });
-        if (granted) {
-          await setSettings({ findStreams: true });
-          // Without this the switch would appear to do nothing until the
-          // worker next slept and woke.
-          await watchForStreams();
-        }
-        respond({ granted });
+      case "accessWanted": {
+        await api.storage.session.set({ [WANTED_KEY]: { want: message.want, at: Date.now() } });
+        respond({ ok: true });
+        break;
+      }
+      case "accessAnswered": {
+        await api.storage.session.remove(WANTED_KEY);
+        respond(
+          message.granted
+            ? await useAccess(message.want)
+            : { ok: false, reason: "access was not granted" },
+        );
         break;
       }
       case "overlayState": {
@@ -823,40 +944,6 @@ api.runtime.onMessage.addListener((message, _sender, respond) => {
           pattern,
           on: pattern ? (await overlayOrigins()).includes(pattern) : false,
         });
-        break;
-      }
-      case "overlayHere": {
-        const [tab] = await api.tabs.query({ active: true, currentWindow: true });
-        const pattern = originPattern(tab?.url ?? "");
-        if (!pattern) {
-          respond({ ok: false, reason: "there is no site in this tab" });
-          break;
-        }
-        // One site, named in the prompt, rather than every site. Asked for
-        // at the moment it is wanted, like cookies and the stream watcher.
-        const granted = await api.permissions.request({ origins: [pattern] });
-        if (!granted) {
-          respond({ ok: false, reason: "access to this site was not granted" });
-          break;
-        }
-        try {
-          await registerOverlay(pattern);
-        } catch (error) {
-          respond({ ok: false, reason: String(error?.message ?? error) });
-          break;
-        }
-        const origins = new Set(await overlayOrigins());
-        origins.add(pattern);
-        await api.storage.local.set({ [OVERLAY_KEY]: [...origins] });
-        // A registration applies from the next navigation, so without this
-        // the button would appear to do nothing until the page was
-        // reloaded.
-        if (tab?.id !== undefined) {
-          await api.scripting
-            .executeScript({ target: { tabId: tab.id }, files: [OVERLAY_SCRIPT] })
-            .catch(() => {});
-        }
-        respond({ ok: true, pattern });
         break;
       }
       case "overlayOff": {
@@ -888,21 +975,33 @@ api.runtime.onMessage.addListener((message, _sender, respond) => {
         respond({ ok: reply.type === "accepted", reason: reply.reason });
         break;
       }
-      case "requestCookieAccess": {
-        // Asked for only when the user turns cookie forwarding on, so the
-        // install prompt stays minimal.
-        const granted = await api.permissions.request({
-          permissions: ["cookies"],
-          origins: ["<all_urls>"],
+      case "grabPage": {
+        // The page itself: the app sees that it is one and has yt-dlp find
+        // the video. The rule is applied here so that the popup and the
+        // button on the page cannot come to disagree about it.
+        if (!isVideoPage(message.url)) {
+          respond({ ok: false, reason: "Open the video itself first" });
+          break;
+        }
+        const settings = await getSettings();
+        const reply = await sendToHost({
+          type: "download",
+          url: message.url,
+          user_agent: navigator.userAgent,
+          cookies: await cookieHeaderFor(message.url, settings),
         });
-        if (granted) await setSettings({ forwardCookies: true });
-        respond({ granted });
+        respond({ ok: reply.type === "accepted", reason: reply.reason });
         break;
       }
       default:
         respond({ error: "unknown message" });
     }
-  })();
+  })().catch((error) => {
+    // Said, never swallowed. An error in here used to leave the popup
+    // waiting for an answer for ever, which on screen is a switch that has
+    // moved and a feature that has not come on.
+    respond({ ok: false, reason: String(error?.message ?? error) });
+  });
   return true; // reply arrives asynchronously
 });
 

@@ -91,11 +91,11 @@ for (const [needle, why] of FORBIDDEN) {
   check(!overlay.includes(needle), `the overlay has no ${needle}`, why);
 }
 
-// The one message it is allowed to send, and the one way it sends it.
+// The messages it is allowed to send: a video's address, or its page's.
 const sends = [...overlay.matchAll(/type:\s*"([a-zA-Z]+)"/g)].map((match) => match[1]);
 check(
-  sends.length > 0 && sends.every((type) => type === "grabVideo"),
-  "the overlay sends only grabVideo",
+  sends.length > 0 && sends.every((type) => ["grabVideo", "grabPage"].includes(type)),
+  "the overlay sends only a video or its page",
   sends.join(", ") || "it sends nothing at all",
 );
 
@@ -108,18 +108,20 @@ check(overlay.includes('attachShadow({ mode: "closed" })'), "the overlay is in a
 // ---------------------------------------------------------------------------
 
 const background = readFileSync(join(EXT, "shared", "background.js"), "utf8");
-for (const type of ["overlayHere", "overlayOff", "overlayState", "grabVideo"]) {
+for (const type of ["accessWanted", "accessAnswered", "overlayOff", "overlayState", "grabVideo", "grabPage"]) {
   check(background.includes(`case "${type}"`), `the background answers ${type}`);
 }
 
+// Asked for in the click, by the popup. From the background it is refused the
+// moment anything has been waited for, and the button never appeared.
+check(!background.includes("permissions.request("), "the background asks for no access itself");
+
 // Per-site, not everywhere. `origins: ["<all_urls>"]` in the overlay's own
-// request would make the one-site promise untrue while every test still
+// request would make the one-site promise untrue while every other test
 // passed.
-const requestAt = background.indexOf('case "overlayHere"');
-const requestEnd = background.indexOf('case "overlayOff"', requestAt);
-const overlayCase = background.slice(requestAt, requestEnd);
+const popup = readFileSync(join(EXT, "shared", "popup.js"), "utf8");
 check(
-  requestAt > 0 && !overlayCase.includes("<all_urls>"),
+  popup.includes("askFor(overlaySite, { origins: [overlaySite] })"),
   "switching the overlay on asks for one site, not every site",
 );
 
