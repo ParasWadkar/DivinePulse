@@ -2228,6 +2228,9 @@ function renderUpdate(found) {
   $("notices").hidden = false;
 }
 
+$("choose-link-app").onclick = () =>
+  invoke("choose_link_app").catch((error) => toast(String(error), true));
+
 $("check-update").onclick = async () => {
   const button = $("check-update");
   const status = $("update-status");
@@ -5586,7 +5589,10 @@ async function collectOpenedFiles() {
   // notice is for.
   const box = $("notices");
   for (const path of files) {
-    const name = path.split(/[\\/]/).pop();
+    // A magnet link calls itself what it likes, or nothing at all.
+    const name = /^magnet:/i.test(path)
+      ? new URLSearchParams(path.slice(path.indexOf("?"))).get("dn") || "That magnet link"
+      : path.split(/[\\/]/).pop();
     try {
       await invoke("add_download", { url: path, filename: null });
       continue;

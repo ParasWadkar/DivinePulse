@@ -30,6 +30,30 @@
   Rename "$INSTDIR\${NAME}" "$INSTDIR\${NAME}.old"
 !macroend
 
+; Magnet links. A browser asks Windows which program they belong to and offers
+; to open that one, so this covers every browser at once, with or without the
+; extension.
+;
+; Said in two places. The first makes DivinePulse one of the programs a person
+; can choose in Windows' settings, and is always right to say. The second is what
+; Windows goes by when nobody has chosen, and is only taken when it is free or
+; already ours: somebody whose magnet links open in another program did not
+; install this one to change that.
+!define IDM_CAPABILITIES "Software\Divine\DivinePulse\Capabilities"
+!define IDM_MAGNET_COMMAND '"$INSTDIR\divinepulse.exe" "%1"'
+
+!macro IDM_LINK_CLASS KEY
+  WriteRegStr HKCU "Software\Classes\${KEY}" "" "URL:Magnet link"
+  WriteRegStr HKCU "Software\Classes\${KEY}" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\${KEY}\DefaultIcon" "" '"$INSTDIR\divinepulse.exe",0'
+  WriteRegStr HKCU "Software\Classes\${KEY}\shell\open\command" "" '${IDM_MAGNET_COMMAND}'
+!macroend
+
+; Links are remembered by the shell until it is told that they changed.
+!macro IDM_LINKS_CHANGED
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro IDM_SET_ASIDE "idm-host.exe"
   !insertmacro IDM_SET_ASIDE "idm.exe"
@@ -40,6 +64,20 @@
   ; Whatever is still running stays until the next install clears it.
   Delete "$INSTDIR\idm-host.exe.old"
   Delete "$INSTDIR\idm.exe.old"
+  ClearErrors
+
+  !insertmacro IDM_LINK_CLASS "DivinePulse.Magnet"
+  WriteRegStr HKCU "${IDM_CAPABILITIES}" "ApplicationName" "DivinePulse"
+  WriteRegStr HKCU "${IDM_CAPABILITIES}" "ApplicationDescription" "A fast, resumable download manager."
+  WriteRegStr HKCU "${IDM_CAPABILITIES}\URLAssociations" "magnet" "DivinePulse.Magnet"
+  WriteRegStr HKCU "Software\RegisteredApplications" "DivinePulse" "${IDM_CAPABILITIES}"
+  ; HKCR is this user's and the machine's together, which is what a link opens by.
+  ReadRegStr $0 HKCR "magnet\shell\open\command" ""
+  ${If} $0 == ""
+  ${OrIf} $0 == '${IDM_MAGNET_COMMAND}'
+    !insertmacro IDM_LINK_CLASS "magnet"
+  ${EndIf}
+  !insertmacro IDM_LINKS_CHANGED
   ClearErrors
 
   DetailPrint "Registering the browser connector..."
@@ -63,6 +101,16 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ReadRegStr $0 HKCU "Software\Classes\magnet\shell\open\command" ""
+  ${If} $0 == '${IDM_MAGNET_COMMAND}'
+    DeleteRegKey HKCU "Software\Classes\magnet"
+  ${EndIf}
+  DeleteRegKey HKCU "Software\Classes\DivinePulse.Magnet"
+  DeleteRegValue HKCU "Software\RegisteredApplications" "DivinePulse"
+  DeleteRegKey HKCU "${IDM_CAPABILITIES}"
+  !insertmacro IDM_LINKS_CHANGED
+  ClearErrors
+
   ; Before the files go, because this needs idm.exe to still be there.
   ; Leaving the keys behind would point every browser at a path that no
   ; longer exists, and a browser that tries to start a missing host reports

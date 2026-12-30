@@ -917,6 +917,17 @@ fn reveal(path: String) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Opens the page of Windows' settings where a person says which program their
+/// links open in. Windows keeps that choice to itself: no program may make it.
+#[tauri::command]
+fn choose_link_app() -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg("ms-settings:defaultapps?registeredAppUser=DivinePulse")
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Where the bundled extension is, so the window can show it.
 ///
 /// The installer registers the native messaging host, which is the half a
@@ -1052,7 +1063,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // A second launch is how a double-clicked file reaches an app that
             // is already running in the tray.
-            handle_opened_files(app, opened::torrent_files(&args));
+            handle_opened_files(app, opened::openable(&args));
             reveal_window(app);
         }))
         .manage(AppState::new())
@@ -1105,6 +1116,7 @@ fn main() {
             choose_folder,
             browser_setup,
             opened_files,
+            choose_link_app,
             stage_dropped_file,
             choose_torrent_files,
             torrent_details,
@@ -1140,7 +1152,7 @@ fn main() {
             // A cold start from a double-click: the file is in this launch's
             // own arguments. A file means the user wants to see something
             // happen, so the window is not left hidden in the tray for it.
-            let files = opened::torrent_files(std::env::args());
+            let files = opened::openable(std::env::args());
             if !files.is_empty() {
                 handle_opened_files(app.handle(), files);
                 reveal_window(app.handle());

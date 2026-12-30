@@ -1,11 +1,12 @@
-//! Files the shell hands to the app: a double-clicked or dropped `.torrent`.
+//! What the shell hands to the app: a double-clicked or dropped `.torrent`, or
+//! a magnet link clicked in a browser.
 //!
 //! When Windows opens a file with a program it starts that program with the
-//! file's path as an argument. For this app that arrives in two ways: as the
+//! file's path as an argument, and a link the same way with its address. For this app that arrives in two ways: as the
 //! arguments of a fresh start, or -- when the app is already running in the
 //! tray, which is the usual case -- as the arguments of a second launch that
 //! the single-instance plugin forwards and then discards. Both go through
-//! [`torrent_files`] so they cannot disagree about what counts.
+//! [`openable`] so they cannot disagree about what counts.
 //!
 //! The paths are only ever vetted here, never opened: a path taken from a
 //! command line is not something to start reading files from on the strength
@@ -26,29 +27,42 @@ const MAX_FILES: usize = 64;
 /// and the value is shown to the user.
 const MAX_PATH_CHARS: usize = 1024;
 
-/// The `.torrent` files among a launch's arguments.
+/// Longest magnet link accepted. One with a long list of trackers runs to a few
+/// thousand characters, and Windows stops at 32 thousand for a whole command.
+const MAX_MAGNET_CHARS: usize = 16 * 1024;
+
+/// Whether an argument is a magnet link that names something to fetch.
 ///
-/// Matched on the extension, case-insensitively -- `.TORRENT` is what some
+/// Any web page can offer one, so it has to be exactly that and nothing else.
+fn is_magnet(arg: &str) -> bool {
+    arg.len() <= MAX_MAGNET_CHARS
+        && matches!(idm_torrent::Source::parse(arg), Some(idm_torrent::Source::Magnet(_)))
+}
+
+/// The magnet links and `.torrent` files among a launch's arguments.
+///
+/// A file is matched on the extension, case-insensitively -- `.TORRENT` is what some
 /// downloaders produce -- and only if the path is an existing file. The
 /// executable's own path is in the argument list too and is dropped by the
 /// extension check, which is simpler than counting arguments and cannot go
 /// wrong if the shell ever passes them differently.
-pub fn torrent_files<I, S>(args: I) -> Vec<String>
+pub fn openable<I, S>(args: I) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     args.into_iter()
         .map(|arg| arg.as_ref().trim().trim_matches('"').to_owned())
-        .filter(|arg| !arg.is_empty() && arg.chars().count() <= MAX_PATH_CHARS)
-        .filter(|arg| {
-            Path::new(arg)
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
-        })
-        .filter(|arg| Path::new(arg).is_file())
+        .filter(|arg| is_magnet(arg) || is_torrent_file(arg))
         .take(MAX_FILES)
         .collect()
+}
+
+fn is_torrent_file(arg: &str) -> bool {
+    let path = Path::new(arg);
+    arg.chars().count() <= MAX_PATH_CHARS
+        && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
+        && path.is_file()
 }
 
 /// Largest dropped file accepted.
@@ -163,22 +177,45 @@ mod tests {
     fn a_torrent_among_the_arguments_is_found() {
         let dir = tempfile::tempdir().unwrap();
         let torrent = file(dir.path(), "ubuntu.torrent");
-        let found = torrent_files(["C:\\app\\divinepulse.exe".to_owned(), torrent.clone()]);
+        let found = openable(["C:\\app\\divinepulse.exe".to_owned(), torrent.clone()]);
         assert_eq!(found, vec![torrent]);
+    }
+
+    const MAGNET: &str = "magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056";
+
+    #[test]
+    fn a_magnet_link_is_taken_whole() {
+        let long = format!("{MAGNET}&dn=A+name.torrent&tr=udp%3A%2F%2Ftracker.invalid%3A6969");
+        let with_many_trackers = format!("{MAGNET}{}", "&tr=udp%3A%2F%2Ft.invalid".repeat(200));
+        assert!(with_many_trackers.len() > MAX_PATH_CHARS);
+        for link in
+            [MAGNET.to_owned(), MAGNET.replace("magnet", "MAGNET"), long, with_many_trackers]
+        {
+            let found = openable(["C:\\app\\divinepulse.exe".to_owned(), link.clone()]);
+            assert_eq!(found, vec![link]);
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_a_magnet_link_is_not_one() {
+        let endless = format!("{MAGNET}&dn={}", "a".repeat(MAX_MAGNET_CHARS));
+        for arg in ["magnet:?dn=nothing", "magnet:", "https://a.invalid/?magnet:?xt=x", &endless] {
+            assert!(openable([arg]).is_empty(), "{arg:.60}");
+        }
     }
 
     #[test]
     fn the_extension_is_matched_without_regard_to_case() {
         let dir = tempfile::tempdir().unwrap();
         let upper = file(dir.path(), "SHOUT.TORRENT");
-        assert_eq!(torrent_files([upper.clone()]), vec![upper]);
+        assert_eq!(openable([upper.clone()]), vec![upper]);
     }
 
     #[test]
     fn other_files_and_the_executable_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let text = file(dir.path(), "notes.txt");
-        let found = torrent_files(["C:\\app\\divinepulse.exe".to_owned(), text, "--hidden".into()]);
+        let found = openable(["C:\\app\\divinepulse.exe".to_owned(), text, "--hidden".into()]);
         assert!(found.is_empty(), "{found:?}");
     }
 
@@ -186,7 +223,7 @@ mod tests {
     fn a_torrent_that_does_not_exist_is_ignored() {
         // Nothing is shown for a path that is not there; a stale shortcut or a
         // mistyped argument is not worth a notice.
-        assert!(torrent_files(["C:\\nowhere\\ghost.torrent"]).is_empty());
+        assert!(openable(["C:\\nowhere\\ghost.torrent"]).is_empty());
     }
 
     #[test]
@@ -194,14 +231,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("trick.torrent");
         std::fs::create_dir(&folder).unwrap();
-        assert!(torrent_files([folder.display().to_string()]).is_empty());
+        assert!(openable([folder.display().to_string()]).is_empty());
     }
 
     #[test]
     fn quotes_around_a_path_are_removed() {
         let dir = tempfile::tempdir().unwrap();
         let torrent = file(dir.path(), "quoted.torrent");
-        assert_eq!(torrent_files([format!("\"{torrent}\"")]), vec![torrent]);
+        assert_eq!(openable([format!("\"{torrent}\"")]), vec![torrent]);
     }
 
     #[test]
@@ -209,19 +246,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths: Vec<String> =
             (0..MAX_FILES + 20).map(|n| file(dir.path(), &format!("t{n}.torrent"))).collect();
-        assert_eq!(torrent_files(paths).len(), MAX_FILES);
+        assert_eq!(openable(paths).len(), MAX_FILES);
     }
 
     #[test]
     fn an_absurdly_long_path_is_ignored() {
         let long = format!("C:\\{}.torrent", "a".repeat(MAX_PATH_CHARS));
-        assert!(torrent_files([long]).is_empty());
+        assert!(openable([long]).is_empty());
     }
 
     #[test]
     fn nothing_at_all_is_fine() {
-        assert!(torrent_files(Vec::<String>::new()).is_empty());
-        assert!(torrent_files([""]).is_empty());
+        assert!(openable(Vec::<String>::new()).is_empty());
+        assert!(openable([""]).is_empty());
     }
 
     const TORRENT: &[u8] = b"d8:announce0:e";
@@ -233,7 +270,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = stage(dir.path(), "ubuntu.torrent", TORRENT).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), TORRENT);
-        assert_eq!(torrent_files([path.display().to_string()]).len(), 1);
+        assert_eq!(openable([path.display().to_string()]).len(), 1);
     }
 
     #[test]

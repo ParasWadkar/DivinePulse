@@ -63,8 +63,9 @@ an extension you have not approved.
 
 - **Paste a link.** Put it in the box at the top and press **Download**.
 - **From the browser.** With the extension paired and switched on, downloads
-  over 2 MB are handed to DivinePulse automatically. Smaller ones stay in the
-  browser, which is usually what you want.
+  over 2 MB are handed to DivinePulse automatically, before the browser asks
+  where to save them. Smaller ones stay in the browser, which is usually what
+  you want.
 - **Where files go.** Settings → Download folder. Files are sorted into
   subfolders by type (`Programs`, `Archives`, `Video`, and so on).
 - **Pause and resume.** The buttons next to a download's status. Closing the
@@ -74,8 +75,11 @@ an extension you have not approved.
   Alt with an arrow key while on one of its buttons. The order you see under
   **Sort: Custom** is the order waiting downloads start in. One already
   running is not stopped to make room.
-- **Torrents and magnet links.** Paste a magnet link in the same box, or
-  double-click a `.torrent`. A torrent is usually a folder of files rather than
+- **Torrents and magnet links.** Click a magnet link in any browser and choose
+  DivinePulse when it asks, paste one in the same box, or double-click a
+  `.torrent`. This needs no extension. If your magnet links already open another
+  program they stay with it: **Settings → Torrents → Choose in Windows** is where
+  to change that. A torrent is usually a folder of files rather than
   one file, so that folder is what appears in the list, and where other
   downloads show connections a torrent shows how much of the swarm is seeding
   and how much is leeching. A magnet link does not know its own name until the
