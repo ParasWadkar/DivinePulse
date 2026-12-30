@@ -179,7 +179,13 @@ async function main() {
     // over would also end up with a correct file, having thrown away
     // everything fetched before the interruption — which is exactly the
     // failure this whole feature exists to prevent.
-    const resumedLine = lines().find((line) => line.startsWith("resumed "));
+    // It is said once the download is over, which is a moment after the file
+    // has its name, so the line may still be on its way.
+    let resumedLine;
+    for (let i = 0; i < 50 && !resumedLine; i += 1) {
+      resumedLine = lines().find((line) => /^resumed .* bytes/.test(line));
+      if (!resumedLine) await sleep(100);
+    }
     const reused = Number(resumedLine?.match(/after (\d+) bytes/)?.[1] ?? 0);
     check(
       "it reuses what was already on disk rather than starting over",
