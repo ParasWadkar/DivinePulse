@@ -4,7 +4,7 @@ Companion to [speed-report.md](speed-report.md). The rivals' behaviour comes fro
 reading their published source, except for FDM and Neat, which are closed: for
 those there are only the measurements.
 
-**Changes 1 to 3 are built**, with tests, after 0.7.0. "What we do" and the line
+**Changes 1 to 3 are in 0.7.1.** Change 4 is built, with tests, but not released. "What we do" and the line
 numbers below describe 0.7.0, before them.
 
 ## What to change, in order
@@ -14,7 +14,7 @@ numbers below describe 0.7.0, before them.
 | 1 | Give up on a silent connection after 3 s | 38.5 s, or never | 1.8 s | built |
 | 2 | Keep the connections a server allows when it refuses more | 21.2 s | 4.5 s | built |
 | 3 | Take work from slow connections, by their speed and not by fixed sizes | 10.6 s | 2.7 s | built |
-| 4 | Use the first request to fetch data | | saves about one round trip per download | not tried, medium |
+| 4 | Use the first request to fetch data | 0.82 s for 1 MiB far away | 0.55 s | built |
 | 5 | Settle on fewer connections sooner when they share one limit | | at most about 2% | not tried, medium |
 | 6 | Waste less on slow torrent peers | | up to about 16% | not tried, large |
 
@@ -123,12 +123,27 @@ gains only a quarter of a second. The rule stays.
   all at once. The finished version was run against it 87 times, and every file
   came out right.
 
+- **The help for slow connections often did not start on a busy PC.** GitHub's slow
+  test machine showed it, and running the tests on a quarter of one processor
+  core showed why:
+  - in files under 16 MiB there was often no good connection to compare with;
+  - help that was called off early still used up the allowance for fetching data
+    twice;
+  - it was off altogether when the user had chosen the number of connections;
+  - several requests timing out together stretched the next wait from ten seconds
+    to two minutes;
+  - connections that were only waiting left no room for others to go round them.
+
+  All five were fixed before 0.7.1 was released.
+
 ## 4. Smaller gains
 
 - **The first request.** We ask for one byte to learn about the file
   (`PROBE_BYTES`, `crates/idm-net/src/download.rs:69`), then start. Ghost and
-  Gopeed use that reply as their first piece. It saves about one round trip,
-  which matters most for small files far away.
+  Gopeed use that reply as their first piece. **Built:** we now ask for 4 MiB and
+  keep it. Asking for 8 MiB would also cover files up to that size in one request,
+  but on a fast line it had the server send 44% more than a 16 MiB file holds,
+  against 19% with 4 MiB.
 - **Number of connections.** More is not always faster: published studies find [a
   best number for each
   path](https://arxiv.org/pdf/1707.05730), and tune it [while the transfer

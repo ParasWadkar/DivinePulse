@@ -1,0 +1,107 @@
+{
+ "measuredAt": "2026-12-30T04:58:06.124Z",
+ "sizeBytes": 67108864,
+ "rounds": 4,
+ "scenes": {
+  "uneven": {
+   "about": "one connection in four runs at a tenth of the speed",
+   "shaping": {
+    "bps": 4000000,
+    "rtt": 30,
+    "trouble": "uneven"
+   },
+   "tools": {
+    "divine-app": {
+     "name": "DivinePulse (app engine)",
+     "asked": [
+      2.5030906999999996,
+      2.6459892,
+      2.6045865000000012,
+      2.6083611
+     ],
+     "seconds": [
+      2.49,
+      2.63,
+      2.589,
+      2.591
+     ],
+     "requests": [
+      31,
+      33,
+      35,
+      35
+     ],
+     "peak": [
+      16,
+      16,
+      16,
+      16
+     ],
+     "refused": [
+      0,
+      0,
+      0,
+      0
+     ],
+     "sent": [
+      1.0202620923519135,
+      1.0201400518417358,
+      1.0171815603971481,
+      1.0170607715845108
+     ],
+     "trouble": []
+    }
+   }
+  },
+  "limit": {
+   "about": "the server refuses more than 4 connections",
+   "shaping": {
+    "bps": 4000000,
+    "rtt": 30,
+    "limit": 4
+   },
+   "tools": {
+    "divine-app": {
+     "name": "DivinePulse (app engine)",
+     "asked": [
+      4.456344900000002,
+      4.610010699999999,
+      4.453028299999998,
+      4.477419000000002
+     ],
+     "seconds": [
+      4.453,
+      4.607,
+      4.449,
+      4.474
+     ],
+     "requests": [
+      24,
+      24,
+      24,
+      24
+     ],
+     "peak": [
+      4,
+      4,
+      4,
+      4
+     ],
+     "refused": [
+      12,
+      12,
+      12,
+      12
+     ],
+     "sent": [
+      1,
+      1,
+      1,
+      1
+     ],
+     "trouble": []
+    }
+   }
+  }
+ }
+}

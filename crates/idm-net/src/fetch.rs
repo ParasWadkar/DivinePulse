@@ -180,6 +180,23 @@ pub async fn fetch_claim(
     let (response, _) = crate::auth::send(builder, config.auth.as_ref(), request.url)
         .await
         .map_err(FetchError::Request)?;
+    receive(response, claim, request.generation, writer, budget, config).await
+}
+
+/// Writes what `response` delivers into `claim`.
+///
+/// Apart from [`fetch_claim`] because one request is made before there is a
+/// claim to make it for: the download's first, which finds out what the file
+/// is and goes on to be its first piece.
+pub async fn receive(
+    response: reqwest::Response,
+    claim: &LiveClaim,
+    generation: u64,
+    writer: &WriterHandle,
+    budget: &AsyncBudget,
+    config: &FetchConfig,
+) -> Result<FetchOutcome, FetchError> {
+    let wanted = ByteRange::try_new(claim.cursor(), claim.end_soft())?;
     let facts = OwnedFacts::from_response(&response);
     let outcome = classify(wanted, &facts.as_facts());
 
@@ -207,10 +224,19 @@ pub async fn fetch_claim(
                 }
                 pending.extend_from_slice(&bytes);
 
-                let full = pending.len() >= config.chunk_target;
+                // The first request is made before anybody knows how the file
+                // will be divided, so its answer can run on into what other
+                // connections are fetching.
+                let room = claim.end_hard().saturating_sub(offset);
+                let too_much = pending.len() as u64 > room;
+                if too_much {
+                    pending.truncate(room as usize);
+                }
+
+                let full = pending.len() >= config.chunk_target || too_much;
                 let stale = last_flush.elapsed() >= config.partial_flush_after;
                 if full || stale {
-                    offset = flush(&mut pending, offset, request, claim, writer, budget).await?;
+                    offset = flush(&mut pending, offset, generation, claim, writer, budget).await?;
                     last_flush = Instant::now();
                 }
 
@@ -232,14 +258,14 @@ pub async fn fetch_claim(
                 // Keep what did arrive -- those bytes are valid and paid for --
                 // then report the failure so the residue can be requeued.
                 let written = offset.saturating_sub(delivered.start());
-                let _ = flush(&mut pending, offset, request, claim, writer, budget).await;
+                let _ = flush(&mut pending, offset, generation, claim, writer, budget).await;
                 return Err(FetchError::Body { written, source });
             }
             None => break,
         }
     }
 
-    offset = flush(&mut pending, offset, request, claim, writer, budget).await?;
+    offset = flush(&mut pending, offset, generation, claim, writer, budget).await?;
 
     let stop = if claim.end_soft() < soft_end_at_start {
         FetchStop::StolenFrom
@@ -260,7 +286,7 @@ pub async fn fetch_claim(
 async fn flush(
     pending: &mut BytesMut,
     offset: u64,
-    request: &SegmentRequest<'_>,
+    generation: u64,
     claim: &LiveClaim,
     writer: &WriterHandle,
     budget: &AsyncBudget,
@@ -275,7 +301,7 @@ async fn flush(
     // to the disk, and awaiting here is what closes the TCP window.
     let permit = budget.acquire(len).await;
 
-    let job = WriteJob::new(request.generation, offset, bytes).with_permit(permit);
+    let job = WriteJob::new(generation, offset, bytes).with_permit(permit);
     writer.write(job).map_err(FetchError::Write)?;
     claim.advance(len);
     Ok(offset + len)

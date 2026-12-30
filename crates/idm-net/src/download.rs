@@ -49,28 +49,28 @@ use crate::budget::AsyncBudget;
 use crate::client::{HttpConfig, LanePool, lane_topology};
 use crate::crew::Crew;
 use crate::facts::OwnedFacts;
-use crate::fetch::{FetchConfig, FetchOutcome, FetchStop, SegmentRequest, fetch_claim};
+use crate::fetch::{FetchConfig, FetchOutcome, FetchStop, SegmentRequest, fetch_claim, receive};
 use crate::mirror::{Source, Sources};
 
-/// How much the probe asks for: one byte.
+/// How much is asked for when the only question is about the file: whether the
+/// server sends it in parts, how long it is, what it is called.
 ///
-/// This used to be a megabyte, with a comment saying it "doubles as the
-/// first segment, so no round trip is wasted learning the file's shape".
-/// It never did. The response is read for its headers, its filename and
-/// its `Content-Range`, and then dropped at the match below — `classify`
-/// returns `Ranged { got, .. }` and the caller discards `got`. So the
-/// megabyte was fetched, paid for, and thrown away on every download.
-/// Measured on loopback it was 42ms of a 131ms transfer.
-///
-/// One byte asks the only question the probe actually has: does this
-/// server honour a range, and what does `Content-Range` say the total is.
-/// `classify` reads `requested.start()` and never its length, so nothing
-/// downstream can tell the difference.
-///
-/// Making the old comment true instead — feeding the body in as the first
-/// segment — is the better end state and a much larger change: at probe
-/// time there is no part file, no journal and no ledger to write it into.
+/// It was a megabyte once, fetched and thrown away on every download: 42 ms
+/// of a 131 ms transfer on loopback.
 const PROBE_BYTES: u64 = 1;
+
+/// How much is asked for when the file is wanted as well.
+///
+/// The answer to the same question then goes on to be the first piece of the
+/// file, over a connection that is already open, and a file no longer than
+/// this takes one request altogether.
+///
+/// More would save a second request for files up to 8 MiB, which one
+/// connection fetches too. But a file of 16 MiB is fetched in pieces of one,
+/// and what the server has sent beyond the first by the time it is stopped is
+/// paid for: asking for 8 MiB had it send 44% more than the file on a fast
+/// line. From 64 MiB up a piece is at least this long and nothing is wasted.
+const OPENING_BYTES: u64 = 4 << 20;
 
 /// The end-to-end limit on a request whose body may be the entire file.
 ///
@@ -547,6 +547,7 @@ fn host_and_port(url: &str) -> Option<(String, u16)> {
 async fn probe_over_best_transport(
     config: &DownloadConfig,
     remembered: Option<bool>,
+    first: u64,
 ) -> Result<(Answer, Option<bool>), DownloadError> {
     let with_h3 = |yes: bool| {
         let mut copy = config.clone();
@@ -560,21 +561,21 @@ async fn probe_over_best_transport(
     let could_be_h3 = config.url.starts_with("https://");
 
     match config.http3 {
-        _ if !could_be_h3 => Ok((ask(&with_h3(false)).await?, None)),
-        Http3::Never => Ok((ask(&with_h3(false)).await?, None)),
+        _ if !could_be_h3 => Ok((ask(&with_h3(false), first).await?, None)),
+        Http3::Never => Ok((ask(&with_h3(false), first).await?, None)),
         // Insisting is a statement, not a measurement, so it teaches the
         // profile nothing.
-        Http3::Insist => Ok((ask(&with_h3(true)).await?, None)),
+        Http3::Insist => Ok((ask(&with_h3(true), first).await?, None)),
         Http3::Race => match remembered {
             // Already known. A profile is only trusted on the network it was
             // learned on and for a week, so this is not a permanent verdict.
-            Some(known) => Ok((ask(&with_h3(known)).await?, None)),
+            Some(known) => Ok((ask(&with_h3(known), first).await?, None)),
             None => {
                 let mut racers = tokio::task::JoinSet::new();
                 let h3 = with_h3(true);
                 let tcp = with_h3(false);
-                racers.spawn(async move { (true, ask(&h3).await) });
-                racers.spawn(async move { (false, ask(&tcp).await) });
+                racers.spawn(async move { (true, ask(&h3, first).await) });
+                racers.spawn(async move { (false, ask(&tcp, first).await) });
 
                 // First *success* wins, not first to finish: h3 failing fast
                 // against a host that has never heard of it is the expected
@@ -623,30 +624,38 @@ async fn probe_over_best_transport(
 }
 
 pub async fn probe(config: &DownloadConfig) -> Result<Target, DownloadError> {
-    match ask(config).await? {
-        Answer::Ranged(target) => Ok(*target),
+    match ask(config, PROBE_BYTES).await? {
+        Answer::Ranged(opening) => Ok(opening.target),
         Answer::Refused { error, .. } => Err(error),
     }
 }
 
 /// What the server calls the file, whether or not it can send it in parts.
 pub async fn server_filename(config: &DownloadConfig) -> Option<String> {
-    match ask(config).await.ok()? {
-        Answer::Ranged(target) => Some(target.filename),
+    match ask(config, PROBE_BYTES).await.ok()? {
+        Answer::Ranged(opening) => Some(opening.target.filename),
         Answer::Refused { whole, .. } => whole.map(|whole| whole.filename),
     }
 }
 
-/// What came of asking for the first byte.
+/// What came of asking for the start of the file.
 enum Answer {
     /// The file can be fetched in parts, from anywhere in it.
-    Ranged(Box<Target>),
+    Ranged(Box<Opening>),
     /// It cannot, and why.
     Refused {
         error: DownloadError,
         /// The whole file, already on its way, where that is what came back.
         whole: Option<Box<Whole>>,
     },
+}
+
+/// A file that can be fetched in parts, and the first of them on its way.
+struct Opening {
+    target: Target,
+    response: reqwest::Response,
+    /// What the response says it holds, which may be less than was asked for.
+    holds: ByteRange,
 }
 
 /// A response that is the entire file, from its first byte.
@@ -656,7 +665,8 @@ struct Whole {
     filename: String,
 }
 
-async fn ask(config: &DownloadConfig) -> Result<Answer, DownloadError> {
+/// Asks for the first `first` bytes, and with them everything about the file.
+async fn ask(config: &DownloadConfig, first: u64) -> Result<Answer, DownloadError> {
     let trace = std::env::var_os("IDM_TRACE_PHASES").is_some();
     let began = Instant::now();
     let resolver = crate::client::redirect_resolver(&config.http)?;
@@ -666,7 +676,7 @@ async fn ask(config: &DownloadConfig) -> Result<Answer, DownloadError> {
             began.elapsed().as_secs_f64() * 1000.0
         );
     }
-    let requested = ByteRange::try_new(0, PROBE_BYTES)?;
+    let requested = ByteRange::try_new(0, first)?;
 
     let mut request = crate::client::request_version(
         resolver.get(&config.url).header(RANGE, requested.to_range_header()?),
@@ -719,8 +729,8 @@ async fn ask(config: &DownloadConfig) -> Result<Answer, DownloadError> {
     let filename = filename_for(config, &response, &facts);
 
     let error = match outcome {
-        ProbeOutcome::Ranged { total, validator, .. } => {
-            return Ok(Answer::Ranged(Box::new(Target {
+        ProbeOutcome::Ranged { got, total, validator } => {
+            let target = Target {
                 pinned_url: facts.final_url.clone(),
                 http_version: facts.http_version.clone(),
                 total,
@@ -729,7 +739,8 @@ async fn ask(config: &DownloadConfig) -> Result<Answer, DownloadError> {
                 filename,
                 facts,
                 probe_rtt,
-            })));
+            };
+            return Ok(Answer::Ranged(Box::new(Opening { target, response, holds: got })));
         }
         ProbeOutcome::SingleStreamFromZero { .. } => DownloadError::NoRangeSupport,
         ProbeOutcome::SingleStreamUnknownLength | ProbeOutcome::NeedsSuffixProbe { .. } => {
@@ -1059,10 +1070,19 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     // looked up before the probe because the probe is the thing that has to
     // choose a transport.
     let remembered_h3 = remembered_h3_preference(config);
-    let (answer, h3_raced) = probe_over_best_transport(config, remembered_h3).await?;
+    // Part of the file being here already means its beginning most likely is.
+    let begun = config
+        .filename
+        .as_ref()
+        .is_some_and(|name| with_extension(&config.output_dir.join(name), "idmjrn").exists());
+    let first = if begun { PROBE_BYTES } else { OPENING_BYTES };
+    let (answer, h3_raced) = probe_over_best_transport(config, remembered_h3, first).await?;
     phase("probed");
-    let target = match answer {
-        Answer::Ranged(target) => *target,
+    let (target, mut opening) = match answer {
+        Answer::Ranged(opening) => {
+            let Opening { target, response, holds } = *opening;
+            (target, (!begun).then_some((response, holds)))
+        }
         Answer::Refused { error, whole } if one_connection_may_do(&error) => {
             return download_whole(config, error, whole, started, on_progress).await;
         }
@@ -1418,6 +1438,17 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                 Action::Idle(_) => break,
             };
 
+            // The first piece is already arriving, unless the start of the file
+            // turned out not to be wanted. Hanging up on it is right then.
+            let mut range = range;
+            let arriving = opening.take().filter(|_| kind == "gap" && range.start() == 0);
+            if let Some((_, holds)) = &arriving
+                && holds.end() < range.end()
+            {
+                ledger.release(range.with_start(holds.end()));
+                range = range.with_end(holds.end());
+            }
+
             if range.is_empty() {
                 break;
             }
@@ -1452,13 +1483,23 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                 // Dropping the fetch where it stands is safe: the cursor only
                 // moves once bytes are with the writer, so what it says is
                 // true wherever this stops.
-                tokio::select! {
+                let fetching = async {
+                    match arriving {
+                        Some((response, _)) => {
+                            receive(response, &claim, 1, &handle, &budget, &fetch_config).await
+                        }
+                        None => {
+                            fetch_claim(&lane, &request, &claim, &handle, &budget, &fetch_config)
+                                .await
+                        }
+                    }
+                };
+                let outcome = tokio::select! {
                     biased;
-                    outcome = fetch_claim(
-                        &lane, &request, &claim, &handle, &budget, &fetch_config,
-                    ) => (claim, Some(outcome)),
-                    () = cut.notified() => (claim, None),
-                }
+                    outcome = fetching => Some(outcome),
+                    () = cut.notified() => None,
+                };
+                (claim, outcome)
             });
         }
 

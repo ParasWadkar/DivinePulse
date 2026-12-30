@@ -538,3 +538,6 @@ release but a build with `trial-fixes.patch` applied and all three fixes on.
 `new` has them, `old` is 0.7.0, and the number is the file size in MiB.
 `without-the-rule` is `new` helping slow connections all the time instead of only
 when the total speed has dropped. It is there to show what that rule is worth.
+`0.7.1` is the code as released and `first-request` is that code keeping the first
+reply as the first piece. `un1` and `un2` are the two versions taking turns at the
+uneven and refusing scenes, 64 MiB, because a first run made one look slower.

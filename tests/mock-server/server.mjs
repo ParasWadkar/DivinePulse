@@ -952,6 +952,19 @@ const routes = {
     },
   },
 
+  "/answers-once": {
+    description:
+      "Sends the range the first request asks for and 410 to every one after it. A file short " +
+      "enough for one connection has to come out of that first answer.",
+    handler: (req, res, url) => {
+      if (bumpHits("answers-once") > 1) {
+        res.writeHead(410, { "Content-Length": "0" });
+        return res.end();
+      }
+      return serveHonestly(req, res, sizeFromQuery(url));
+    },
+  },
+
   "/auth-basic": {
     description:
       "401 with a Basic challenge until the right password arrives, then serves the file " +

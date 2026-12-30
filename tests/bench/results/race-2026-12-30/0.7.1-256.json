@@ -1,0 +1,81 @@
+{
+ "measuredAt": "2026-12-30T04:59:33.107Z",
+ "sizeBytes": 268435456,
+ "rounds": 2,
+ "scenes": {
+  "capped": {
+   "about": "each connection held to 4 MB/s, 30 ms away",
+   "shaping": {
+    "bps": 4000000,
+    "rtt": 30
+   },
+   "tools": {
+    "divine-app": {
+     "name": "DivinePulse (app engine)",
+     "asked": [
+      4.5714067,
+      4.4162345
+     ],
+     "seconds": [
+      4.563,
+      4.413
+     ],
+     "requests": [
+      33,
+      33
+     ],
+     "peak": [
+      16,
+      16
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1.0000000037252903,
+      1.0000000037252903
+     ],
+     "trouble": []
+    }
+   }
+  },
+  "far": {
+   "about": "each connection held to 4 MB/s, 250 ms away",
+   "shaping": {
+    "bps": 4000000,
+    "rtt": 250
+   },
+   "tools": {
+    "divine-app": {
+     "name": "DivinePulse (app engine)",
+     "asked": [
+      5.086835899999998,
+      5.070938599999998
+     ],
+     "seconds": [
+      5.083,
+      5.053
+     ],
+     "requests": [
+      33,
+      33
+     ],
+     "peak": [
+      16,
+      16
+     ],
+     "refused": [
+      0,
+      0
+     ],
+     "sent": [
+      1.0000000037252903,
+      1.0000000037252903
+     ],
+     "trouble": []
+    }
+   }
+  }
+ }
+}

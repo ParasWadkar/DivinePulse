@@ -1,0 +1,6 @@
+
+capped: each connection held to 4 MB/s, 30 ms away
+  DivinePulse (app engine)                4.56 s    58.8 MB/s  (4.41-4.56)  asked 4.57  33 requests, 16 at once, sent 100%
+
+far: each connection held to 4 MB/s, 250 ms away
+  DivinePulse (app engine)                5.08 s    52.8 MB/s  (5.05-5.08)  asked 5.09  33 requests, 16 at once, sent 100%

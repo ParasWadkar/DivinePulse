@@ -231,6 +231,37 @@ async fn a_partial_file_is_not_thrown_away_because_one_answer_ignored_the_range(
     assert_file_matches(&report.path, total);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_file_takes_one_request() {
+    let server = MockServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let total = 3 << 20;
+    let mut config =
+        DownloadConfig::new(server.url(&format!("/answers-once?size={total}")), dir.path());
+    config.pin_edges = false;
+    let report = download(&config).await.expect("everything was in the first answer");
+    assert_eq!(report.stats.requests, 1);
+    assert_file_matches(&report.path, total);
+    assert_nothing_left_over(dir.path());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_answer_stops_where_the_next_piece_begins() {
+    // It was asked for before the file was divided, so it can hold more than
+    // the first piece, less than it, or exactly the file.
+    let server = MockServer::start();
+    for (total, connections) in [(9 << 20, 16), (40 << 20, 1), (4 << 20, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            DownloadConfig::new(server.url(&format!("/honest?size={total}")), dir.path());
+        config.pin_edges = false;
+        config.fixed_connections = Some(connections);
+        let report = download(&config).await.expect("download should succeed");
+        assert_file_matches(&report.path, total);
+        assert_nothing_left_over(dir.path());
+    }
+}
+
 /// Downloads 12 MiB from a server that misbehaves as `query` says, and hands
 /// back how it went and how long it took.
 ///

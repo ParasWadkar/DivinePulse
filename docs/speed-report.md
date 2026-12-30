@@ -19,9 +19,11 @@ four of the seven scenes, two of which it used to lose badly:
 - **Servers that behave:** as fast as before.
 
 It is about 2% behind on a limit shared by all connections, where a single plain
-connection wins. With no limits at all, on the same PC, that wins too.
+connection wins. With no limits at all, on the same PC, that wins too, and Gopeed
+and AB DM were also slightly ahead of us there.
 
-The fixes are in 0.7.1. Version 0.7.0 has none of them.
+The fixes are in 0.7.1. Version 0.7.0 has none of them. A fourth change, for small
+files, is built but in no release yet: see [Smaller files](#smaller-files).
 
 ## Results
 
@@ -57,6 +59,28 @@ taken again, so small gaps between them and the first column mean little.
 
 The rivals were not raced at this size.
 
+### Smaller files
+
+The fourth change makes the server's first reply the first piece of the file.
+Before it, that reply was only used to learn about the file. Seconds, 0.7.1
+against the same code with the change:
+
+| Server | 1 MiB, 0.7.1 | 1 MiB, changed | 16 MiB, 0.7.1 | 16 MiB, changed |
+|---|---|---|---|---|
+| Each connection capped | 0.38 | **0.33** | 0.42 | 0.41 |
+| One limit shared by all | 0.15 | **0.10** | 1.09 | 1.08 |
+| Far away (250 ms) | 0.82 | **0.55** | 0.85 | 0.85 |
+| No limits, same PC | 0.04 | 0.04 | 0.09 | 0.07 |
+
+- **Files up to 4 MiB take one request instead of two**, which saves one round
+  trip. The farther the server, the more that is worth.
+- **Larger files take the same time as before**, at 16, 64 and 256 MiB.
+- **It can cost data.** With no limits, a 16 MiB file had 19% more sent than it
+  holds, because the server was ahead of us when we stopped it. In the other
+  scenes, and from 64 MiB up, there was next to none.
+
+The rivals were not raced at these sizes either.
+
 Torrents were compared separately: qBittorrent was about 16% ahead. See
 [the benchmark notes](../tests/bench/results/README.md).
 
@@ -74,6 +98,9 @@ Torrents were compared separately: qBittorrent was about 16% ahead. See
   rounds and the single connection had one.
 - Second race: medians of five rounds, three for the larger file. The old version
   had two rounds with the larger file, and the slower of the two is shown.
+- Smaller files: medians of five rounds.
+- 0.7.1 as released also has a later fix for busy PCs. Raced again with it, every
+  scene came out within the usual spread of the first column.
 
 ## What this does not show
 

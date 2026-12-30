@@ -1,0 +1,6 @@
+
+uneven: one connection in four runs at a tenth of the speed
+  DivinePulse (app engine)                2.59 s    25.9 MB/s  (2.49-2.63)  asked 2.61  35 requests, 16 at once, sent 102%
+
+limit: the server refuses more than 4 connections
+  DivinePulse (app engine)                4.47 s    15.0 MB/s  (4.45-4.61)  asked 4.48  24 requests, 4 at once, sent 100%

@@ -1,0 +1,21 @@
+
+capped: each connection held to 4 MB/s, 30 ms away
+  DivinePulse (app engine)                1.23 s    54.7 MB/s  (1.21-1.37)  asked 1.23  17 requests, 16 at once, sent 100%
+
+shared: 16 MB/s for all connections together, 30 ms away
+  DivinePulse (app engine)                4.23 s    15.9 MB/s  (4.22-4.24)  asked 4.23  19 requests, 16 at once, sent 100%
+
+far: each connection held to 4 MB/s, 250 ms away
+  DivinePulse (app engine)                1.65 s    40.6 MB/s  (1.65-1.66)  asked 1.66  17 requests, 16 at once, sent 100%
+
+uneven: one connection in four runs at a tenth of the speed
+  DivinePulse (app engine)                2.65 s    25.3 MB/s  (2.52-2.81)  asked 2.66  36 requests, 16 at once, sent 102%
+
+stall: one connection in four goes silent after a second
+  DivinePulse (app engine)                1.79 s    37.4 MB/s  (1.77-1.81)  asked 1.80  23 requests, 16 at once, sent 100%
+
+limit: the server refuses more than 4 connections
+  DivinePulse (app engine)                4.41 s    15.2 MB/s  (4.41-4.53)  asked 4.41  25 requests, 4 at once, sent 100%
+
+open: no limits, same machine
+  DivinePulse (app engine)                0.15 s   438.6 MB/s  (0.14-0.16)  asked 0.16  17 requests, 13 at once, sent 100%
