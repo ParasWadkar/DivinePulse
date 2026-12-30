@@ -40,7 +40,12 @@ pub struct MockServer {
 impl MockServer {
     /// Starts the server and waits for it to report its bound port.
     pub fn start() -> Self {
-        Self::start_script("server.mjs")
+        Self::start_script("server.mjs", &[])
+    }
+
+    /// The same, speaking HTTP/2 and nothing else.
+    pub fn start_h2() -> Self {
+        Self::start_script("server.mjs", &["--h2"])
     }
 
     /// The forward proxy, which demands a password before it serves
@@ -50,16 +55,17 @@ impl MockServer {
     /// reached differently: it receives the absolute-form request line, and
     /// a route on the ordinary server could never tell the two apart.
     pub fn start_proxy() -> Self {
-        Self::start_script("proxy.mjs")
+        Self::start_script("proxy.mjs", &[])
     }
 
-    fn start_script(name: &str) -> Self {
+    fn start_script(name: &str, more: &[&str]) -> Self {
         let script = named_script(name);
         assert!(Path::new(&script).is_file(), "script missing: {script:?}");
 
         let mut child = Command::new("node")
             .arg(&script)
             .args(["--port", "0"])
+            .args(more)
             .stdout(Stdio::piped())
             // Captured rather than discarded: when startup fails, whatever the
             // child wrote here is the only explanation available, and nulling

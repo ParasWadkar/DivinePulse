@@ -31,9 +31,11 @@
 //! wrong place — and transparent decoding would hide that completely.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::edges::{self, Lookup, Reach};
 use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderValue};
 use reqwest::{Client, ClientBuilder};
 
@@ -145,6 +147,12 @@ pub struct HttpConfig {
     /// at which a Digest nonce could be obtained and answered. A proxy that
     /// insists on Digest is reported rather than silently retried.
     pub proxy_auth: Option<crate::auth::HttpCredential>,
+    /// Where every host is said to be, instead of asking DNS. For tests: there
+    /// is no other way to have a server with an address that does not work.
+    pub addresses: Option<Arc<[SocketAddr]>>,
+    /// Speak HTTP/2 without agreeing on it first. For tests as well: that is
+    /// agreed on inside TLS, which a test server does without.
+    pub http2_unasked: bool,
 }
 
 impl Default for HttpConfig {
@@ -171,6 +179,8 @@ impl Default for HttpConfig {
             proxy: ProxyMode::default(),
             auth: None,
             proxy_auth: None,
+            addresses: None,
+            http2_unasked: false,
         }
     }
 }
@@ -277,6 +287,8 @@ fn base_builder(config: &HttpConfig, role: Role) -> Result<ClientBuilder, Client
         .http3_send_window(config.h3_send_window);
     let builder = if config.h3_congestion_bbr { builder.http3_congestion_bbr() } else { builder };
 
+    let builder = if config.http2_unasked { builder.http2_prior_knowledge() } else { builder };
+
     let builder = match role {
         // Follow redirects once, to learn where the file really lives.
         Role::Resolver => builder.redirect(reqwest::redirect::Policy::limited(10)),
@@ -310,7 +322,23 @@ fn base_builder(config: &HttpConfig, role: Role) -> Result<ClientBuilder, Client
 
 /// A client that follows redirects, used once to resolve the user's URL.
 pub fn redirect_resolver(config: &HttpConfig) -> Result<Client, ClientError> {
-    base_builder(config, Role::Resolver)?.build().map_err(ClientError::Build)
+    Ok(prober(config, 0)?.0)
+}
+
+/// The same, watched, and starting `skip` addresses further down the list than
+/// it otherwise would: for asking again when the first ones do not answer.
+pub(crate) fn prober(
+    config: &HttpConfig,
+    skip: usize,
+) -> Result<(Client, Reach, Lookup), ClientError> {
+    let reach = Reach::default();
+    let lookup = Lookup::new(skip, config.addresses.clone());
+    let client = base_builder(config, Role::Resolver)?
+        .connector_layer(reach.clone())
+        .dns_resolver(lookup.clone())
+        .build()
+        .map_err(ClientError::Build)?;
+    Ok((client, reach, lookup))
 }
 
 /// One independent connection lane.
@@ -319,6 +347,7 @@ pub struct Lane {
     pub id: LaneId,
     client: Client,
     pinned: Option<IpAddr>,
+    reach: Reach,
 }
 
 impl Lane {
@@ -337,21 +366,28 @@ impl Lane {
 pub struct LanePool {
     lanes: Vec<Lane>,
     cursor: AtomicUsize,
+    config: HttpConfig,
+    /// Where lanes may be sent, when they are sent anywhere in particular.
+    edges: Option<Edges>,
 }
+
+#[derive(Debug)]
+struct Edges {
+    host: String,
+    addresses: Vec<SocketAddr>,
+}
+
+/// How long the slowest lane may take to connect, against the quickest.
+///
+/// The addresses of one host are as a rule about equally far away, and being
+/// wrong costs a handshake with one of the others.
+const SLOWEST_TO_CONNECT: u32 = 4;
+const SOONEST_TO_GIVE_UP: Duration = Duration::from_millis(500);
 
 impl LanePool {
     /// Builds `count` lanes with no address pinning.
     pub fn new(config: &HttpConfig, count: u16) -> Result<Self, ClientError> {
-        let count = count.max(1);
-        let mut lanes = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            lanes.push(Lane {
-                id: LaneId(index),
-                client: base_builder(config, Role::Segment)?.build().map_err(ClientError::Build)?,
-                pinned: None,
-            });
-        }
-        Ok(Self { lanes, cursor: AtomicUsize::new(0) })
+        Self::build(config, count, None)
     }
 
     /// Builds lanes pinned to distinct resolved addresses where possible.
@@ -359,26 +395,112 @@ impl LanePool {
     /// A CDN hostname usually resolves to several edge addresses, and distinct
     /// edges often mean distinct token buckets — so spreading lanes across them
     /// can lift the per-IP ceiling that would otherwise cap the whole download.
-    /// Addresses are reused cyclically when there are fewer of them than lanes.
+    /// Addresses are reused cyclically when there are fewer of them than lanes,
+    /// and ones known not to answer are left out while there are others.
     pub async fn pinned_to_edges(
         config: &HttpConfig,
         host: &str,
         port: u16,
         count: u16,
     ) -> Result<Self, ClientError> {
-        let addresses = resolve_all(host, port).await?;
-        let count = count.max(1);
-        let mut lanes = Vec::with_capacity(count as usize);
-
-        for index in 0..count {
-            let address = addresses[index as usize % addresses.len()];
-            let client = base_builder(config, Role::Segment)?
-                .resolve(host, address)
-                .build()
-                .map_err(ClientError::Build)?;
-            lanes.push(Lane { id: LaneId(index), client, pinned: Some(address.ip()) });
+        let found = match &config.addresses {
+            Some(known) => known.to_vec(),
+            None => resolve_all(host, port).await?,
+        };
+        let mut addresses = edges::best_first(found);
+        let working = addresses.iter().filter(|a| !edges::was_unreachable(a.ip())).count();
+        if working > 0 {
+            addresses.truncate(working);
         }
-        Ok(Self { lanes, cursor: AtomicUsize::new(0) })
+        Self::build(config, count, Some(Edges { host: host.to_owned(), addresses }))
+    }
+
+    fn build(config: &HttpConfig, count: u16, edges: Option<Edges>) -> Result<Self, ClientError> {
+        let mut pool =
+            Self { lanes: Vec::new(), cursor: AtomicUsize::new(0), config: config.clone(), edges };
+        for index in 0..count.max(1) {
+            let address = pool
+                .edges
+                .as_ref()
+                .map(|edges| edges.addresses[index as usize % edges.addresses.len()]);
+            let lane = pool.lane(LaneId(index), address)?;
+            pool.lanes.push(lane);
+        }
+        Ok(pool)
+    }
+
+    fn lane(&self, id: LaneId, address: Option<SocketAddr>) -> Result<Lane, ClientError> {
+        let reach = Reach::default();
+        let mut builder = base_builder(&self.config, Role::Segment)?.connector_layer(reach.clone());
+        if let (Some(edges), Some(address)) = (&self.edges, address) {
+            builder = builder.resolve(&edges.host, address);
+        }
+        let client = builder.build().map_err(ClientError::Build)?;
+        Ok(Lane { id, client, pinned: address.map(|address| address.ip()), reach })
+    }
+
+    /// Moves lanes whose address does not answer to one that does.
+    ///
+    /// `alone` is how long to wait when no lane has got through yet and there
+    /// is nothing to compare with. Returns the lanes moved; what was asked of
+    /// them is still waiting on the old connection.
+    pub fn move_off_dead_edges(&mut self, alone: Duration) -> Vec<LaneId> {
+        let Some(edges) = self.edges.as_ref().filter(|edges| edges.addresses.len() > 1) else {
+            return Vec::new();
+        };
+        let quickest = self.lanes.iter().filter_map(|lane| lane.reach.took()).min();
+        let patience =
+            quickest.map_or(alone, |took| (took * SLOWEST_TO_CONNECT).max(SOONEST_TO_GIVE_UP));
+
+        let mut moved = Vec::new();
+        for at in 0..self.lanes.len() {
+            let Some(dead) = self.lanes[at].pinned else { continue };
+            if !self.lanes[at].reach.is_getting_nowhere(patience) {
+                continue;
+            }
+            edges::could_not_reach(dead);
+            // One a lane has got through to, and the least used of those. Or
+            // the next on the list, when nobody has got through to anything.
+            let used = |ip: IpAddr| self.lanes.iter().filter(|l| l.pinned == Some(ip)).count();
+            let proven = |ip: IpAddr| {
+                self.lanes.iter().any(|l| l.pinned == Some(ip) && l.reach.took().is_some())
+            };
+            let here = edges.addresses.iter().position(|a| a.ip() == dead).unwrap_or(0);
+            let count = edges.addresses.len();
+            let next = (1..count)
+                .map(|step| edges.addresses[(here + step) % count])
+                .filter(|address| address.ip() != dead)
+                .min_by_key(|address| {
+                    let ip = address.ip();
+                    (!proven(ip), edges::was_unreachable(ip), used(ip))
+                });
+            let id = self.lanes[at].id;
+            if let Some(next) = next
+                && let Ok(lane) = self.lane(id, Some(next))
+            {
+                tracing::info!(%dead, instead = %next.ip(), "an address of this server does not answer");
+                self.lanes[at] = lane;
+                moved.push(id);
+            }
+        }
+        moved
+    }
+
+    /// Gives a lane a new connection, and to somewhere else if it never had one
+    /// that is known to have been made. Over HTTP/3 none is.
+    ///
+    /// Over HTTP/2 everything a lane does shares one, and a connection that has
+    /// died without a word would be handed the next request as well.
+    pub fn renew(&mut self, id: LaneId) {
+        let Some(at) = self.lanes.iter().position(|lane| lane.id == id) else { return };
+        let onwards = usize::from(self.lanes[at].reach.took().is_none());
+        let address = self.edges.as_ref().map(|edges| {
+            let here = edges.addresses.iter().position(|a| Some(a.ip()) == self.lanes[at].pinned);
+            edges.addresses[(here.unwrap_or(0) + onwards) % edges.addresses.len()]
+        });
+        if let Ok(lane) = self.lane(id, address) {
+            self.lanes[at] = lane;
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -401,6 +523,16 @@ impl LanePool {
     pub fn next_lane(&self) -> &Lane {
         let index = self.cursor.fetch_add(1, Ordering::Relaxed) % self.lanes.len();
         &self.lanes[index]
+    }
+
+    /// The next lane that is not to be avoided, or simply the next if all are.
+    pub fn next_lane_but(&self, avoid: impl Fn(LaneId) -> bool) -> &Lane {
+        let first = self.next_lane();
+        let at = self.lanes.iter().position(|lane| lane.id == first.id).unwrap_or(0);
+        (0..self.lanes.len())
+            .map(|step| &self.lanes[(at + step) % self.lanes.len()])
+            .find(|lane| !avoid(lane.id))
+            .unwrap_or(first)
     }
 
     /// How many distinct edge addresses the lanes cover.

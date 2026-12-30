@@ -12,6 +12,7 @@ pub mod checksum;
 pub mod client;
 mod crew;
 pub mod download;
+pub mod edges;
 pub mod facts;
 pub mod fetch;
 pub mod ftp;

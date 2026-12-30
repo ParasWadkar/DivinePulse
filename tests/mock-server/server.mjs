@@ -10,11 +10,12 @@
 // and a misordered or misplaced write shows up immediately as a content
 // mismatch rather than merely a wrong length.
 //
-//   node server.mjs [--port 8080]
+//   node server.mjs [--port 8080] [--h2]
 //
 // GET /_routes for the machine-readable route list.
 
 import { createServer } from "node:http";
+import { createServer as createHttp2Server } from "node:http2";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 
@@ -283,6 +284,9 @@ function basicExpected() {
   return "Basic " + Buffer.from(AUTH_USER + ":" + AUTH_PASS).toString("base64");
 }
 
+
+/** The connections that `/one-in-four` was asked for pieces over, in order. */
+const connectionsSeen = [];
 
 /** How many answers from `/one-in-four` are being sent at this moment. */
 let openNow = 0;
@@ -902,7 +906,8 @@ const routes = {
     description:
       "One request in four goes wrong and the rest are fine: `?trouble=silent` stops sending " +
       "after 200 KB and says nothing more, `?trouble=mute` never answers at all, and " +
-      "`?trouble=slow` runs at a twentieth of the speed. Without `trouble`, `?most=` refuses " +
+      "`?trouble=slow` runs at a twentieth of the speed. With `?trouble=connection` it is one " +
+      "connection in place of one request: nothing asked over the second is answered. Without `trouble`, `?most=` refuses " +
       "whatever is over that many at once with a 503. Each connection gets `?bps=`.",
     handler: (req, res, url) => {
       const total = sizeFromQuery(url);
@@ -918,8 +923,13 @@ const routes = {
         return res.end();
       }
       openNow += 1;
-      const trouble =
-        bumpHits("one-in-four") % 4 === 2 ? url.searchParams.get("trouble") : null;
+      const asked = url.searchParams.get("trouble");
+      let trouble = bumpHits("one-in-four") % 4 === 2 ? asked : null;
+      if (asked === "connection") {
+        const connection = req.stream?.session ?? req.socket;
+        if (!connectionsSeen.includes(connection)) connectionsSeen.push(connection);
+        trouble = connectionsSeen.indexOf(connection) === 1 ? "mute" : null;
+      }
       const bps = Number(url.searchParams.get("bps") ?? 4_000_000) / (trouble === "slow" ? 20 : 1);
       const quietAt = trouble === "silent" ? span.start + 200_000 : Infinity;
 
@@ -1363,7 +1373,8 @@ const routes = {
   },
 };
 
-const server = createServer((req, res) => {
+const makeServer = process.argv.includes("--h2") ? createHttp2Server : createServer;
+const server = makeServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host ?? "localhost"}`);
 
   if (url.pathname === "/_routes") {

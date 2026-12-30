@@ -136,6 +136,25 @@ gains only a quarter of a second. The rule stays.
 
   All five were fixed before 0.7.1 was released.
 
+- **One of a server's addresses may not work, and work kept going there.** A large
+  host answers from several addresses and we spread the connections over all of
+  them. From one home line, one of the four GitHub sends files from never answered.
+  A quarter of each download went there, waited ten seconds, and was sent there
+  again. Fixed after 0.7.6: a connection that has not been *made* while its
+  neighbours' have moves to an address that works, and a rescue no longer goes down
+  a connection on which nothing moves (`crates/idm-net/src/edges.rs`). The whole
+  13 MB installer from GitHub, six rounds in shuffled order:
+
+  | | Middle | Quickest | Slowest |
+  | --- | ---: | ---: | ---: |
+  | 0.7.6 | 16.1 s | 11.4 s | 34.3 s |
+  | With the fix | 12.0 s | 11.3 s | 12.2 s |
+  | curl, one connection | 11.0 s | 10.8 s | 19.1 s |
+
+  That line carries about 1.2 MB/s and one connection fills it, so there is
+  nothing for more connections to win; the last second is not explained by any
+  one thing. The seven race scenes take as long as they did.
+
 ## 4. Smaller gains
 
 - **The first request.** We ask for one byte to learn about the file

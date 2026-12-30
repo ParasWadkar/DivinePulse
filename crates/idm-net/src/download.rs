@@ -676,34 +676,82 @@ struct Whole {
     filename: String,
 }
 
+/// How long the first connection of a download may take before another address
+/// is tried beside it.
+const SLOW_TO_CONNECT: Duration = Duration::from_secs(1);
+
+/// Sends the request that opens a download, and does not wait long on an
+/// address that cannot be reached.
+///
+/// There is nothing yet to compare with, so the first attempt is left running
+/// and whichever answers is used. A server of several addresses with one dead
+/// otherwise costs every download that starts there seconds of nothing.
+async fn send_opening<F>(
+    http: &HttpConfig,
+    url: &str,
+    request: F,
+) -> Result<(reqwest::Response, Option<String>), DownloadError>
+where
+    F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+{
+    let (client, reach, lookup) = crate::client::prober(http, 0)?;
+    let mut first = std::pin::pin!(crate::auth::send(request(&client), http.auth.as_ref(), url));
+    let slow = async {
+        while !(reach.is_stuck(SLOW_TO_CONNECT) && lookup.tried_first().is_some()) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        answer = &mut first => return answer.map_err(DownloadError::Request),
+        () = slow => {}
+    }
+
+    let (client, _, _) = crate::client::prober(http, 1)?;
+    let mut second = std::pin::pin!(crate::auth::send(request(&client), http.auth.as_ref(), url));
+    tokio::select! {
+        answer = &mut first => match answer {
+            Ok(answer) => Ok(answer),
+            Err(_) => second.await.map_err(DownloadError::Request),
+        },
+        answer = &mut second => match answer {
+            Ok(answer) if answer.0.status().is_success() => {
+                if reach.is_stuck(SLOW_TO_CONNECT) && let Some(dead) = lookup.tried_first() {
+                    crate::edges::could_not_reach(dead);
+                }
+                Ok(answer)
+            }
+            // An address good for one visit may have been used up by the first
+            // attempt, so a refusal of the second is not yet the answer.
+            other => match first.await {
+                Ok(answer) => Ok(answer),
+                Err(_) => other.map_err(DownloadError::Request),
+            },
+        },
+    }
+}
+
 /// Asks for the first `first` bytes, and with them everything about the file.
 async fn ask(config: &DownloadConfig, first: u64) -> Result<Answer, DownloadError> {
     let trace = std::env::var_os("IDM_TRACE_PHASES").is_some();
     let began = Instant::now();
-    let resolver = crate::client::redirect_resolver(&config.http)?;
-    if trace {
-        eprintln!(
-            "phase   {:>7.1}ms  resolver client built",
-            began.elapsed().as_secs_f64() * 1000.0
-        );
-    }
     let requested = ByteRange::try_new(0, first)?;
-
-    let mut request = crate::client::request_version(
-        resolver.get(&config.url).header(RANGE, requested.to_range_header()?),
-        config.http.http3,
-    );
-    if let Some(referrer) = &config.referrer {
-        request = request.header(reqwest::header::REFERER, referrer);
-    }
-    if let Some(cookies) = &config.cookies {
-        request = request.header(reqwest::header::COOKIE, cookies);
-    }
-
-    // The body may turn out to be the whole file, and the client's own limit
-    // is on the request from end to end: an hour, which a large file on a
-    // slow line outlasts. The wait for the headers is bounded below instead.
-    request = request.timeout(WHOLE_FILE_TIMEOUT);
+    let range = requested.to_range_header()?;
+    let request = |client: &reqwest::Client| {
+        let mut request = crate::client::request_version(
+            client.get(&config.url).header(RANGE, range.clone()),
+            config.http.http3,
+        );
+        if let Some(referrer) = &config.referrer {
+            request = request.header(reqwest::header::REFERER, referrer);
+        }
+        if let Some(cookies) = &config.cookies {
+            request = request.header(reqwest::header::COOKIE, cookies);
+        }
+        // The body may turn out to be the whole file, and the client's own
+        // limit is on the request from end to end: an hour, which a large file
+        // on a slow line outlasts. The wait for the headers is bounded below.
+        request.timeout(WHOLE_FILE_TIMEOUT)
+    };
 
     // Headers back means DNS, the TCP handshake and one request/response
     // exchange have all completed: roughly two round trips for plain HTTP,
@@ -716,11 +764,10 @@ async fn ask(config: &DownloadConfig, first: u64) -> Result<Answer, DownloadErro
     // all the way to the scheduler as an unexplained failure.
     let (response, refusal) = tokio::time::timeout(
         config.http.request_timeout,
-        crate::auth::send(request, config.http.auth.as_ref(), &config.url),
+        send_opening(&config.http, &config.url, request),
     )
     .await
-    .map_err(|_| DownloadError::Stalled { attempts: 1 })?
-    .map_err(DownloadError::Request)?;
+    .map_err(|_| DownloadError::Stalled { attempts: 1 })??;
     // Said out loud whatever happens next: "this server wants Windows
     // sign-in" is worth having even on a response that then succeeds.
     if let Some(refusal) = refusal {
@@ -1288,7 +1335,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
             lanes_for(&http, mirror_host.as_deref(), mirror_port, per_source, pin_edges).await?,
         ));
     }
-    let sources = Arc::new(Sources::new(built));
+    let mut sources = Sources::new(built);
 
     phase("lanes built");
     let (writer, acks) = Writer::spawn(&part_path, WriterConfig::new(1, target.total))?;
@@ -1336,6 +1383,11 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     // Quiet for this long and a claim counts as standing still, which only
     // matters to a worker with nothing better to do than go and help.
     let stopped_after_ms = (target.probe_rtt.as_millis() as u64 * 4).max(400);
+    // How long a lane may take to connect when it is the only one there is.
+    let alone = (target.probe_rtt * 8).max(Duration::from_millis(1500));
+    // Whether what goes down one lane shares one connection. Over HTTP/1.1
+    // each request has its own, and one being silent says nothing of the next.
+    let shared = !target.http_version.starts_with("HTTP/1");
     let mut last_checkpoint = Instant::now();
     let mut last_conn_tick = Instant::now();
     let mut fetched_at_last_tick = 0u64;
@@ -1351,9 +1403,17 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
         // connection held the end of the file until the app's own watchdog
         // noticed half a minute later, and from the command line for ever.
         let now_ms = started.elapsed().as_millis() as u64;
-        let (silent, unanswered) = crew.drop_the_silent(now_ms, gave_up_waiting);
-        stats.silent += silent;
-        gave_up_waiting += u32::from(unanswered);
+        let silent = crew.drop_the_silent(now_ms, gave_up_waiting);
+        stats.silent += silent.dropped;
+        gave_up_waiting += u32::from(silent.unanswered);
+        for (which, source) in sources.iter_mut().enumerate() {
+            for id in source.lanes.move_off_dead_edges(alone) {
+                crew.leave_lane((which, id));
+            }
+            for (_, id) in silent.lanes.iter().filter(|lane| shared && lane.0 == which) {
+                source.lanes.renew(*id);
+            }
+        }
         let answered = crew.answered();
         if answered > proven {
             proven = answered;
@@ -1468,11 +1528,21 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
             next_claim_id += 1;
             let id = ClaimId(next_claim_id);
             let claim = Arc::new(LiveClaim::new(id, range, Protocol::Http1, now_ms));
-            let cut = Arc::clone(&crew.hire(Arc::clone(&claim), races, now_ms).cut);
+            // Which address, and therefore which ETag. Both come from the same
+            // source: an ETag belongs to the origin that issued it, and pairing
+            // one address's with another's would turn a healthy mirror into a
+            // stream of refusals.
+            //
+            // And not down a lane where nothing moves. Taking them strictly in
+            // turn sent a rescue after the very thing it was rescuing from.
+            let (which, source) = sources.next();
+            let lane = source.lanes.next_lane_but(|id| shared && crew.is_silent_lane((which, id)));
+            let (lane, place) = (lane.clone(), (which, lane.id));
+            let (url, etag) = (source.url.clone(), source.etag.clone());
+            let cut = Arc::clone(&crew.hire(Arc::clone(&claim), races, place, now_ms).cut);
 
             let handle = handle.clone();
             let budget = budget.clone();
-            let sources = Arc::clone(&sources);
             let referrer = config.referrer.clone();
             let cookies = config.cookies.clone();
             let fetch_config = fetch_config.clone();
@@ -1480,16 +1550,10 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
             tracing::debug!(%id, ?range, kind, "issuing claim");
 
             tasks.spawn(async move {
-                // Which address, and therefore which ETag. Both come from
-                // the same source: an ETag belongs to the origin that
-                // issued it, and pairing one address's with another's would
-                // turn a healthy mirror into a stream of refusals.
-                let source = sources.next();
-                let lane = source.lanes.next_lane().clone();
                 let request = SegmentRequest {
-                    url: &source.url,
+                    url: &url,
                     generation: 1,
-                    if_match: source.etag.as_deref(),
+                    if_match: etag.as_deref(),
                     referrer: referrer.as_deref(),
                     cookies: cookies.as_deref(),
                 };
@@ -1718,6 +1782,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                     observation.aggregate_bps / 1e6,
                     controller.settled()
                 );
+                eprintln!("     {}", crew.describe());
                 let _ = &decision;
             }
             fetched_at_last_tick = fetched;

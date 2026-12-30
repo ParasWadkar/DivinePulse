@@ -278,9 +278,13 @@ impl Sources {
     /// so weighting here would be a second controller pulling in the same
     /// direction as the first, with no way afterwards to tell which of them
     /// caused a given shift. One mechanism, in one place.
-    pub fn next(&self) -> &Source {
+    pub fn next(&self) -> (usize, &Source) {
         let index = self.cursor.fetch_add(1, Ordering::Relaxed) % self.sources.len();
-        &self.sources[index]
+        (index, &self.sources[index])
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Source> {
+        self.sources.iter_mut()
     }
 }
 

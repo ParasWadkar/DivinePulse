@@ -306,6 +306,74 @@ async fn a_request_that_is_never_answered_is_given_up_on() {
     assert!(took < Duration::from_secs(40), "{took:?}");
 }
 
+/// One of the server's addresses is `dead`, and it comes `at` that place.
+async fn with_a_dead_address(dead: &str, at: usize) -> Duration {
+    let total = 12 << 20;
+    let server = MockServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    // By name, because an address in its place is not looked up at all.
+    let url = server.url(&format!("/one-in-four?size={total}&bps=1000000"));
+    let port = url.rsplit(':').next().unwrap().split('/').next().unwrap().parse().unwrap();
+    let mut addresses = vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))];
+    addresses.insert(at, std::net::SocketAddr::new(dead.parse().unwrap(), port));
+
+    let mut config = DownloadConfig::new(url.replace("127.0.0.1", "files.test"), dir.path());
+    config.filename = Some("payload.bin".into());
+    config.fixed_connections = Some(4);
+    config.http.proxy = idm_net::client::ProxyMode::Direct;
+    config.http.addresses = Some(addresses.into());
+    let began = std::time::Instant::now();
+    let report = tokio::time::timeout(Duration::from_secs(60), download(&config))
+        .await
+        .expect("never finished")
+        .expect("one address works");
+    let took = began.elapsed();
+    assert_file_matches(&report.path, total);
+    assert_nothing_left_over(dir.path());
+    took
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_that_cannot_be_reached_is_left_alone() {
+    // Three seconds with four connections, and half of them went to an address
+    // that never answered: one of the four GitHub sends files from did just
+    // that. Each was waited on for ten seconds and then sent there again.
+    let took = with_a_dead_address("192.0.2.1", 1).await;
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_does_not_wait_for_a_dead_first_address() {
+    // Seven and a half seconds went by before the other was tried.
+    let took = with_a_dead_address("192.0.2.2", 0).await;
+    assert!(took < Duration::from_secs(7), "{took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rescue_does_not_go_down_the_connection_that_died() {
+    // Over HTTP/2 everything a lane does shares one connection, and what was
+    // sent to rescue the end of the file took its turn on the dead one.
+    let total = 12 << 20;
+    let server = MockServer::start_h2();
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.url(&format!("/one-in-four?size={total}&bps=1000000&trouble=connection"));
+    let mut config = DownloadConfig::new(url, dir.path());
+    config.filename = Some("payload.bin".into());
+    config.pin_edges = false;
+    config.fixed_connections = Some(4);
+    config.http.http2_unasked = true;
+    let began = std::time::Instant::now();
+    let report = tokio::time::timeout(Duration::from_secs(60), download(&config))
+        .await
+        .expect("never finished")
+        .expect("the other connection works");
+    let took = began.elapsed();
+    assert_eq!(report.http_version, "HTTP/2.0");
+    assert_file_matches(&report.path, total);
+    assert_nothing_left_over(dir.path());
+    assert!(took < Duration::from_secs(11), "{took:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_connections_do_not_hold_up_the_end() {
     // Left to themselves the slow ones have 768 KiB each to do at 50 KB/s,

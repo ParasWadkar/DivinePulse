@@ -16,6 +16,23 @@ use idm_core::ByteRange;
 use idm_core::sched::{ClaimId, ClaimSnapshot, LiveClaim, QuietClock, WorkLedger};
 use tokio::sync::Notify;
 
+use crate::client::LaneId;
+
+/// Which lane, of which of the addresses the file is being fetched from.
+pub(crate) type LaneOf = (usize, LaneId);
+
+/// What came of looking for connections that have gone silent.
+#[derive(Default)]
+pub(crate) struct Silent {
+    pub dropped: u64,
+    /// Whether any of those never got a byte of the file. Whether and not how
+    /// many, because it is the wait that ran out, once: counted singly, four
+    /// at a time turned ten seconds into two minutes.
+    pub unanswered: bool,
+    /// Lanes on which nothing at all was moving.
+    pub lanes: Vec<LaneOf>,
+}
+
 /// One connection, and the claim it is working through.
 pub(crate) struct Worker {
     pub claim: Arc<LiveClaim>,
@@ -32,6 +49,7 @@ pub(crate) struct Worker {
     stake: u64,
     quiet: QuietClock,
     quiet_ms: u64,
+    lane: LaneOf,
 }
 
 impl Worker {
@@ -75,6 +93,42 @@ impl Crew {
         self.workers.values().map(|worker| &worker.claim)
     }
 
+    /// One line about each connection, for whoever is watching.
+    pub fn describe(&self) -> String {
+        let mut all: Vec<_> = self.workers.values().collect();
+        all.sort_by_key(|worker| worker.claim.id());
+        all.iter()
+            .map(|w| {
+                let race = w.races.map(|id| format!(" races {}", id.0)).unwrap_or_default();
+                let heard = if w.claim.heard() == 0 { " unanswered" } else { "" };
+                format!(
+                    "[{} {}/{} left {}K quiet {}{heard}{race}]",
+                    w.claim.id().0,
+                    w.lane.0,
+                    w.lane.1,
+                    w.claim.remaining() >> 10,
+                    w.quiet_ms
+                )
+            })
+            .collect()
+    }
+
+    /// Whether everything sent down this lane is waiting, so that sending
+    /// more would only have it wait as well.
+    pub fn is_silent_lane(&self, lane: LaneOf) -> bool {
+        let mut here = self.workers.values().filter(|worker| worker.lane == lane).peekable();
+        here.peek().is_some() && here.all(|worker| worker.quiet_ms >= STILL_MOVING_MS)
+    }
+
+    /// Calls back what was asked of a lane and never answered.
+    pub fn leave_lane(&self, lane: LaneOf) {
+        for worker in self.workers.values() {
+            if worker.lane == lane && worker.claim.heard() == 0 {
+                worker.cut.notify_one();
+            }
+        }
+    }
+
     /// How many the server has sent something to.
     pub fn answered(&self) -> usize {
         self.claims().filter(|claim| claim.heard() > 0).count()
@@ -97,6 +151,7 @@ impl Crew {
         &mut self,
         claim: Arc<LiveClaim>,
         races: Option<(ClaimId, u64)>,
+        lane: LaneOf,
         now_ms: u64,
     ) -> &Worker {
         let owns = match races {
@@ -111,6 +166,7 @@ impl Crew {
             stake: races.map_or(0, |(_, stake)| stake),
             quiet: QuietClock::new(now_ms),
             quiet_ms: 0,
+            lane,
             claim,
         };
         self.workers.entry(worker.claim.id()).insert_entry(worker).into_mut()
@@ -239,17 +295,17 @@ impl Crew {
     }
 
     /// Drops connections whose server has said nothing for too long.
-    ///
-    /// Returns how many, and whether any of those never got a byte of the file.
-    /// Whether and not how many, because it is the wait that ran out, once:
-    /// counted singly, four at a time turned ten seconds into two minutes.
-    pub fn drop_the_silent(&mut self, now_ms: u64, gave_up_waiting: u32) -> (u64, bool) {
+    pub fn drop_the_silent(&mut self, now_ms: u64, gave_up_waiting: u32) -> Silent {
         for worker in self.workers.values_mut() {
             worker.quiet_ms = worker.quiet.look(&worker.claim, now_ms);
         }
         let moving =
             self.workers.values().any(|w| w.claim.heard() > 0 && w.quiet_ms < STILL_MOVING_MS);
-        let (mut dropped, mut unanswered) = (0, false);
+        let mut silent = Silent::default();
+        let mut lanes: Vec<LaneOf> = self.workers.values().map(|worker| worker.lane).collect();
+        lanes.sort_unstable();
+        lanes.dedup();
+        lanes.retain(|lane| self.is_silent_lane(*lane));
         for worker in self.workers.values_mut() {
             let answered = worker.claim.heard() > 0;
             if worker.quiet_ms >= idm_core::sched::patience_ms(answered, moving, gave_up_waiting) {
@@ -257,11 +313,14 @@ impl Crew {
                 worker.cut.notify_one();
                 // It takes a moment to go. Not to be counted again meanwhile.
                 worker.quiet = QuietClock::new(now_ms);
-                dropped += 1;
-                unanswered |= !answered;
+                silent.dropped += 1;
+                silent.unanswered |= !answered;
+                if lanes.contains(&worker.lane) && !silent.lanes.contains(&worker.lane) {
+                    silent.lanes.push(worker.lane);
+                }
             }
         }
-        (dropped, unanswered)
+        silent
     }
 }
 
@@ -283,11 +342,13 @@ mod tests {
         crew: Crew,
         ledger: WorkLedger,
         next: u32,
+        /// Where the next ones are sent.
+        lane: u16,
     }
 
     impl Bench {
         fn new() -> Self {
-            Self { crew: Crew::default(), ledger: WorkLedger::new(16 * MIB), next: 0 }
+            Self { crew: Crew::default(), ledger: WorkLedger::new(16 * MIB), next: 0, lane: 0 }
         }
 
         /// A worker on `start..end` MiB that has got as far as `at` MiB.
@@ -299,7 +360,8 @@ mod tests {
                 self.ledger.reserve(range);
             }
             let claim = Arc::new(LiveClaim::new(id, range, Protocol::Http1, 0));
-            self.crew.hire(Arc::clone(&claim), races.map(|rival| (rival, range.len())), 0);
+            let lane = (0, LaneId(self.lane));
+            self.crew.hire(Arc::clone(&claim), races.map(|rival| (rival, range.len())), lane, 0);
             self.advance(id, at - start);
             id
         }
@@ -319,6 +381,12 @@ mod tests {
             self.ledger.unassigned_bytes() / MIB
         }
 
+        /// How many were given up on, and whether one had never answered.
+        fn dropped(&mut self, now_ms: u64, gave_up_waiting: u32) -> (u64, bool) {
+            let silent = self.crew.drop_the_silent(now_ms, gave_up_waiting);
+            (silent.dropped, silent.unanswered)
+        }
+
         fn told_to_stop(&self, id: ClaimId) -> bool {
             use std::future::Future;
             let cut = Arc::clone(&self.crew.workers[&id].cut);
@@ -326,6 +394,46 @@ mod tests {
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             told.as_mut().poll(&mut context).is_ready()
         }
+    }
+
+    #[test]
+    fn a_lane_is_silent_when_nothing_on_it_moves() {
+        let mut bench = Bench::new();
+        let busy = bench.hire(0, 16, 1, None);
+        bench.lane = 1;
+        let first = bench.hire(16, 32, 16, None);
+        let second = bench.hire(32, 48, 32, None);
+        let (good, bad, unused) = ((0, LaneId(0)), (0, LaneId(1)), (0, LaneId(2)));
+        assert!(!bench.crew.is_silent_lane(bad), "it has only just been asked");
+
+        let hear = |bench: &Bench, id| bench.crew.workers[&id].claim.hear();
+        hear(&bench, busy);
+        bench.crew.drop_the_silent(0, 0);
+        hear(&bench, busy);
+        bench.crew.drop_the_silent(STILL_MOVING_MS, 0);
+        assert!(bench.crew.is_silent_lane(bad));
+        assert!(!bench.crew.is_silent_lane(good));
+        assert!(!bench.crew.is_silent_lane(unused), "nothing is waiting there");
+
+        // Given up on, and the lane with them.
+        hear(&bench, busy);
+        let silent = bench.crew.drop_the_silent(10_000, 0);
+        assert_eq!((silent.dropped, silent.lanes), (2, vec![bad]));
+        assert!(bench.told_to_stop(first) && bench.told_to_stop(second));
+        assert!(!bench.told_to_stop(busy));
+    }
+
+    #[test]
+    fn leaving_a_lane_keeps_what_had_been_answered() {
+        let mut bench = Bench::new();
+        let answered = bench.hire(0, 16, 1, None);
+        bench.crew.workers[&answered].claim.hear();
+        let waiting = bench.hire(16, 32, 16, None);
+        bench.lane = 1;
+        let elsewhere = bench.hire(32, 48, 32, None);
+        bench.crew.leave_lane((0, LaneId(0)));
+        assert!(bench.told_to_stop(waiting));
+        assert!(!bench.told_to_stop(answered) && !bench.told_to_stop(elsewhere));
     }
 
     #[test]
@@ -506,11 +614,11 @@ mod tests {
         for at in 0..4 {
             bench.hire(at, at + 1, at, None);
         }
-        assert_eq!(bench.crew.drop_the_silent(0, 0), (0, false));
+        assert_eq!(bench.dropped(0, 0), (0, false));
         assert_eq!(bench.crew.stuck(), 0);
-        assert_eq!(bench.crew.drop_the_silent(CHANCE_TO_ANSWER_MS, 0), (0, false));
+        assert_eq!(bench.dropped(CHANCE_TO_ANSWER_MS, 0), (0, false));
         assert_eq!(bench.crew.stuck(), 4, "others may be sent in their place meanwhile");
-        assert_eq!(bench.crew.drop_the_silent(10_000, 0), (4, true));
+        assert_eq!(bench.dropped(10_000, 0), (4, true));
     }
 
     #[test]
@@ -524,15 +632,15 @@ mod tests {
         }
         for now in (0..3_000).step_by(150) {
             claim(&bench, busy).hear();
-            assert_eq!(bench.crew.drop_the_silent(now, 0), (0, false), "at {now} ms");
+            assert_eq!(bench.dropped(now, 0), (0, false), "at {now} ms");
         }
         claim(&bench, busy).hear();
-        assert_eq!(bench.crew.drop_the_silent(3_000, 0), (1, false));
+        assert_eq!(bench.dropped(3_000, 0), (1, false));
         assert!(bench.told_to_stop(dead));
         assert!(!bench.told_to_stop(busy) && !bench.told_to_stop(new));
         // It has not gone yet, and is not dropped twice.
         claim(&bench, busy).hear();
-        assert_eq!(bench.crew.drop_the_silent(3_150, 0), (0, false));
+        assert_eq!(bench.dropped(3_150, 0), (0, false));
     }
 
     #[test]
@@ -543,8 +651,8 @@ mod tests {
             bench.crew.workers[&id].claim.hear();
             bench.crew.workers[&id].claim.listen();
         }
-        assert_eq!(bench.crew.drop_the_silent(0, 0), (0, false));
-        assert_eq!(bench.crew.drop_the_silent(5_000, 0), (0, false), "a hiccup, not a death");
-        assert_eq!(bench.crew.drop_the_silent(10_000, 0), (2, false), "but not for ever");
+        assert_eq!(bench.dropped(0, 0), (0, false));
+        assert_eq!(bench.dropped(5_000, 0), (0, false), "a hiccup, not a death");
+        assert_eq!(bench.dropped(10_000, 0), (2, false), "but not for ever");
     }
 }
