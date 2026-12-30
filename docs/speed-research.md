@@ -140,7 +140,7 @@ gains only a quarter of a second. The rule stays.
   host answers from several addresses and we spread the connections over all of
   them. From one home line, one of the four GitHub sends files from never answered.
   A quarter of each download went there, waited ten seconds, and was sent there
-  again. Fixed after 0.7.6: a connection that has not been *made* while its
+  again. Fixed in 0.7.7: a connection that has not been *made* while its
   neighbours' have moves to an address that works, and a rescue no longer goes down
   a connection on which nothing moves (`crates/idm-net/src/edges.rs`). The whole
   13 MB installer from GitHub, six rounds in shuffled order:
