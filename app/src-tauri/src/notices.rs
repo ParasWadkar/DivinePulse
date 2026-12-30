@@ -113,15 +113,20 @@ fn about(
     }
 }
 
+/// Whether the person is looking at the window.
+pub fn in_front(app: &AppHandle) -> bool {
+    app.get_webview_window("main").is_some_and(|window| {
+        window.is_visible().unwrap_or(false)
+            && !window.is_minimized().unwrap_or(false)
+            && window.is_focused().unwrap_or(false)
+    })
+}
+
 /// Watches the list for as long as the app runs.
 pub async fn watch(app: AppHandle, mut watcher: Watcher) {
     loop {
-        let in_front = app.get_webview_window("main").is_some_and(|window| {
-            window.is_visible().unwrap_or(false)
-                && !window.is_minimized().unwrap_or(false)
-                && window.is_focused().unwrap_or(false)
-        });
-        for notice in watcher.look(&app.state::<AppState>().job_list().await, in_front) {
+        let jobs = app.state::<AppState>().job_list().await;
+        for notice in watcher.look(&jobs, in_front(&app)) {
             if let Err(error) = show(&app, &notice) {
                 tracing::warn!(%error, "could not show a notification");
             }
@@ -131,7 +136,7 @@ pub async fn watch(app: AppHandle, mut watcher: Watcher) {
 }
 
 #[cfg(windows)]
-fn show(app: &AppHandle, notice: &Notice) -> windows::core::Result<()> {
+pub fn show(app: &AppHandle, notice: &Notice) -> windows::core::Result<()> {
     use std::sync::Mutex;
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
@@ -166,7 +171,7 @@ fn show(app: &AppHandle, notice: &Notice) -> windows::core::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn show(_: &AppHandle, _: &Notice) -> Result<(), std::convert::Infallible> {
+pub fn show(_: &AppHandle, _: &Notice) -> Result<(), std::convert::Infallible> {
     Ok(())
 }
 

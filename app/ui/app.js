@@ -334,6 +334,8 @@ function render(snapshot) {
 
   renderArmed(snapshot.armed ?? null);
   renderUpdate(snapshot.update_available ?? null);
+  renderAllowance(snapshot.allowance ?? null);
+  renderCopied(snapshot.copied ?? null);
   renderListening(snapshot);
 
   const all = snapshot.jobs ?? [];
@@ -1781,6 +1783,10 @@ function renderSettings(settings, force = false) {
   // at all, which reads as the setting having been lost.
   offerAmount($("min-size"), settings.min_takeover_bytes);
   offerAmount($("speed-limit"), settings.speed_limit_bytes_per_sec ?? 0);
+  offerAmount($("data-allowance"), settings.data_allowance_bytes ?? 0);
+  offerChoice($("data-allowance-hours"), String(settings.data_allowance_hours ?? 24), (hours) => `${hours} hours`);
+  $("data-allowance-hours").disabled = !settings.data_allowance_bytes;
+  $("watch-clipboard").checked = settings.watch_clipboard ?? false;
   $("max-concurrent").value = String(settings.max_concurrent_downloads);
   $("torrent-port").value = String(settings.torrent_port ?? 51413);
   $("torrent-forward-port").checked = settings.torrent_forward_port ?? true;
@@ -1813,6 +1819,7 @@ function renderSettings(settings, force = false) {
   $("countdown").value = String(settings.post_action_countdown_secs);
   $("proxy-mode").value = settings.proxy ?? "system";
   $("video-quality").value = settings.video_quality ?? "best";
+  offerChoice($("video-subtitles"), settings.video_subtitles ?? "", (language) => language);
   $("proxy-address").value = settings.proxy_address ?? "";
   showProxyAddress();
   showFolder();
@@ -2132,6 +2139,96 @@ function closeUpdate() {
   updateNote?.remove();
   updateNote = null;
   $("notices").hidden = $("notices").childElementCount === 0;
+}
+
+/**
+ * Shows a notice with its buttons, in place of the one it replaces.
+ *
+ * Built only when `about` changes, so that a button is not taken out from
+ * under the pointer that is on it. `null` for `about` takes it away.
+ */
+const standing = new Map();
+function standingNotice(kind, about, say, actions) {
+  const was = standing.get(kind);
+  if ((was?.about ?? null) === about) return;
+  was?.note.remove();
+  standing.delete(kind);
+  if (about !== null) {
+    const note = document.createElement("div");
+    note.className = "notice good";
+    const text = document.createElement("p");
+    text.append(...say());
+    note.append(text);
+    for (const [label, look, run] of actions) {
+      const button = document.createElement("button");
+      button.className = look;
+      button.textContent = label;
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          await run();
+        } catch (error) {
+          toast(String(error), true);
+        }
+        button.disabled = false;
+      };
+      note.append(button);
+    }
+    standing.set(kind, { about, note });
+    $("notices").append(note);
+  }
+  $("notices").hidden = $("notices").childElementCount === 0;
+}
+
+function renderAllowance(allowance) {
+  const back = allowance?.renews_in != null ? describeMinutes(allowance.renews_in) : null;
+  // `describeMinutes` is written for "in …", and a day reads the same here.
+  $("allowance-now").textContent = !allowance
+    ? ""
+    : back
+      ? `${bytes(allowance.used)} used, starts again in ${back}`
+      : "nothing used yet";
+  standingNotice(
+    "allowance",
+    allowance?.spent ? `${allowance.limit} ${back}` : null,
+    () => {
+      const strong = document.createElement("strong");
+      strong.textContent = `${bytes(allowance.limit)} downloaded`;
+      return [strong, `, which is all you allowed. Downloads go on by themselves in ${back}.`];
+    },
+    [["Go on without a limit", "ghost", () => saveSettings({ data_allowance_bytes: 0 })]],
+  );
+}
+
+function renderCopied(url) {
+  const forget = async () => {
+    await invoke("dismiss_copied");
+    renderCopied(null);
+  };
+  standingNotice(
+    "copied",
+    url,
+    () => {
+      const strong = document.createElement("strong");
+      strong.textContent = "Download what you copied?";
+      const what = document.createElement("span");
+      what.className = "notice-url";
+      what.textContent = url;
+      return [strong, " ", what];
+    },
+    [
+      [
+        "Download",
+        "primary",
+        async () => {
+          await invoke("add_download", { url, filename: null });
+          await forget();
+          refresh();
+        },
+      ],
+      ["Not now", "ghost", forget],
+    ],
+  );
 }
 
 // A new version is fetched by the app itself and put in place with one press.
@@ -2621,6 +2718,10 @@ async function saveSettings(overrides = {}) {
     post_action: $("post-action").value,
     post_action_countdown_secs: Number($("countdown").value),
     video_quality: $("video-quality").value,
+    video_subtitles: $("video-subtitles").value,
+    data_allowance_bytes: Number($("data-allowance").value),
+    data_allowance_hours: Number($("data-allowance-hours").value),
+    watch_clipboard: $("watch-clipboard").checked,
     proxy: $("proxy-mode").value,
     proxy_address: $("proxy-address").value.trim(),
     ...overrides,
@@ -3272,11 +3373,15 @@ function looksLikeAWebAddress(url) {
   }
 }
 
-/** Whether an address is a YouTube playlist, and not a video opened from one. */
+/** Whether an address is a YouTube playlist or channel, and not one video. */
 function isOnlyAPlaylist(url) {
   try {
     const { hostname, pathname, searchParams } = new URL(url);
-    return /(^|\.)youtube\.com$/.test(hostname) && pathname === "/playlist" && searchParams.has("list");
+    return (
+      /(^|\.)youtube\.com$/.test(hostname) &&
+      ((pathname === "/playlist" && searchParams.has("list")) ||
+        /^\/(@|channel\/|c\/|user\/)/.test(pathname))
+    );
   } catch {
     return false;
   }
@@ -3286,7 +3391,7 @@ function showPeekButton() {
   const url = $("url").value.trim();
   $("peek").hidden = !looksLikeAnArchive(url);
   $("grab").hidden = !looksLikeAWebAddress(url);
-  $("grab").querySelector("span").textContent = /[?&]list=/.test(url) ? "Get playlist" : "Get links";
+  $("grab").querySelector("span").textContent = /[?&]list=/.test(url) || isOnlyAPlaylist(url) ? "Get playlist" : "Get links";
 }
 
 // ----------------------------------------------------- lists in and out
@@ -3346,6 +3451,12 @@ $("grab").addEventListener("click", () => {
   runGrab(url, "this_page", $("grab"));
 });
 
+$("links-follow").addEventListener("click", async () => {
+  if (await refreshFollows("follow_list", { url: grabbed.url })) {
+    toast("Following. New videos will be downloaded; the ones here now only if you tick them.");
+  }
+});
+
 $("links-deeper").addEventListener("click", () => {
   // The ticks survive, because the deeper grab is a superset: everything
   // from the first page is found again.
@@ -3371,6 +3482,7 @@ async function runGrab(url, follow, button) {
     // A deeper grab reads nothing new when the page linked to no pages, and
     // offering it again would just read them again.
     $("links-deeper").hidden = follow !== "this_page" || grabbed.videos;
+    $("links-follow").hidden = !grabbed.videos;
     openLinks();
   } catch (error) {
     toast(String(error), true);
@@ -3883,6 +3995,7 @@ const amountWas = new Map();
 const AMOUNT_ASKS = {
   "min-size": ["How big must a download be before this app takes it over?", "2M"],
   "speed-limit": ["How fast, at most, across every download at once?", "5M, or off"],
+  "data-allowance": ["How much may be downloaded before everything waits?", "3G, or off"],
 };
 
 /**
@@ -3904,6 +4017,17 @@ function offerAmount(pick, value) {
   }
   pick.value = wanted;
   amountWas.set(pick.id, wanted);
+}
+
+/** The same for a dropdown of plain choices, set from somewhere else. */
+function offerChoice(pick, wanted, say) {
+  if (![...pick.options].some((option) => option.value === wanted)) {
+    const option = document.createElement("option");
+    option.value = wanted;
+    option.textContent = say(wanted);
+    pick.append(option);
+  }
+  pick.value = wanted;
 }
 
 /**
@@ -4076,6 +4200,7 @@ function selectTab(tab, giveFocus = false) {
   if (tab.dataset.tab === "settings") {
     refreshBrowsers();
     refreshSidecars();
+    refreshFollows();
     refreshCredentials();
   }
   if (giveFocus) tab.focus();
@@ -4233,6 +4358,9 @@ for (const id of [
   "post-action",
   "countdown",
   "video-quality",
+  "video-subtitles",
+  "data-allowance-hours",
+  "watch-clipboard",
 ]) {
   // A fresh call, not the listener itself: addEventListener would pass the
   // Event as `overrides`, whose properties would then be spread into the
@@ -4246,6 +4374,7 @@ for (const id of [
 // see is a control it reports as never saving.
 $("min-size").addEventListener("change", () => customAmount("min-size"));
 $("speed-limit").addEventListener("change", () => customAmount("speed-limit"));
+$("data-allowance").addEventListener("change", () => customAmount("data-allowance"));
 
 // Not in the list above: choosing a mode that needs an address reveals a box
 // that is still empty, and the engine rightly refuses an empty one. Saving on
@@ -5241,6 +5370,71 @@ let sidecarRows = [];
 // Names currently being fetched, so the button stays busy and a second
 // click cannot start the same hundred-megabyte download twice.
 const fetching = new Set();
+
+// ---------------------------------------------------------- followed lists
+
+async function refreshFollows(command = "follows", args = {}) {
+  try {
+    renderFollows(await invoke(command, args));
+    return true;
+  } catch (error) {
+    toast(String(error), true);
+    return false;
+  }
+}
+
+function renderFollows(follows) {
+  $("follows-check").hidden = follows.length === 0;
+  $("follows-list").replaceChildren(
+    ...(follows.length
+      ? follows.map(followRow)
+      : [empty("None yet. Paste a playlist or channel, press Get playlist, then Follow.")]),
+  );
+}
+
+function followRow(follow) {
+  const wrap = document.createElement("div");
+  wrap.className = "browser";
+  const line = document.createElement("div");
+  line.className = "browser-row";
+
+  const dot = document.createElement("span");
+  dot.className = follow.looked != null && !follow.error ? "dot good" : "dot";
+  dot.setAttribute("aria-hidden", "true");
+  const name = document.createElement("span");
+  name.className = "browser-name";
+  name.textContent = follow.title;
+  name.title = follow.url;
+  const spacer = document.createElement("span");
+  spacer.className = "spacer";
+  const stop = document.createElement("button");
+  stop.className = "ghost";
+  stop.textContent = "Stop following";
+  stop.setAttribute("aria-label", `Stop following ${follow.title}`);
+  stop.onclick = () => refreshFollows("unfollow_list", { id: follow.id });
+  line.append(dot, name, spacer, stop);
+
+  const how = document.createElement("div");
+  how.className = "browser-note";
+  const looked =
+    follow.looked == null
+      ? "Being looked at now"
+      : follow.looked < 60
+        ? "Looked at just now"
+        : `Looked at ${describeMinutes(Math.floor(follow.looked / 60))} ago`;
+  const videos = `${follow.started} new video${follow.started === 1 ? "" : "s"} so far`;
+  how.textContent = follow.error ? `${looked}: ${follow.error}` : `${looked}, ${videos}.`;
+  wrap.append(line, how);
+  return wrap;
+}
+
+$("follows-check").addEventListener("click", async () => {
+  if (await refreshFollows("check_follows")) {
+    toast("Looking. New videos start by themselves.");
+    // yt-dlp takes a few seconds per list, and nothing announces the end.
+    setTimeout(refreshFollows, 10_000);
+  }
+});
 
 async function refreshSidecars() {
   // Said before the round trip, not after. Answering this means asking

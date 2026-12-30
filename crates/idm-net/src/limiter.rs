@@ -284,6 +284,11 @@ impl RateLimiter {
         self.passed.load(Ordering::Relaxed)
     }
 
+    /// Counts `bytes` that came by a way this limiter does not see.
+    pub fn note(&self, bytes: u64) {
+        self.passed.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     fn accounts(&self) -> MutexGuard<'_, Accounts> {
         // Nothing done under it can fail half way.
         self.accounts.lock().unwrap_or_else(|poison| poison.into_inner())

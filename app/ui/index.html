@@ -586,6 +586,41 @@
               </select>
             </label>
 
+            <label
+              class="row"
+              data-help="For a connection you pay for by the gigabyte. When this much has been downloaded, everything waits, and goes on by itself when the time is over. The time starts with the first download. What torrents send to others is not counted."
+            >
+              <span>Stop when this much is downloaded</span>
+              <select id="data-allowance">
+                <option value="0">never</option>
+                <option value="536870912">512 MB</option>
+                <option value="1073741824">1 GB</option>
+                <option value="2147483648">2 GB</option>
+                <option value="5368709120">5 GB</option>
+                <option value="10737418240">10 GB</option>
+                <option value="53687091200">50 GB</option>
+                <option value="custom">Something else…</option>
+              </select>
+            </label>
+            <label class="row">
+              <span>in any <small id="allowance-now"></small></span>
+              <select id="data-allowance-hours">
+                <option value="1">hour</option>
+                <option value="5">5 hours</option>
+                <option value="24">day</option>
+                <option value="168">week</option>
+                <option value="720">30 days</option>
+              </select>
+            </label>
+
+            <label
+              class="row switch"
+              data-help="When you copy the address of a file, a torrent or a video, DivinePulse asks whether to download it. It looks at what you copy only while this is on, keeps none of it, and never reads what a password manager marks as private."
+            >
+              <input type="checkbox" id="watch-clipboard" />
+              <span>Offer to download links I copy</span>
+            </label>
+
             <!-- This window's own, kept here and never sent to the engine: it
                  also serves the command line, the extension and the web
                  interface, and none of them has a theme. See look.js. -->
@@ -990,8 +1025,47 @@
                   <option value="up_to720">720p or under</option>
                   <option value="up_to480">480p or under</option>
                   <option value="audio_only">sound only</option>
+                  <option value="mp3">sound only, as MP3 (needs ffmpeg)</option>
                 </select>
               </label>
+
+              <label
+                class="row"
+                data-help="Saved beside the video under the same name, which is where players look. Where nobody has written any, the site's automatic ones are used. With ffmpeg here they are saved as .srt."
+              >
+                <span>Save subtitles in</span>
+                <select id="video-subtitles">
+                  <option value="">no language</option>
+                  <option value="en">English</option>
+                  <option value="hi">Hindi</option>
+                  <option value="mr">Marathi</option>
+                  <option value="bn">Bengali</option>
+                  <option value="ta">Tamil</option>
+                  <option value="te">Telugu</option>
+                  <option value="ar">Arabic</option>
+                  <option value="zh">Chinese</option>
+                  <option value="fr">French</option>
+                  <option value="de">German</option>
+                  <option value="id">Indonesian</option>
+                  <option value="it">Italian</option>
+                  <option value="ja">Japanese</option>
+                  <option value="ko">Korean</option>
+                  <option value="pt">Portuguese</option>
+                  <option value="ru">Russian</option>
+                  <option value="es">Spanish</option>
+                  <option value="tr">Turkish</option>
+                  <option value="all">every language there is</option>
+                </select>
+              </label>
+
+              <div class="row">
+                <span>
+                  Playlists and channels you follow
+                  <small>New videos in them are downloaded by themselves. Looked at every six hours.</small>
+                </span>
+                <button type="button" id="follows-check" class="ghost" hidden>Look now</button>
+              </div>
+              <div id="follows-list" class="browser-list"></div>
             </section>
 
             <!-- Which browsers are connected, and how to connect the rest. One
@@ -1100,6 +1174,7 @@
                the one that happens by default and the expensive one is
                asked for by name. -->
           <button id="links-deeper" class="ghost">Read those pages too</button>
+          <button id="links-follow" class="ghost" hidden>Follow for new videos</button>
           <button id="links-add">Download the ticked ones</button>
         </div>
       </div>

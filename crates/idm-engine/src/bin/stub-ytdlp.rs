@@ -33,6 +33,16 @@ fn main() {
         std::process::exit(1);
     }
 
+    // What is in a list: a name a line, in a file beside this program, so that
+    // a test can put another one in it.
+    if args.iter().any(|a| a == "--flat-playlist") {
+        let beside = std::env::current_exe().unwrap().with_file_name("playlist.txt");
+        for name in std::fs::read_to_string(beside).unwrap_or_default().lines() {
+            println!("idmitem https://example.invalid/watch?v={name}\t{name}\tA list");
+        }
+        return;
+    }
+
     // A video behind a sign-in, which is the ordinary case and not an
     // exotic one. This stands in for every site that serves a stranger a
     // consent wall instead of a video: it needs the referrer the page was
@@ -92,4 +102,9 @@ fn main() {
     // after any renaming.
     let absolute = std::fs::canonicalize(&path).unwrap_or(path);
     println!("{}", absolute.display());
+
+    if url.contains("grumbles") {
+        eprintln!("ERROR: Unable to download video subtitles for 'en': HTTP Error 429");
+        std::process::exit(1);
+    }
 }

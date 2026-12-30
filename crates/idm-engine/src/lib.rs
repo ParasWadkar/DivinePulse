@@ -6,6 +6,7 @@
 //! tray and downloads carry on. A binary crate cannot be depended on, so the
 //! engine could not live in one.
 
+pub mod allowance;
 pub mod archive;
 pub mod archive_reader;
 pub mod batch;
@@ -16,6 +17,7 @@ pub mod credentials;
 pub mod failure;
 pub mod finish;
 pub mod folder;
+pub mod follows;
 pub mod grab;
 pub mod hook;
 pub mod list;

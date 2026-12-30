@@ -116,6 +116,13 @@ an extension you have not approved.
   rule applies it decides the speed instead of the limit in Settings, and
   where two rules overlap the stricter one wins. A window whose end is
   earlier than its start runs past midnight.
+- **A connection you pay for by the gigabyte.** Settings → **Stop when this
+  much is downloaded** takes an amount and a time, such as 5 GB in any week.
+  When it is used up everything waits, and goes on by itself when the time is
+  over. What torrents send to others is not counted.
+- **A link you copied.** With Settings → **Offer to download links I copy** on,
+  copying the address of a file, a torrent or a video brings up an offer to
+  download it. It is off until you switch it on, and nothing you copy is kept.
 - **A link that has expired.** Big downloads often use links that stop working
   after an hour or two. Click **New link** on the stopped download, paste a
   fresh address for the same file, and it carries on from where it was
@@ -141,7 +148,15 @@ an extension you have not approved.
   time. It is used only if its publisher's signature is good.
 - **A whole playlist.** Paste its address, press **Get playlist** and tick
   which of its videos you want. For a video opened from a playlist,
-  **Download** gives that one and **Get playlist** the rest.
+  **Download** gives that one and **Get playlist** the rest. A channel's address
+  works the same way.
+- **New videos in a playlist or channel.** Press **Follow for new videos** in
+  that same window, and from then on whatever is added to it downloads by itself
+  while DivinePulse is running. It looks every six hours. Settings → **Video
+  tools** lists what you follow, and stops it.
+- **Only the sound, or with subtitles.** Settings → **Video tools** can save
+  videos as sound only, as an MP3 (which needs `ffmpeg`), or with subtitles in
+  the language you choose beside them.
 - **A video in front of you.** Open the extension's popup on a page with a
   video and press **Grab**, or switch on **Show a download button on videos on
   this site** to have a button on the video itself. Where the video has an

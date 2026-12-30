@@ -374,6 +374,8 @@ pub enum VideoQuality {
     /// Not a conversion to mp3: that needs ffmpeg and re-encodes what was
     /// already fine. This asks for the audio stream the site already has.
     AudioOnly,
+    /// The sound as an MP3, for whatever plays nothing else. Needs ffmpeg.
+    Mp3,
 }
 
 impl VideoQuality {
@@ -383,7 +385,7 @@ impl VideoQuality {
             Self::UpTo1080 => Some(1080),
             Self::UpTo720 => Some(720),
             Self::UpTo480 => Some(480),
-            Self::Best | Self::AudioOnly => None,
+            Self::Best | Self::AudioOnly | Self::Mp3 => None,
         }
     }
 }
@@ -589,6 +591,22 @@ pub struct Settings {
     /// happens to be a video has one rendition -- the one at the address --
     /// and there is nothing for a quality preference to choose between.
     pub video_quality: VideoQuality,
+    /// The language to fetch subtitles in as well, as `en` or `pt-BR`, or
+    /// `all`; empty for none.
+    #[serde(default)]
+    pub video_subtitles: String,
+    /// How much may be downloaded in [`Self::data_allowance_hours`], after
+    /// which everything waits for the next such period; zero for no limit.
+    #[serde(default)]
+    pub data_allowance_bytes: u64,
+    #[serde(default = "a_day")]
+    pub data_allowance_hours: u32,
+    /// Offer to download an address when one is copied.
+    ///
+    /// Off unless asked for. What somebody copies is their business, and a
+    /// program that looks at all of it should have been told to.
+    #[serde(default)]
+    pub watch_clipboard: bool,
     pub proxy: ProxySetting,
     /// The proxy to use when [`Settings::proxy`] is `Manual`.
     ///
@@ -683,6 +701,10 @@ impl Settings {
     }
 }
 
+fn a_day() -> u32 {
+    24
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -736,6 +758,10 @@ impl Default for Settings {
             // thought about it wants. A ceiling is a deliberate trade of
             // quality for bytes and nobody should get it by accident.
             video_quality: VideoQuality::Best,
+            video_subtitles: String::new(),
+            data_allowance_bytes: 0,
+            data_allowance_hours: 24,
+            watch_clipboard: false,
             proxy: ProxySetting::System,
             proxy_address: String::new(),
             scan_downloads: true,
@@ -984,6 +1010,18 @@ pub enum Request {
     /// does not until the first torrent. The two are told apart by the
     /// window from whether anything torrent-shaped is running.
     TorrentPort,
+    /// How much of the data allowance is used, if there is one.
+    DataAllowance,
+    /// Looks at a playlist or channel from now on, and downloads what is new.
+    Follow {
+        url: String,
+    },
+    Unfollow {
+        id: u64,
+    },
+    ListFollows,
+    /// Looks at every followed list now.
+    CheckFollows,
     /// Lists what is inside an archive without downloading it.
     ///
     /// Refused for browser clients. It is a fetch of this program's
@@ -1178,7 +1216,12 @@ impl Request {
             // Nothing secret, but it is a fact about this machine's
             // network rather than about a download, and the browser side
             // is given downloads only.
-            Request::TorrentPort => Some("see or change settings"),
+            Request::TorrentPort | Request::DataAllowance => Some("see or change settings"),
+            // Following makes this machine fetch from then on, unattended.
+            Request::ListFollows
+            | Request::CheckFollows
+            | Request::Follow { .. }
+            | Request::Unfollow { .. } => Some("see or change which lists are followed"),
         }
     }
 }
@@ -1521,6 +1564,33 @@ pub struct BandwidthRuleView {
     pub stop: bool,
 }
 
+/// How much may still be downloaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowanceView {
+    pub limit: u64,
+    pub used: u64,
+    /// Used up, and downloads are waiting.
+    pub spent: bool,
+    /// Minutes until a new period may begin, or `None` before anything has
+    /// been downloaded in this one. Not seconds, or a window that is sent only
+    /// what has changed would be sent this every second.
+    pub renews_in: Option<u64>,
+}
+
+/// A playlist or channel that is looked at for new videos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowView {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    /// Seconds since it was last looked at, or `None` before the first time.
+    pub looked: Option<u64>,
+    /// Why the last look came to nothing.
+    pub error: Option<String>,
+    /// How many downloads it has started.
+    pub started: u64,
+}
+
 /// What the schedule is doing right now.
 ///
 /// Sent beside the rules so the window can say so without working it out
@@ -1583,6 +1653,14 @@ pub enum Response {
     /// The answer to [`Request::ArmedAction`]; `None` when nothing is armed.
     Armed {
         armed: Option<ArmedView>,
+    },
+    /// The answer to [`Request::DataAllowance`]; `None` when none is set.
+    DataAllowance {
+        allowance: Option<AllowanceView>,
+    },
+    /// The answer to everything about followed lists.
+    Follows {
+        follows: Vec<FollowView>,
     },
     /// The answer to [`Request::TorrentPort`]; `None` when nothing is
     /// listening, which includes the engine not having started.
@@ -1742,6 +1820,7 @@ mod tests {
             (VideoQuality::UpTo720, "up_to720"),
             (VideoQuality::UpTo480, "up_to480"),
             (VideoQuality::AudioOnly, "audio_only"),
+            (VideoQuality::Mp3, "mp3"),
         ] {
             let written = serde_json::to_string(&quality).expect("it should serialise");
             assert_eq!(written, format!("\"{name}\""), "{quality:?}");

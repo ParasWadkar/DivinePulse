@@ -24,6 +24,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
 mod autostart;
 mod batch;
+mod clipboard;
 mod fileicon;
 mod notices;
 mod opened;
@@ -437,6 +438,49 @@ async fn forget_credential(
 ) -> Result<serde_json::Value, String> {
     state.simple(Request::RemoveCredential { scope }).await?;
     credentials(state).await
+}
+
+fn follows_reply(reply: Response) -> Result<Vec<idm_ipc::FollowView>, String> {
+    match reply {
+        Response::Follows { follows } => Ok(follows),
+        Response::Rejected { reason } => Err(reason),
+        Response::Error { message } => Err(message),
+        other => Err(format!("unexpected reply: {other:?}")),
+    }
+}
+
+/// The playlists and channels looked at for new videos.
+#[tauri::command]
+async fn follows(state: State<'_, AppState>) -> Result<Vec<idm_ipc::FollowView>, String> {
+    follows_reply(state.request(Request::ListFollows).await)
+}
+
+#[tauri::command]
+async fn follow_list(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Vec<idm_ipc::FollowView>, String> {
+    follows_reply(state.request(Request::Follow { url }).await)
+}
+
+#[tauri::command]
+async fn unfollow_list(
+    state: State<'_, AppState>,
+    id: u64,
+) -> Result<Vec<idm_ipc::FollowView>, String> {
+    follows_reply(state.request(Request::Unfollow { id }).await)
+}
+
+/// Looks at all of them now, without waiting for it.
+#[tauri::command]
+async fn check_follows(state: State<'_, AppState>) -> Result<Vec<idm_ipc::FollowView>, String> {
+    follows_reply(state.request(Request::CheckFollows).await)
+}
+
+/// What was copied is not wanted, or is being fetched.
+#[tauri::command]
+fn dismiss_copied(state: State<'_, AppState>) {
+    state.offer(None);
 }
 
 /// The external programs the app can run, and whether each is here.
@@ -1104,6 +1148,11 @@ fn main() {
             forget_credential,
             sidecars,
             fetch_sidecar,
+            follows,
+            follow_list,
+            unfollow_list,
+            check_follows,
+            dismiss_copied,
             set_queue,
             enable_queue,
             remove_queue,
@@ -1158,6 +1207,7 @@ fn main() {
             start_web(app.handle().clone());
             start_rpc(app.handle().clone());
             start_update_checks(app.handle().clone());
+            tauri::async_runtime::spawn(clipboard::watch(app.handle().clone()));
 
             // A cold start from a double-click: the file is in this launch's
             // own arguments. A file means the user wants to see something

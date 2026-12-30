@@ -144,6 +144,10 @@ pub struct Wanted {
     /// means in yt-dlp's format language is this module's job and not the
     /// protocol's -- the protocol says what the person asked for.
     pub format: Option<String>,
+    /// Turn the sound into an MP3 once it is here.
+    pub mp3: bool,
+    /// The language to fetch subtitles in; empty for none. See [`subtitles`].
+    pub subtitles: String,
     /// The ffmpeg this engine would use, so yt-dlp uses the same one.
     ///
     /// Not a fix for ffmpeg going unfound: yt-dlp searches its own
@@ -179,6 +183,8 @@ impl Wanted {
             referrer: None,
             cookies: None,
             format: None,
+            mp3: false,
+            subtitles: String::new(),
             ffmpeg: None,
             deno: None,
             proxy: None,
@@ -277,6 +283,34 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
         args.push(format.clone());
     }
 
+    if wanted.mp3 {
+        args.push("--extract-audio".to_owned());
+        args.push("--audio-format".to_owned());
+        args.push("mp3".to_owned());
+        // The best of its settings that vary with the sound. The default is
+        // noticeably worse than what it is made from.
+        args.push("--audio-quality".to_owned());
+        args.push("0".to_owned());
+        // Its title and who it is by, which is all a player has to show.
+        args.push("--embed-metadata".to_owned());
+    } else if let Some(languages) = subtitles(&wanted.subtitles) {
+        args.push("--write-subs".to_owned());
+        // The site's own guess at the words, where nobody has written any.
+        // Not with "all": it can guess in a hundred languages.
+        if wanted.subtitles != "all" {
+            args.push("--write-auto-subs".to_owned());
+        }
+        args.push("--sub-langs".to_owned());
+        args.push(languages);
+        if wanted.ffmpeg.is_some() {
+            args.push("--convert-subs".to_owned());
+            args.push("srt".to_owned());
+        }
+        // Sites refuse subtitles sooner than they refuse the video, and by
+        // default that is the end of both.
+        args.push("--ignore-errors".to_owned());
+    }
+
     // The directory, not the file. yt-dlp wants ffprobe from the same
     // place, and giving it the folder lets it find both; naming the ffmpeg
     // binary alone leaves ffprobe to `PATH` again.
@@ -312,15 +346,44 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
     args
 }
 
+/// What to ask yt-dlp for, given a language, or `None` for nothing.
+///
+/// A site may have only the English of one country, or Chinese in one script,
+/// so those count as the language. By name, and not by a pattern for whatever
+/// follows the dash: YouTube calls English that it translated from Bengali
+/// `en-bn`, has one of those for every language there is, and refuses
+/// whoever asks for them all.
+pub fn subtitles(language: &str) -> Option<String> {
+    let also: &[&str] = match language {
+        "" => return None,
+        // The replayed chat of a stream is listed among them.
+        "all" => return Some("all,-live_chat".to_owned()),
+        "en" => &["en-US", "en-GB"],
+        "zh" => &["zh-Hans", "zh-Hant", "zh-CN", "zh-TW", "zh-HK"],
+        "pt" => &["pt-BR"],
+        "es" => &["es-419", "es-MX"],
+        _ => &[],
+    };
+    Some(std::iter::once(&language).chain(also).copied().collect::<Vec<_>>().join(","))
+}
+
+/// Whether this could be a language, for something that goes into a pattern.
+pub fn is_a_language(text: &str) -> bool {
+    text.is_empty()
+        || (text.len() <= 12
+            && text.split('-').all(|part| {
+                (2..=4).contains(&part.len()) && part.chars().all(|c| c.is_ascii_alphanumeric())
+            }))
+}
+
 /// One video of a list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
     pub url: String,
     pub title: String,
+    /// What the list is called; empty when the site does not say.
+    pub list: String,
 }
-
-/// How many of a list's videos are asked for. As many as the picker shows.
-const MOST_LISTED: usize = crate::grab::MOST_LINKS;
 
 /// How long a site has to say what is in a list.
 const LONGEST_LISTING: std::time::Duration = std::time::Duration::from_secs(90);
@@ -358,7 +421,9 @@ pub fn is_only_a_list(url: &str) -> bool {
 }
 
 fn read_item(line: &str) -> Option<Listed> {
-    let (url, title) = line.trim().strip_prefix(ITEM)?.split_once('\t')?;
+    let mut fields = line.trim().strip_prefix(ITEM)?.split('\t');
+    let (url, title) = (fields.next()?, fields.next()?);
+    let list = fields.next().filter(|name| *name != UNKNOWN).unwrap_or_default();
     let wanted = url.starts_with("http://") || url.starts_with("https://");
     // What a site says of one that is private or gone. It cannot be fetched,
     // and it has no name to be ticked by.
@@ -366,6 +431,7 @@ fn read_item(line: &str) -> Option<Listed> {
     (wanted && there).then(|| Listed {
         url: url.to_owned(),
         title: if title == UNKNOWN { String::new() } else { title.to_owned() },
+        list: list.to_owned(),
     })
 }
 
@@ -375,12 +441,13 @@ pub async fn list_with(
     url: &str,
     deno: Option<&Path>,
     proxy: Option<&str>,
+    most: usize,
 ) -> Result<Vec<Listed>, VideoError> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(["--encoding", "utf-8", "--no-colors", "--flat-playlist", "--yes-playlist"])
-        .args(["--playlist-end", &MOST_LISTED.to_string()])
-        .args(["--print", &format!("{ITEM}%(webpage_url,url)s\t%(title)s")])
+        .args(["--playlist-end", &most.to_string()])
+        .args(["--print", &format!("{ITEM}%(webpage_url,url)s\t%(title)s\t%(playlist_title)s")])
         .args(["--js-runtimes", "node"]);
     if let Some(deno) = deno {
         command.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
@@ -465,7 +532,7 @@ pub fn selector(quality: VideoQuality) -> Option<String> {
         // The audio the site already has, in the container it already has
         // it in. Converting it would need ffmpeg and would re-encode
         // something that was fine.
-        VideoQuality::AudioOnly => Some("ba/b".to_owned()),
+        VideoQuality::AudioOnly | VideoQuality::Mp3 => Some("ba/b".to_owned()),
         other => other
             .max_height()
             .map(|height| format!("bv*[height<={height}]+ba/b[height<={height}]/b")),
@@ -554,7 +621,9 @@ pub async fn fetch_with(
 
     let status = child.wait().await?;
     let said = complaints.await.unwrap_or_default();
-    if !status.success() {
+    // Said only once the finished file is in its place, so whatever it was
+    // unhappy about after that was not the video.
+    if !status.success() && landed.is_none() {
         return Err(refusal(&said, || format!("exit {status}")));
     }
 
@@ -682,6 +751,46 @@ mod tests {
     }
 
     #[test]
+    fn an_mp3_is_made_from_the_sound_alone() {
+        let args = arguments(&Wanted {
+            format: selector(VideoQuality::Mp3),
+            mp3: true,
+            subtitles: "en".into(),
+            ..plain()
+        });
+        assert!(args.windows(2).any(|pair| pair == ["-f", "ba/b"]), "{args:?}");
+        assert!(args.windows(2).any(|pair| pair == ["--audio-format", "mp3"]));
+        assert!(!args.iter().any(|a| a == "--write-subs"), "there is nothing to put them on");
+    }
+
+    #[test]
+    fn subtitles_are_asked_for_in_the_language_chosen_and_never_cost_the_video() {
+        assert!(!arguments(&plain()).iter().any(|a| a == "--write-subs"));
+        let asked = |language: &str| {
+            arguments(&Wanted { subtitles: language.into(), ffmpeg: Some("f".into()), ..plain() })
+        };
+        let args = asked("en");
+        assert!(args.windows(2).any(|pair| pair == ["--sub-langs", "en,en-US,en-GB"]));
+        assert!(args.windows(2).any(|pair| pair == ["--convert-subs", "srt"]));
+        for flag in ["--write-subs", "--write-auto-subs", "--ignore-errors"] {
+            assert!(args.iter().any(|a| a == flag), "{flag}");
+        }
+        let args = asked("all");
+        assert!(args.windows(2).any(|pair| pair == ["--sub-langs", "all,-live_chat"]));
+        assert!(!args.iter().any(|a| a == "--write-auto-subs"), "that would be hundreds");
+    }
+
+    #[test]
+    fn a_language_is_not_a_pattern() {
+        for right in ["", "en", "all", "pt-BR", "zh-Hans", "es-419"] {
+            assert!(is_a_language(right), "{right}");
+        }
+        for wrong in [".*", "e", "en,fr", "en ", "--exec", "en-", "a-very-long-one"] {
+            assert!(!is_a_language(wrong), "{wrong}");
+        }
+    }
+
+    #[test]
     fn a_list_is_told_from_a_video_and_from_everything_else() {
         for (url, list, only) in [
             ("https://www.youtube.com/playlist?list=PL1", true, true),
@@ -705,6 +814,8 @@ mod tests {
             ("https://x.invalid/v?a=1", "One: 100%")
         );
         assert_eq!(read_item("idmitem https://x.invalid/v\tNA").unwrap().title, "");
+        assert_eq!(read_item("idmitem https://x.invalid/v\tOne\tMine").unwrap().list, "Mine");
+        assert_eq!(read_item("idmitem https://x.invalid/v\tOne\tNA").unwrap().list, "");
         assert_eq!(read_item("idmitem https://x.invalid/v\t[Private video]"), None);
         assert_eq!(read_item("idmitem NA\tOne"), None);
     }

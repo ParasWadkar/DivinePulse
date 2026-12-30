@@ -204,3 +204,14 @@ async fn the_sound_is_counted_on_from_the_picture() {
     .unwrap();
     assert_eq!(seen[..3], [(500, Some(1000)), (1000, Some(1000)), (1050, Some(1200))]);
 }
+
+#[tokio::test]
+async fn a_video_that_is_here_is_not_failed_over_its_subtitles() {
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = Wanted {
+        subtitles: "en".into(),
+        ..Wanted::new("https://example.invalid/grumbles", dir.path())
+    };
+    let got = video::fetch_with(stub(), &wanted, |_| {}, |_| {}).await.expect("the video came");
+    assert!(got.path.exists());
+}

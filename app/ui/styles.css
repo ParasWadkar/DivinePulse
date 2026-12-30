@@ -2883,3 +2883,9 @@ button.queue-remove:hover {
 :root[data-mica="on"] .content {
   background: color-mix(in srgb, var(--bg) 72%, transparent);
 }
+
+/* An address that was copied: as much of it as there is room for. */
+.notice-url {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}

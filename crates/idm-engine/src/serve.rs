@@ -247,6 +247,14 @@ struct Inner {
     /// handover, and reading the clock and walking the rules there would
     /// put both on the path of starting every download.
     in_force: Mutex<crate::schedule::Action>,
+    /// What has been used of the data allowance, and when downloads may go on
+    /// if it was all of it.
+    allowance: Mutex<crate::allowance::Allowance>,
+    spent_until: Mutex<Option<u64>>,
+    /// The playlists and channels looked at for new videos.
+    follows: Mutex<Vec<crate::follows::Follow>>,
+    /// Rung for one that has never been looked at.
+    follow_added: tokio::sync::Notify,
     /// Where saved passwords live.
     ///
     /// Behind a trait so the tests can prove the refusals without writing
@@ -387,6 +395,14 @@ impl Engine {
                 pairings: Mutex::new(PairingStore::load(
                     settings_file.with_file_name("pairings.json"),
                 )),
+                allowance: Mutex::new(crate::allowance::Allowance::load(
+                    &settings_file.with_file_name("allowance.json"),
+                )),
+                spent_until: Mutex::new(None),
+                follows: Mutex::new(crate::follows::load(
+                    &settings_file.with_file_name("follows.json"),
+                )),
+                follow_added: tokio::sync::Notify::new(),
                 settings_file,
                 store,
                 rows: Mutex::new(HashMap::new()),
@@ -414,6 +430,8 @@ impl Engine {
         start_stall_watchdog(Arc::clone(&engine.inner));
         start_progress_writer(Arc::clone(&engine.inner));
         start_bandwidth_schedule(Arc::clone(&engine.inner));
+        start_counting_data(Arc::clone(&engine.inner));
+        start_following(Arc::clone(&engine.inner));
         engine
     }
 
@@ -1602,7 +1620,13 @@ const STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 /// makes "a megabyte a second normally, full speed overnight" expressible;
 /// taking the lower of the two would silently make it impossible. With no
 /// rule in force the engine-wide limit applies unchanged.
+///
+/// Except that an allowance that is used up beats them all. It is there for a
+/// connection that costs money, and "full speed overnight" did not mean that.
 async fn effective_action(inner: &Arc<Inner>) -> crate::schedule::Action {
+    if inner.spent_until.lock().await.is_some() {
+        return crate::schedule::Action::Stop;
+    }
     let rules = inner.rules.lock().await.clone();
     match crate::schedule::in_force(crate::schedule::now(), &rules) {
         Some(action) => action,
@@ -1634,6 +1658,133 @@ async fn apply_schedule(inner: &Arc<Inner>) -> bool {
         inner.limiter.set_rate(bytes);
     }
     changed
+}
+
+/// Seconds since 1970.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// How often what has come in is counted, and so how far past an allowance a
+/// download can get.
+const COUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often the count is written down while it is changing.
+const RECORD_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Counts everything downloaded, and stops it when the allowance is used up.
+///
+/// Counted whether or not there is an allowance, so that setting one half way
+/// through a day does not begin with that day's downloads forgotten.
+fn start_counting_data(inner: Arc<Inner>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+
+    let mut saved = inner.settings_saved.subscribe();
+    tokio::spawn(async move {
+        let path = inner.settings_file.with_file_name("allowance.json");
+        let mut counted = 0;
+        let mut recorded = *inner.allowance.lock().await;
+        let mut recorded_at = std::time::Instant::now();
+        loop {
+            let (limit, hours) = {
+                let settings = inner.settings.lock().await;
+                (settings.data_allowance_bytes, settings.data_allowance_hours)
+            };
+            let passed = inner.limiter.passed();
+            let (now_used, until) = {
+                let mut allowance = inner.allowance.lock().await;
+                let until = allowance.count(passed - counted, unix_now(), limit, hours);
+                (*allowance, until)
+            };
+            counted = passed;
+
+            let was = std::mem::replace(&mut *inner.spent_until.lock().await, until);
+            let turned = was.is_some() != until.is_some();
+            if now_used != recorded && (turned || recorded_at.elapsed() >= RECORD_EVERY) {
+                now_used.save(&path);
+                (recorded, recorded_at) = (now_used, std::time::Instant::now());
+            }
+            // Whether or not this is what changed it: a save of the settings
+            // applies the schedule too, and stops nothing.
+            if turned {
+                apply_schedule(&inner).await;
+                enforce_stop(&inner).await;
+                pump(Arc::clone(&inner)).await;
+            }
+
+            tokio::select! {
+                () = tokio::time::sleep(COUNT_EVERY) => {}
+                _ = saved.changed() => {}
+            }
+        }
+    });
+}
+
+/// How often it is asked whether any followed list is due.
+const FOLLOW_TICK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Looks at followed lists as they come due, and downloads what is new.
+fn start_following(inner: Arc<Inner>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        loop {
+            let due: Vec<crate::follows::Follow> = {
+                let follows = inner.follows.lock().await;
+                let now = unix_now();
+                follows.iter().filter(|follow| follow.is_due(now)).cloned().collect()
+            };
+            // One at a time. They are nearly always all the same site, which
+            // takes a dozen questions at once for a robot.
+            for follow in due {
+                look_at_followed(&inner, follow.id, &follow.url, follow.to_read()).await;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(FOLLOW_TICK) => {}
+                () = inner.follow_added.notified() => {}
+            }
+        }
+    });
+}
+
+async fn look_at_followed(inner: &Arc<Inner>, id: u64, url: &str, most: usize) {
+    let engine = Engine { inner: Arc::clone(inner) };
+    let settings = inner.settings.lock().await.clone();
+    let proxy = crate::proxy::mode_for(&settings, url).await;
+    let listed = Engine::videos_of(url, &proxy, most).await;
+
+    let new = {
+        let mut follows = inner.follows.lock().await;
+        // Unfollowed while the site was answering.
+        let Some(follow) = follows.iter_mut().find(|follow| follow.id == id) else { return };
+        let new = match listed {
+            Ok(listed) => follow.take_in(&listed, unix_now()),
+            Err(why) => {
+                follow.went_wrong(why, unix_now());
+                Vec::new()
+            }
+        };
+        crate::follows::save(&inner.settings_file.with_file_name("follows.json"), &follows);
+        new
+    };
+
+    let client = ClientInfo { name: idm_ipc::DESKTOP_CLIENT.to_owned(), client_id: None };
+    for video in new {
+        let request = idm_ipc::DownloadRequest {
+            filename: (!video.title.is_empty())
+                .then(|| format!("{}.mp4", video.title.replace(['/', '\\'], "-"))),
+            url: video.url,
+            ..Default::default()
+        };
+        if let Response::Rejected { reason } = engine.enqueue(&client, request).await {
+            tracing::warn!(%reason, "a new video in a followed list was not taken");
+        }
+    }
 }
 
 /// Keeps the speed limit in step with the time of day.
@@ -2997,14 +3148,24 @@ async fn run_video(
         )));
     }
 
-    let (quality, sorted) = {
+    let (quality, sorted, subtitles) = {
         let settings = inner.settings.lock().await;
-        (settings.video_quality, settings.sort_into_folders)
+        (settings.video_quality, settings.sort_into_folders, settings.video_subtitles.clone())
     };
+    let ffmpeg = idm_media::sidecar::find(idm_media::sidecar::Tool::Ffmpeg, Some(&tools));
+    let mp3 = quality == idm_ipc::protocol::VideoQuality::Mp3;
+    // Before the sound is fetched, not after.
+    if mp3 && ffmpeg.is_none() {
+        return Err(Some(Failure::from_tool(
+            "Making an MP3 needs ffmpeg: get it in Settings, Video tools.",
+        )));
+    }
     // Not sorted when it was queued, because "watch" is not a kind of file.
     let output_dir = if sorted {
         let kind = match quality {
-            idm_ipc::protocol::VideoQuality::AudioOnly => "a.m4a",
+            idm_ipc::protocol::VideoQuality::AudioOnly | idm_ipc::protocol::VideoQuality::Mp3 => {
+                "a.m4a"
+            }
             _ => "a.mp4",
         };
         let base = base_of(&config.output_dir);
@@ -3031,16 +3192,21 @@ async fn run_video(
         // module's business, and what the person asked for is the
         // protocol's.
         format: crate::video::selector(quality),
+        mp3,
+        subtitles,
         // Resolved by this engine's own search, which prefers a trusted
         // copy over whatever is on PATH, rather than leaving yt-dlp to the
         // reverse precedence.
-        ffmpeg: idm_media::sidecar::find(idm_media::sidecar::Tool::Ffmpeg, Some(&tools)),
+        ffmpeg,
         deno: crate::video::find_deno(&tools),
         proxy: None,
         limit_bps: 0,
     };
     // Alive until the fetch is over, which is as long as this function runs.
-    let _relay = connect_video(&mut wanted, config).await;
+    let relay = connect_video(&mut wanted, config).await;
+    // Through a proxy of the machine's own the bytes pass this program by.
+    let uncounted = relay.is_none().then(|| inner.limiter.clone());
+    let mut counted = 0;
 
     let name_inner = Arc::clone(inner);
     let name_dir = wanted.output_dir.clone();
@@ -3049,6 +3215,10 @@ async fn run_video(
         &program,
         &wanted,
         move |progress| {
+            if let Some(limiter) = &uncounted {
+                limiter.note(progress.downloaded.saturating_sub(counted));
+                counted = counted.max(progress.downloaded);
+            }
             if let Ok(mut jobs) = progress_inner.jobs.try_lock()
                 && let Some(record) = jobs.get_mut(&id)
             {
@@ -4204,25 +4374,38 @@ impl Engine {
         }
     }
 
-    /// The videos of a playlist, for the same picker as a page's links.
-    async fn list_videos(url: &str, proxy: &idm_net::client::ProxyMode) -> Response {
+    /// What yt-dlp says is in a list, or why it cannot say.
+    async fn videos_of(
+        url: &str,
+        proxy: &idm_net::client::ProxyMode,
+        most: usize,
+    ) -> Result<Vec<crate::video::Listed>, String> {
         let tools = crate::sidecars::dir();
-        let program = match crate::video::find(&tools) {
-            Ok(program) => program,
-            Err(crate::video::VideoError::Missing(_)) => {
-                return Response::Rejected {
-                    reason: "To see the videos in a list, get yt-dlp in Settings, Video tools"
-                        .into(),
-                };
+        let program = crate::video::find(&tools).map_err(|error| match error {
+            crate::video::VideoError::Missing(_) => {
+                "To see the videos in a list, get yt-dlp in Settings, Video tools".to_owned()
             }
-            Err(error) => return Response::Rejected { reason: error.to_string() },
-        };
+            error => error.to_string(),
+        })?;
         let proxy = match proxy {
             idm_net::client::ProxyMode::Manual(address) => Some(address.as_str()),
             _ => None,
         };
         let deno = crate::video::find_deno(&tools);
-        match crate::video::list_with(&program, url, deno.as_deref(), proxy).await {
+        crate::video::list_with(
+            &program,
+            &crate::follows::list_of(url),
+            deno.as_deref(),
+            proxy,
+            most,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    /// The videos of a playlist, for the same picker as a page's links.
+    async fn list_videos(url: &str, proxy: &idm_net::client::ProxyMode) -> Response {
+        match Self::videos_of(url, proxy, crate::grab::MOST_LINKS).await {
             Ok(videos) => Response::Grabbed {
                 note: (videos.len() >= crate::grab::MOST_LINKS)
                     .then(|| format!("only the first {} are shown", crate::grab::MOST_LINKS)),
@@ -4238,7 +4421,85 @@ impl Engine {
                 pages: 1,
                 videos: true,
             },
-            Err(error) => Response::Rejected { reason: error.to_string() },
+            Err(reason) => Response::Rejected { reason },
+        }
+    }
+
+    async fn follow(&self, url: String) -> Response {
+        let request = idm_ipc::DownloadRequest { url: url.clone(), ..Default::default() };
+        if let Err(reason) = request.validate_with(true) {
+            return Response::Rejected { reason };
+        }
+        if !crate::video::is_a_list(&url) {
+            return Response::Rejected { reason: "that is not a playlist or a channel".into() };
+        }
+        let url = crate::follows::list_of(&url);
+        {
+            let mut follows = self.inner.follows.lock().await;
+            if follows.iter().any(|follow| follow.url == url) {
+                return Response::Rejected { reason: "that list is followed already".into() };
+            }
+            if follows.len() >= crate::follows::MOST_FOLLOWED {
+                return Response::Rejected {
+                    reason: format!("at most {} lists", crate::follows::MOST_FOLLOWED),
+                };
+            }
+            let id = follows.iter().map(|follow| follow.id).max().unwrap_or(0) + 1;
+            follows.push(crate::follows::Follow::new(id, url));
+            crate::follows::save(
+                &self.inner.settings_file.with_file_name("follows.json"),
+                &follows,
+            );
+        }
+        self.inner.follow_added.notify_one();
+        self.list_follows().await
+    }
+
+    async fn unfollow(&self, id: u64) -> Response {
+        {
+            let mut follows = self.inner.follows.lock().await;
+            follows.retain(|follow| follow.id != id);
+            crate::follows::save(
+                &self.inner.settings_file.with_file_name("follows.json"),
+                &follows,
+            );
+        }
+        self.list_follows().await
+    }
+
+    async fn list_follows(&self) -> Response {
+        let now = unix_now();
+        let follows = self.inner.follows.lock().await;
+        Response::Follows {
+            follows: follows
+                .iter()
+                .map(|follow| idm_ipc::FollowView {
+                    id: follow.id,
+                    url: follow.url.clone(),
+                    title: follow.title.clone(),
+                    looked: (follow.checked > 0).then(|| now.saturating_sub(follow.checked)),
+                    error: follow.error.clone(),
+                    started: follow.started,
+                })
+                .collect(),
+        }
+    }
+
+    async fn data_allowance(&self) -> Response {
+        let (limit, hours) = {
+            let settings = self.inner.settings.lock().await;
+            (settings.data_allowance_bytes, settings.data_allowance_hours)
+        };
+        let used = *self.inner.allowance.lock().await;
+        let spent = self.inner.spent_until.lock().await.is_some();
+        let ends = used.began + u64::from(hours.max(1)) * 3600;
+        Response::DataAllowance {
+            allowance: (limit > 0).then(|| idm_ipc::AllowanceView {
+                limit,
+                used: used.used,
+                spent,
+                renews_in: (used.began > 0).then(|| ends.saturating_sub(unix_now()).div_ceil(60)),
+            }),
         }
     }
 
@@ -4364,12 +4625,7 @@ impl Engine {
         let rules = self.inner.rules.lock().await.clone();
         let now = crate::schedule::now();
         let from_a_rule = crate::schedule::in_force(now, &rules);
-        let action = match from_a_rule {
-            Some(action) => action,
-            None => crate::schedule::Action::Limit(
-                self.inner.settings.lock().await.speed_limit_bytes_per_sec,
-            ),
-        };
+        let action = effective_action(&self.inner).await;
 
         Response::BandwidthRules {
             rules: rules
@@ -4586,6 +4842,14 @@ impl Engine {
             Ok(vetted) => settings.torrent_trackers = vetted,
             Err(reason) => return Response::Rejected { reason },
         }
+
+        settings.video_subtitles = settings.video_subtitles.trim().to_owned();
+        if !crate::video::is_a_language(&settings.video_subtitles) {
+            return Response::Rejected {
+                reason: "a language for subtitles looks like en, or pt-BR".into(),
+            };
+        }
+        settings.data_allowance_hours = settings.data_allowance_hours.clamp(1, 24 * 31);
 
         // The hidden list is plain text from the window. Capped and trimmed so
         // a settings file cannot be made to grow without bound, and
@@ -4959,6 +5223,17 @@ impl Handler for Engine {
             }
             Request::CancelPostAction => self.cancel_post_action().await,
             Request::ArmedAction => self.armed_action().await,
+            Request::DataAllowance => self.data_allowance().await,
+            Request::Follow { url } => self.follow(url).await,
+            Request::Unfollow { id } => self.unfollow(id).await,
+            Request::ListFollows => self.list_follows().await,
+            Request::CheckFollows => {
+                for follow in self.inner.follows.lock().await.iter_mut() {
+                    follow.checked = 0;
+                }
+                self.inner.follow_added.notify_one();
+                self.list_follows().await
+            }
             Request::TorrentPort => {
                 // The session, not the setting. It does not exist until the
                 // first torrent, and when it does exist the port it got may
@@ -6476,6 +6751,10 @@ mod tests {
             download_dir: dir.path().display().to_string(),
             hidden_browsers: vec!["Firefox".to_owned()],
             video_quality: idm_ipc::protocol::VideoQuality::UpTo720,
+            video_subtitles: "pt-BR".to_owned(),
+            data_allowance_bytes: 5_000_000_000,
+            data_allowance_hours: 720,
+            watch_clipboard: true,
             proxy: idm_ipc::ProxySetting::Manual,
             proxy_address: "http://127.0.0.1:3128".to_owned(),
             scan_downloads: false,
@@ -7183,6 +7462,82 @@ mod tests {
             2_000_000,
             "with no rule left, the everyday limit applies again",
         );
+    }
+
+    async fn until(mut wanted: impl AsyncFnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if wanted().await {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_data_allowance_that_is_used_up_holds_downloads_until_there_is_more() {
+        let (_dir, engine) = engine_with_queues();
+        let allow = |bytes| Settings { data_allowance_bytes: bytes, ..Settings::default() };
+        engine.set_settings(allow(1000)).await;
+        engine.inner.limiter.note(999);
+        assert!(until(async || engine.inner.allowance.lock().await.used == 999).await);
+        assert_eq!(*engine.inner.in_force.lock().await, crate::schedule::Action::Limit(0));
+
+        engine.inner.limiter.note(1);
+        let stopped = async || *engine.inner.in_force.lock().await == crate::schedule::Action::Stop;
+        assert!(until(stopped).await, "it was used up and downloads went on");
+        let reply = engine.handle(&desktop(), Request::DataAllowance).await;
+        let Response::DataAllowance { allowance: Some(view) } = reply else { panic!("{reply:?}") };
+        assert!(view.spent && view.used == 1000 && view.limit == 1000, "{view:?}");
+        assert!(view.renews_in.is_some_and(|left| (1439..=1440).contains(&left)), "{view:?}");
+
+        let request = DownloadRequest {
+            url: "https://example.invalid/held.bin".into(),
+            ..Default::default()
+        };
+        let queued = engine.handle(&desktop(), Request::Enqueue(request)).await;
+        let Response::Accepted { id } = queued else { panic!("{queued:?}") };
+        assert!(engine.inner.jobs.lock().await[&id].waiting);
+
+        engine.set_settings(allow(5000)).await;
+        let started = async || !engine.inner.jobs.lock().await[&id].waiting;
+        assert!(until(started).await, "it was given more and nothing went on");
+    }
+
+    #[tokio::test]
+    async fn an_allowance_used_up_before_a_restart_still_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let used = crate::allowance::Allowance { began: unix_now(), used: 2000 };
+        used.save(&dir.path().join("allowance.json"));
+        let settings = Settings { data_allowance_bytes: 1000, ..Settings::default() };
+        save_settings(&dir.path().join("settings.json"), &settings);
+
+        let engine =
+            Engine::with_settings_file(dir.path().into(), 8, dir.path().join("settings.json"));
+        let stopped = async || *engine.inner.in_force.lock().await == crate::schedule::Action::Stop;
+        assert!(until(stopped).await);
+    }
+
+    #[tokio::test]
+    async fn a_list_can_be_followed_once_and_only_by_the_person_here() {
+        let (_dir, engine) = engine_with_queues();
+        let follow = |url: &str| Request::Follow { url: url.to_owned() };
+        let list = "https://www.youtube.com/playlist?list=PLx";
+        for other in [browser(), remote()] {
+            let reply = engine.handle(&other, follow(list)).await;
+            assert!(matches!(reply, Response::Rejected { .. }), "{reply:?}");
+        }
+        for wrong in ["https://www.youtube.com/watch?v=a", "file:///c:/x", "nonsense"] {
+            let reply = engine.handle(&desktop(), follow(wrong)).await;
+            assert!(matches!(reply, Response::Rejected { .. }), "{wrong}: {reply:?}");
+        }
+        let reply = engine.handle(&desktop(), follow(list)).await;
+        let Response::Follows { follows } = reply else { panic!("{reply:?}") };
+        assert_eq!(follows.len(), 1);
+        let reply = engine.handle(&desktop(), follow(list)).await;
+        assert!(matches!(reply, Response::Rejected { .. }), "{reply:?}");
+        let reply = engine.handle(&desktop(), Request::Unfollow { id: follows[0].id }).await;
+        assert!(matches!(&reply, Response::Follows { follows } if follows.is_empty()), "{reply:?}");
     }
 
     #[tokio::test]

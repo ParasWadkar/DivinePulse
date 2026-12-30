@@ -67,6 +67,8 @@ pub struct AppState {
     /// Held while an installer is being fetched, so that the daily look and
     /// somebody pressing the button do not write one file between them.
     pub fetching_update: tokio::sync::Mutex<()>,
+    /// The address last copied, while it is being offered.
+    copied: std::sync::Mutex<Option<String>>,
     /// Files the shell opened with this app, waiting for the window to ask.
     ///
     /// Kept rather than only announced, because a double-click can launch the
@@ -92,6 +94,7 @@ impl AppState {
             client: ClientInfo { name: "desktop".to_owned(), client_id: None },
             update: std::sync::Mutex::new(None),
             fetching_update: tokio::sync::Mutex::new(()),
+            copied: std::sync::Mutex::new(None),
             opened: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -113,6 +116,13 @@ impl AppState {
         match self.request(Request::GetSettings).await {
             Response::Settings(settings) => settings.auto_update,
             _ => false,
+        }
+    }
+
+    /// Offers an address that was copied, or takes the offer back.
+    pub fn offer(&self, url: Option<String>) {
+        if let Ok(mut copied) = self.copied.lock() {
+            *copied = url;
         }
     }
 
@@ -248,8 +258,15 @@ impl AppState {
             _ => (None, false),
         };
 
+        let allowance = match self.request(Request::DataAllowance).await {
+            Response::DataAllowance { allowance } => allowance,
+            _ => None,
+        };
+
         Ok(serde_json::json!({
             "jobs": jobs,
+            "allowance": allowance,
+            "copied": self.copied.lock().ok().and_then(|copied| copied.clone()),
             "torrent_port": torrent_port,
             "torrent_reached": torrent_reached,
             "settings": settings,
@@ -370,6 +387,7 @@ mod tests {
             client: ClientInfo { name: "test".to_owned(), client_id: None },
             update: std::sync::Mutex::new(None),
             fetching_update: tokio::sync::Mutex::new(()),
+            copied: std::sync::Mutex::new(None),
             opened: std::sync::Mutex::new(Vec::new()),
         };
 
