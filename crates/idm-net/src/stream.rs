@@ -310,9 +310,8 @@ where
         .unwrap_or_else(|| stem_from(url));
 
     std::fs::create_dir_all(&options.output_dir)?;
-    let scratch = Scratch(options.output_dir.join(format!(".{stem}.parts")));
-    let scratch = scratch.0.as_path();
-    std::fs::create_dir_all(scratch)?;
+    let pieces = Pieces::open(Pieces::at(&options.output_dir, &stem), &plan)?;
+    let scratch = pieces.0.as_path();
 
     let client = manifest_client(options)?;
     let total = plan.segment_count();
@@ -367,28 +366,57 @@ where
     let (path, muxed, note) = finish(&stem, options, &plan, &video_file, audio_file.as_deref())?;
 
     let written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    Pieces::clear(pieces.0);
 
     Ok(StreamReport { path, bytes: written, segments: total, label: plan.label, muxed, note })
 }
 
-/// The folder a stream's pieces are kept in, gone when the download is.
+/// The folder a stream's pieces are kept in until there is a whole one.
 ///
-/// However it ends: nothing in it is ever read by another attempt, and a
-/// download that failed or was cancelled used to leave it behind.
-struct Scratch(PathBuf);
+/// Kept when the download stops, for whatever reason, and looked in when it
+/// goes on: a film paused at the last minute used to be fetched from the
+/// first. Gone when the film is made, or cancelled.
+struct Pieces(PathBuf);
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+/// Says, in the folder itself, what its pieces are pieces of.
+const OF: &str = "of";
+
+impl Pieces {
+    fn at(output_dir: &Path, stem: &str) -> PathBuf {
+        output_dir.join(format!(".{stem}.parts"))
+    }
+
+    /// Opens the folder, keeping what is in it only if that is this stream.
+    fn open(folder: PathBuf, plan: &Plan) -> Result<Self> {
+        let of = what_it_is(plan);
+        if std::fs::read_to_string(folder.join(OF)).ok().as_deref() != Some(&of) {
+            if folder.exists() {
+                std::fs::remove_dir_all(&folder)?;
+            }
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(folder.join(OF), of)?;
+        }
+        Ok(Self(folder))
+    }
+
+    /// Nothing in it is wanted any more.
+    fn clear(folder: PathBuf) {
+        // First, so that nothing takes what is left for something to go on
+        // with, and so that the thread below can tell a folder that has been
+        // begun again from the one it was asked to remove.
+        let _ = std::fs::remove_file(folder.join(OF));
+        if std::fs::remove_dir_all(&folder).is_ok() || !folder.exists() {
             return;
         }
         // A piece was being written that moment. It is stopped by now, and
         // lets go of its file a moment later.
-        let folder = std::mem::take(&mut self.0);
         std::thread::spawn(move || {
             for _ in 0..20 {
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                if std::fs::remove_dir_all(&folder).is_ok() || !folder.exists() {
+                if folder.join(OF).exists()
+                    || std::fs::remove_dir_all(&folder).is_ok()
+                    || !folder.exists()
+                {
                     return;
                 }
             }
@@ -396,11 +424,66 @@ impl Drop for Scratch {
     }
 }
 
+/// Throws away the pieces of a stream that was to be saved as `path`.
+pub fn clear_pieces(path: &Path) {
+    let (Some(folder), Some(name)) =
+        (path.parent(), path.file_name().and_then(|name| name.to_str()))
+    else {
+        return;
+    };
+    let pieces = Pieces::at(folder, &strip_known_extension(name));
+    if pieces.is_dir() {
+        Pieces::clear(pieces);
+    }
+}
+
+/// Which stream this is, told by the names of its pieces.
+///
+/// Without what follows the `?`, which is mostly a pass that is only good for
+/// an hour. Unless the names are then all the same, and the difference between
+/// one piece and the next is in there too.
+fn what_it_is(plan: &Plan) -> String {
+    use sha2::{Digest, Sha256};
+    let tracks: Vec<&Track> = std::iter::once(&plan.video).chain(&plan.audio).collect();
+    let path = |url: &str| match reqwest::Url::parse(url) {
+        Ok(url) => url.path().to_owned(),
+        Err(_) => url.to_owned(),
+    };
+    let told_apart = tracks.iter().all(|track| {
+        let names: std::collections::HashSet<String> =
+            track.segments.iter().map(|url| path(url)).collect();
+        names.len() == track.segments.len()
+    });
+    let mut hash = Sha256::new();
+    for track in tracks {
+        hash.update(format!("{} {:?}\n", track.container, track.init.as_deref().map(path)));
+        for url in &track.segments {
+            hash.update(if told_apart { path(url) } else { url.clone() });
+            hash.update("\n");
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// Puts a piece on the disk, whole or not at all.
+///
+/// Under its own name only once it is really there: whatever has that name is
+/// taken for finished later on, after a power cut as well.
+fn keep(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let half = path.with_extension("half");
+    let mut file = std::fs::File::create(&half)?;
+    file.write_all(body)?;
+    file.sync_data()?;
+    drop(file);
+    std::fs::rename(half, path)
+}
+
 /// Fetches that end with the download that wanted them.
 ///
 /// A task that is only let go of carries on: a stream that was paused went
 /// on fetching every piece of itself, unseen.
-struct Crew(Vec<tokio::task::JoinHandle<Result<PathBuf>>>);
+struct Crew(Vec<tokio::task::JoinHandle<Result<()>>>);
 
 impl Drop for Crew {
     fn drop(&mut self) {
@@ -524,6 +607,26 @@ where
     let offset = usize::from(track.init.is_some());
     urls.extend(track.segments.iter().cloned().enumerate().map(|(i, u)| (i + offset, u)));
 
+    let place = |index: usize| scratch.join(format!("{prefix}{index:06}"));
+    // Here from before, if this is a download going on.
+    let here: Vec<bool> = urls
+        .iter()
+        .map(|(index, _)| {
+            let Ok(about) = std::fs::metadata(place(*index)) else { return false };
+            done.fetch_add(1, Ordering::Relaxed);
+            bytes.fetch_add(about.len(), Ordering::Relaxed);
+            true
+        })
+        .collect();
+    let so_far = || StreamProgress {
+        segments_done: done.load(Ordering::Relaxed) as usize,
+        segments_total: total,
+        bytes: bytes.load(Ordering::Relaxed),
+    };
+    if here.contains(&true) {
+        progress(so_far());
+    }
+
     // Fetched once rather than per segment: a playlist names one key for
     // all of them, and asking the key server hundreds of times for the same
     // sixteen bytes is both slow and conspicuous.
@@ -542,7 +645,10 @@ where
         // Numbered by position, not by the server's name for it: two
         // segments can share a filename, and joining them in the wrong order
         // produces a file that plays and is wrong.
-        let path = scratch.join(format!("{prefix}{index:06}"));
+        let path = place(index);
+        if here[index] {
+            continue;
+        }
         let client = client.clone();
         let limit = Arc::clone(&limit);
         let done = Arc::clone(done);
@@ -569,23 +675,21 @@ where
                 _ => body,
             };
 
-            std::fs::write(&path, &body)?;
+            let length = body.len() as u64;
+            tokio::task::spawn_blocking(move || keep(&path, &body))
+                .await
+                .map_err(|error| StreamError::Http(error.to_string()))??;
             done.fetch_add(1, Ordering::Relaxed);
-            bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
-            Ok::<PathBuf, StreamError>(path)
+            bytes.fetch_add(length, Ordering::Relaxed);
+            Ok::<(), StreamError>(())
         }));
     }
 
-    let mut parts = Vec::with_capacity(tasks.0.len());
     for task in &mut tasks.0 {
-        parts.push(task.await.map_err(|error| StreamError::Http(error.to_string()))??);
-        progress(StreamProgress {
-            segments_done: done.load(Ordering::Relaxed) as usize,
-            segments_total: total,
-            bytes: bytes.load(Ordering::Relaxed),
-        });
+        task.await.map_err(|error| StreamError::Http(error.to_string()))??;
+        progress(so_far());
     }
-    Ok(parts)
+    Ok((0..here.len()).map(place).collect())
 }
 
 fn manifest_client(options: &StreamOptions) -> Result<reqwest::Client> {
@@ -796,6 +900,32 @@ mod tests {
         // And it does end.
         assert!(answer(1000, 503).await.is_err());
         assert_eq!(asked.get(), 10);
+    }
+
+    #[test]
+    fn pieces_are_only_taken_up_again_by_the_stream_they_are_of() {
+        let plan = |names: &[&str]| {
+            let mut plan = ts_plan();
+            plan.video.segments = names.iter().map(|name| format!("https://x/{name}")).collect();
+            plan
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Pieces::at(dir.path(), "film");
+        let left = |plan: &Plan| {
+            let pieces = Pieces::open(folder.clone(), plan).unwrap();
+            let was = pieces.0.join("v000000").exists();
+            keep(&pieces.0.join("v000000"), b"piece").unwrap();
+            was
+        };
+        assert!(!left(&plan(&["a/0.ts?pass=1", "a/1.ts?pass=1"])));
+        assert!(left(&plan(&["a/0.ts?pass=2", "a/1.ts?pass=2"])), "a newer pass, the same film");
+        assert!(!left(&plan(&["b/0.ts?pass=2", "b/1.ts?pass=2"])), "another film");
+        // Nothing but the query tells these apart, so all of it counts.
+        assert!(!left(&plan(&["get?n=0", "get?n=1"])));
+        assert!(!left(&plan(&["get?n=5", "get?n=6"])));
+
+        clear_pieces(&dir.path().join("film.mp4"));
+        assert!(!folder.exists());
     }
 
     #[test]

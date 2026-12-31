@@ -2018,6 +2018,7 @@ impl Engine {
 
         // After the abort, so the writer is not still holding them.
         if let Some(path) = claimed {
+            idm_net::stream::clear_pieces(&path);
             for suffix in ["idmpart", "idmjrn"] {
                 let mut working = path.clone().into_os_string();
                 working.push(".");
@@ -9223,6 +9224,95 @@ mod tests {
         engine.refresh_url(id, format!("{base}/late.bin"), None, None).await;
         assert_eq!(ended(&engine, id).await.state, JobState::Completed);
         assert_eq!(store.history(10).unwrap()[0].state, idm_store::JobState::Completed);
+    }
+
+    /// Six pieces of a film, the last three of which have to wait to be let go.
+    async fn a_film(
+        go: Arc<tokio::sync::Semaphore>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (seen, go) = (Arc::clone(&seen), Arc::clone(&go));
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let got = socket.read(&mut request).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..got]).into_owned();
+                    let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+                    seen.lock().unwrap().push(path.clone());
+                    let body = if path.contains(".m3u8") {
+                        let pieces: String =
+                            (0..6).map(|n| format!("#EXTINF:2,\n{n}.mp4\n")).collect();
+                        format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n{pieces}#EXT-X-ENDLIST\n")
+                    } else {
+                        let n = path[1..2].parse::<u8>().unwrap();
+                        if n >= 3 {
+                            go.acquire().await.unwrap().forget();
+                        }
+                        char::from(b'a' + n).to_string().repeat(1000)
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(format!("{head}{body}").as_bytes()).await;
+                });
+            }
+        });
+        (base, asked)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_that_was_stopped_goes_on_with_the_pieces_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            engine_with_store(dir.path(), Arc::new(idm_store::Store::in_memory().unwrap()));
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        let (base, asked) = a_film(Arc::clone(&go)).await;
+        let film = request(&format!("{base}/film.m3u8"));
+        let Response::Accepted { id } = engine.enqueue(&desktop(), film.clone()).await else {
+            panic!()
+        };
+        let folder = PathBuf::from(output_dir_of(&engine, id).await).join(".film.parts");
+        let here = |n: usize| folder.join(format!("v{n:06}")).is_file();
+        let until = async |what: &dyn Fn() -> bool| {
+            for _ in 0..200 {
+                if what() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("it never came to that");
+        };
+        until(&|| (0..3).all(here)).await;
+        engine.pause(id).await;
+        assert!((0..3).all(here), "kept while it is paused");
+
+        asked.lock().unwrap().clear();
+        go.add_permits(20);
+        engine.resume(id).await;
+        let job = ended(&engine, id).await;
+        assert_eq!(job.state, JobState::Completed, "{:?}", job.error);
+        let again = asked.lock().unwrap().clone();
+        assert!(!again.iter().any(|path| ["/0.mp4", "/1.mp4", "/2.mp4"].contains(&path.as_str())));
+        let film_at = PathBuf::from(&job.output_dir).join(&job.filename);
+        let whole: String = ('a'..='f').map(|letter| letter.to_string().repeat(1000)).collect();
+        assert_eq!(std::fs::read_to_string(film_at).unwrap(), whole);
+        assert!(!folder.exists());
+
+        // Thrown away with the download it was for.
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        let (base, _) = a_film(go).await;
+        let other = request(&format!("{base}/other.m3u8"));
+        let Response::Accepted { id } = engine.enqueue(&desktop(), other).await else { panic!() };
+        let folder = PathBuf::from(output_dir_of(&engine, id).await).join(".other.parts");
+        until(&|| folder.join("v000002").is_file()).await;
+        engine.cancel(id).await;
+        until(&|| !folder.exists()).await;
     }
 
     /// A server that turns the first `times` requests away, and then sends
