@@ -5391,15 +5391,17 @@ function renderSchedule() {
     now.append(headline, why);
   }
 
-  // Windows has the last word on this, so where it says no, so does this.
+  // Windows has the last word on this, so where it says no, so does this. It
+  // also leaves the screen off when a timer does the waking, which looks just
+  // like a PC that never woke.
   const [plugged, battery] = scheduleNow?.wake_allowed ?? [true, true];
   $("wake-note").textContent = !plugged && !battery
     ? "Windows is set not to allow this. Turn on “Allow wake timers” in its power options."
     : !battery
-      ? "Only while it is plugged in, and only from sleep: Windows does not allow it on battery."
+      ? "Only while it is plugged in, and only from sleep: Windows does not allow it on battery. The screen stays dark."
       : !plugged
         ? "Windows is set to allow this only on battery. “Allow wake timers” is in its power options."
-        : "Only from sleep. A PC that is shut down stays off.";
+        : "Only from sleep. The screen stays dark, and a PC that is shut down stays off.";
 
   const list = $("schedule-list");
   list.replaceChildren(
