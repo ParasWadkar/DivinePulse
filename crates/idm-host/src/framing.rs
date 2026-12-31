@@ -63,6 +63,10 @@ pub enum FromExtension {
         size_hint: Option<u64>,
         #[serde(default)]
         mime: Option<String>,
+        /// The browser began this one, and the extension is offering it. Not
+        /// said of a download somebody asked DivinePulse for by name.
+        #[serde(default)]
+        offered: bool,
     },
     /// Lets the extension mirror the engine's state: whether integration is
     /// on, and whether this extension is paired.
@@ -85,6 +89,8 @@ pub enum ToExtension {
     Declined {
         reason: String,
     },
+    /// Alt was held down, which is how somebody says "not this one".
+    LeftToBrowser,
     /// A human must approve this extension before anything else works.
     PairingPending {
         request_id: String,
@@ -195,6 +201,20 @@ mod tests {
                 assert_eq!(size_hint, Some(1 << 20));
             }
             other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_is_an_offer_only_when_it_says_so() {
+        // An extension from before 0.8.2 does not say, and neither does
+        // "Download with DivinePulse", where Alt must change nothing.
+        for (said, offered) in [("", false), (r#","offered":true"#, true)] {
+            let raw =
+                framed(&format!(r#"{{"type":"download","url":"https://x.invalid/a"{said}}}"#));
+            match read_message(&mut std::io::Cursor::new(raw)).await.unwrap().message {
+                FromExtension::Download { offered: read, .. } => assert_eq!(read, offered),
+                other => panic!("wrong variant: {other:?}"),
+            }
         }
     }
 

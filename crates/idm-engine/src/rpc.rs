@@ -285,6 +285,9 @@ const METHODS: &[&str] = &[
     "aria2.pause",
     "aria2.forcePause",
     "aria2.unpause",
+    "aria2.pauseAll",
+    "aria2.forcePauseAll",
+    "aria2.unpauseAll",
     "aria2.tellStatus",
     "aria2.tellActive",
     "aria2.tellWaiting",
@@ -358,6 +361,8 @@ async fn answer(shared: &Shared, method: &str, params: &[Value]) -> Result<Value
         // pretending to a difference it does not have.
         "aria2.pause" | "aria2.forcePause" => act(shared, rest, |id| Request::Pause { id }).await,
         "aria2.unpause" => act(shared, rest, |id| Request::Resume { id }).await,
+        "aria2.pauseAll" | "aria2.forcePauseAll" => act_on_all(shared, Request::PauseAll).await,
+        "aria2.unpauseAll" => act_on_all(shared, Request::ResumeAll).await,
         "aria2.remove" | "aria2.forceRemove" => {
             act(shared, rest, |id| Request::Cancel { id }).await
         }
@@ -441,6 +446,15 @@ async fn act(
     match shared.engine.handle(&ClientInfo::rpc(), make(id)).await {
         // aria2 answers these with the gid it acted on.
         Response::Accepted { .. } => Ok(Value::String(gid(id))),
+        Response::Rejected { reason } => Err((code::BAD_PARAMS, reason)),
+        other => Err(unexpected(other)),
+    }
+}
+
+/// aria2 answers these with a word, there being no one gid to give back.
+async fn act_on_all(shared: &Shared, request: Request) -> Result<Value, (i64, String)> {
+    match shared.engine.handle(&ClientInfo::rpc(), request).await {
+        Response::Status { .. } => Ok(Value::String("OK".to_owned())),
         Response::Rejected { reason } => Err((code::BAD_PARAMS, reason)),
         other => Err(unexpected(other)),
     }
@@ -673,6 +687,36 @@ mod tests {
         for forbidden in ["aria2.changeGlobalOption", "aria2.changeOption", "aria2.shutdown"] {
             assert!(!listed.contains(&forbidden), "{forbidden} must not be offered");
         }
+    }
+
+    #[tokio::test]
+    async fn everything_can_be_paused_and_resumed_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared {
+            engine: Engine::with_settings_file(
+                dir.path().join("downloads"),
+                8,
+                dir.path().join("settings.json"),
+            ),
+            secret: Arc::new("s".to_owned()),
+        };
+        let call = async |method: &str, more: Value| {
+            let mut params = vec![json!("token:s")];
+            params.extend(more.as_array().cloned().unwrap_or_default());
+            answer(&shared, method, &params).await.unwrap()
+        };
+        // Answers the call and never says a word, so it is still going when it
+        // is paused.
+        let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = format!("http://{}/a.bin", silent.local_addr().unwrap());
+        call("aria2.addUri", json!([[address]])).await;
+
+        assert_eq!(call("aria2.pauseAll", json!([])).await, "OK");
+        assert_eq!(call("aria2.tellWaiting", json!([0, 9])).await[0]["status"], "paused");
+        assert_eq!(call("aria2.unpauseAll", json!([])).await, "OK");
+        let waiting = call("aria2.tellWaiting", json!([0, 9])).await;
+        assert_ne!(waiting[0]["status"], "paused");
+        assert!(answer(&shared, "aria2.pauseAll", &[]).await.is_err(), "not without the secret");
     }
 
     #[test]

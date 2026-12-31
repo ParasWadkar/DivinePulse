@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use idm_ipc::{IpcServer, JobId, Request, Response, Settings};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
@@ -725,6 +725,18 @@ async fn pause_job(state: State<'_, AppState>, id: u64) -> Result<(), String> {
     state.simple(Request::Pause { id: JobId(id) }).await
 }
 
+/// Holds everything that is downloading or waiting to.
+#[tauri::command]
+async fn pause_all(state: State<'_, AppState>) -> Result<(), String> {
+    status_reply(state.request(Request::PauseAll).await).map(drop)
+}
+
+/// Starts everything that is paused.
+#[tauri::command]
+async fn resume_all(state: State<'_, AppState>) -> Result<(), String> {
+    status_reply(state.request(Request::ResumeAll).await).map(drop)
+}
+
 /// Points a download at a new address without losing what it has.
 ///
 /// Headers are optional and separate, because a signed link and the cookie
@@ -1138,6 +1150,8 @@ fn main() {
             resume_job,
             resume_from_history,
             pause_job,
+            pause_all,
+            resume_all,
             refresh_link,
             queues,
             delete_file,
@@ -1567,8 +1581,12 @@ fn start_ticker(app: AppHandle) {
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Open DivinePulse", true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause-all", "Pause all", true, None::<&str>)?;
+    let resume = MenuItem::with_id(app, "resume-all", "Resume all", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit_item])?;
+    let rule = PredefinedMenuItem::separator(app)?;
+    let rule_below = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&show, &rule, &pause, &resume, &rule_below, &quit_item])?;
 
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().expect("a window icon").clone())
@@ -1579,6 +1597,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => reveal_window(app),
+            // Both always offered. With nothing to pause, pausing does
+            // nothing, and the menu need not follow every download about to
+            // know which of the two to grey out.
+            "pause-all" => tell_engine(app, Request::PauseAll),
+            "resume-all" => tell_engine(app, Request::ResumeAll),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -1592,6 +1615,16 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         })
         .build(app)?;
     Ok(())
+}
+
+/// Asks something of the engine from where there is nobody to answer.
+fn tell_engine(app: &AppHandle, request: Request) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = status_reply(app.state::<AppState>().request(request).await) {
+            tracing::warn!(%error, "the engine would not do as the tray menu asked");
+        }
+    });
 }
 
 fn reveal_window(app: &AppHandle) {

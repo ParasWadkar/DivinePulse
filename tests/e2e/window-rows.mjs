@@ -261,5 +261,18 @@ if (typeof show === "function") {
   }
 }
 
+if (typeof show === "function") {
+  const offered = (...listed) => {
+    show({ payload: { ...SNAPSHOT, jobs: listed } });
+    return ["pause-all", "resume-all"].filter((id) => !find(id).hidden).join(" ");
+  };
+  check("Pause all is there while something is going", offered(job(1, "running")) === "pause-all");
+  check("or waiting its turn", offered(job(1, "queued")) === "pause-all");
+  check("Resume all is there while something is paused", offered(job(1, "paused")) === "resume-all");
+  check("both, with some of each", offered(job(1, "running"), job(2, "paused")) === "pause-all resume-all");
+  check("neither for what has failed or finished", offered(job(1, "failed"), landed) === "");
+  check("nor for one asking whether it is wanted", offered(jobs.at(-1)) === "");
+}
+
 console.log(failures ? `\n${failures} failed` : "\nall good");
 process.exit(failures ? 1 : 0);

@@ -126,6 +126,94 @@ impl Stage {
     }
 }
 
+impl JobRecord {
+    /// Whether "Pause all" has anything to stop here.
+    ///
+    /// Not one whose bytes are all here: it is using no connection, and
+    /// stopping it halfway through a scan or an unpack would have the scan
+    /// done again. Nor one waiting to hear whether it is wanted at all.
+    fn can_be_held(&self) -> bool {
+        self.status.already.is_none()
+            && match self.status.state {
+                JobState::Running => self.stage != Stage::Finishing,
+                JobState::Queued | JobState::Reconnecting => true,
+                _ => false,
+            }
+    }
+
+    /// Stops it where it is, until somebody says otherwise.
+    fn hold(&mut self) {
+        if let Some(abort) = self.abort.take() {
+            abort.abort();
+        }
+        self.status.state = JobState::Paused;
+        self.status.bytes_per_sec = 0.0;
+        self.status.connections = 0;
+        self.status.retry_in_secs = None;
+        self.status.error = None;
+        self.status.error_kind = None;
+        // Stopped by hand, so it is not waiting for a slot; it waits for the
+        // user instead.
+        self.waiting = false;
+        self.attempts = 0;
+        stop_asking(self);
+    }
+
+    /// Puts it back in line for a slot, as if it had never stopped.
+    fn go_on(&mut self) {
+        // Asking for it by hand clears the backoff: the user plainly believes
+        // the connection is back, and making them wait out a timer they
+        // cannot see would be rude.
+        self.attempts = 0;
+        self.status.retry_in_secs = None;
+        self.status.state = JobState::Queued;
+        self.status.error = None;
+        self.status.error_kind = None;
+        // A fresh attempt vets the extra addresses again, so whatever it
+        // decided last time is not evidence now.
+        self.status.note = None;
+        self.status.already = None;
+        self.waiting = true;
+        self.dismissed = false;
+    }
+
+    /// Whether this is a reason for the machine not to go to sleep.
+    ///
+    /// Something under way, that is, and getting somewhere. A torrent nobody
+    /// has and a link to a server that is gone would each keep a machine up
+    /// for as long as it was left, and on battery that is until it was flat.
+    /// Seeding does not count, nor does a question waiting on a person: they
+    /// go on for as long as nobody comes back.
+    fn keeps_awake(&self) -> bool {
+        match self.status.state {
+            JobState::Running if self.picking => false,
+            // Scanning, unpacking, or somebody's own program.
+            JobState::Running if self.stage == Stage::Finishing => true,
+            JobState::Running if idm_torrent::Source::parse(&self.config.url).is_some() => {
+                self.last_progress.elapsed() < QUIET_TORRENT
+            }
+            // Everything else gives up on silence by itself, and what counts
+            // is how often it has. The moments between one attempt and the
+            // next are part of trying.
+            JobState::Running | JobState::Reconnecting | JobState::Queued => {
+                !self.waiting && self.attempts <= VAIN_ATTEMPTS
+            }
+            _ => false,
+        }
+    }
+}
+
+/// How long a torrent may go without a byte before the machine may sleep.
+///
+/// Long, because one that is slow to find anybody is ordinary, and because
+/// checking what is already on disk shows no progress until it is done.
+const QUIET_TORRENT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
+/// How many attempts in a row may come to nothing before the machine may
+/// sleep. At fifteen seconds between them, five minutes at the very least,
+/// which is longer than a router takes to restart.
+const VAIN_ATTEMPTS: u32 = 20;
+
 /// Takes back a question that nobody is waiting for the answer to.
 fn stop_asking(job: &mut JobRecord) {
     job.picking = false;
@@ -432,6 +520,7 @@ impl Engine {
         start_bandwidth_schedule(Arc::clone(&engine.inner));
         start_counting_data(Arc::clone(&engine.inner));
         start_following(Arc::clone(&engine.inner));
+        start_staying_awake(Arc::clone(&engine.inner));
         engine
     }
 
@@ -1009,20 +1098,7 @@ impl Engine {
                     };
                 }
                 Some(job) => {
-                    // Asking for it by hand clears the backoff: the user
-                    // plainly believes the connection is back, and making
-                    // them wait out a timer they cannot see would be rude.
-                    job.attempts = 0;
-                    job.status.retry_in_secs = None;
-                    job.status.state = JobState::Queued;
-                    job.status.error = None;
-                    job.status.error_kind = None;
-                    // A fresh attempt vets the extra addresses again, so
-                    // whatever it decided last time is not evidence now.
-                    job.status.note = None;
-                    job.status.already = None;
-                    job.waiting = true;
-                    job.dismissed = false;
+                    job.go_on();
                     true
                 }
             }
@@ -1484,24 +1560,19 @@ impl Engine {
                 // it is waiting on is still to be answered.
                 Some(job) if job.status.already.is_some() => return Response::Accepted { id },
                 Some(job) => {
-                    if let Some(abort) = job.abort.take() {
-                        abort.abort();
-                    }
-                    job.status.state = JobState::Paused;
-                    job.status.bytes_per_sec = 0.0;
-                    job.status.connections = 0;
-                    job.status.retry_in_secs = None;
-                    job.status.error = None;
-                    job.status.error_kind = None;
-                    // Stopped by hand, so it is not waiting for a slot; it
-                    // waits for the user instead.
-                    job.waiting = false;
-                    job.attempts = 0;
-                    stop_asking(job);
+                    job.hold();
                     Response::Accepted { id }
                 }
             }
         };
+        self.settle_held(id).await;
+        // A slot has just come free.
+        pump(Arc::clone(&self.inner)).await;
+        outcome
+    }
+
+    /// Everything about stopping a download that is not in its record.
+    async fn settle_held(&self, id: JobId) {
         // The question goes with the task that was waiting on it. Left
         // behind, the row would go on saying it wants an answer that nobody
         // is listening for; resuming asks it again.
@@ -1520,9 +1591,51 @@ impl Engine {
 
         write_state(&self.inner, id, JobState::Paused, None).await;
         write_progress(&self.inner, Some(id)).await;
-        // A slot has just come free.
+    }
+
+    /// Stops everything that is under way or waiting its turn.
+    ///
+    /// All of it marked under one hold of the lock, so that no slot is ever
+    /// seen to be free while there is still something to put in it.
+    async fn pause_all(&self) -> Response {
+        let held: Vec<JobId> = {
+            let mut jobs = self.inner.jobs.lock().await;
+            jobs.iter_mut()
+                .filter(|(_, job)| job.can_be_held())
+                .map(|(id, job)| {
+                    job.hold();
+                    *id
+                })
+                .collect()
+        };
+        for id in held {
+            self.settle_held(id).await;
+        }
+        self.status(None).await
+    }
+
+    /// Starts everything that was stopped by hand, first in the list first.
+    ///
+    /// Marked together and only then offered slots, or the first one looked
+    /// at would start rather than the one at the top.
+    async fn resume_all(&self) -> Response {
+        let going: Vec<JobId> = {
+            let mut jobs = self.inner.jobs.lock().await;
+            jobs.iter_mut()
+                .filter(|(_, job)| {
+                    job.status.state == JobState::Paused && job.status.already.is_none()
+                })
+                .map(|(id, job)| {
+                    job.go_on();
+                    *id
+                })
+                .collect()
+        };
+        for id in going {
+            write_state(&self.inner, id, JobState::Queued, None).await;
+        }
         pump(Arc::clone(&self.inner)).await;
-        outcome
+        self.status(None).await
     }
 
     /// Points a download at a new address, keeping the bytes it already has.
@@ -2144,6 +2257,32 @@ fn start_progress_writer(inner: Arc<Inner>) {
         loop {
             tick.tick().await;
             write_progress(&inner, None).await;
+        }
+    });
+}
+
+/// How often it is asked whether the machine may go to sleep.
+///
+/// Windows never sleeps sooner than a minute after the last key, so this is
+/// often enough to be in time for a download that has just begun.
+const STAY_AWAKE_TICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Keeps the machine from going to sleep under a download.
+fn start_staying_awake(inner: Arc<Inner>) {
+    // No runtime, nothing running: see `start_stall_watchdog`.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut awake = idm_core::win::power::StayAwake::default();
+        let mut tick = tokio::time::interval(STAY_AWAKE_TICK);
+        loop {
+            tick.tick().await;
+            let wanted = inner.jobs.lock().await.values().any(JobRecord::keeps_awake);
+            if let Err(error) = awake.set(wanted) {
+                // Asked again at the next tick. Nothing else depends on it.
+                tracing::warn!(%error, "could not tell Windows whether it may sleep");
+            }
         }
     });
 }
@@ -3644,6 +3783,16 @@ fn in_turn(jobs: &HashMap<JobId, JobRecord>) -> Vec<(JobId, Option<i64>)> {
 /// Spawns the download task for a job that has just been given a slot.
 async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
     config.refuse_pages = pages_are_videos(&config.url);
+    // Held until the record knows how to stop the task, which cannot get past
+    // its first line before then. Somebody pausing in between would otherwise
+    // find nothing to stop, and leave a download running behind a row that
+    // says Paused.
+    let mut jobs = inner.jobs.lock().await;
+    let Some(record) = jobs.get_mut(&id) else { return };
+    // Stopped since it was chosen.
+    if record.waiting || record.status.state != JobState::Queued {
+        return;
+    }
     let task = {
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
@@ -3749,9 +3898,7 @@ async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
         })
     };
 
-    if let Some(record) = inner.jobs.lock().await.get_mut(&id) {
-        record.abort = Some(task.abort_handle());
-    }
+    record.abort = Some(task.abort_handle());
 }
 
 async fn set_stage(inner: &Inner, id: JobId, stage: Stage) {
@@ -5372,6 +5519,8 @@ impl Handler for Engine {
             Request::Resume { id } => self.resume(id).await,
             Request::ResumeFromHistory { row_id, url } => self.resume_history(row_id, url).await,
             Request::Pause { id } => self.pause(id).await,
+            Request::PauseAll => self.pause_all().await,
+            Request::ResumeAll => self.resume_all().await,
             Request::RefreshUrl { id, url, referrer, cookies } => {
                 self.refresh_url(id, url, referrer, cookies).await
             }
@@ -6023,6 +6172,126 @@ mod tests {
         let jobs = engine.inner.jobs.lock().await;
         assert!(!jobs.get(&newer).unwrap().waiting, "the one dragged up should have started");
         assert!(jobs.get(&older).unwrap().waiting, "and the older one should still be waiting");
+    }
+
+    async fn states(engine: &Arc<Engine>) -> Vec<JobState> {
+        match engine.handle(&desktop(), Request::Status { id: None }).await {
+            Response::Status { jobs } => jobs.iter().map(|job| job.state).collect(),
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pausing_everything_starts_nothing_in_its_place() {
+        // One pause after another would let the next in line start each time.
+        let (_dir, engine) = engine();
+        set_limit(&engine, 1).await;
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c"] {
+            ids.push(one_job(&engine, &silent(name)).await);
+        }
+
+        engine.handle(&desktop(), Request::PauseAll).await;
+        assert_eq!(states(&engine).await, [JobState::Paused; 3]);
+        assert_eq!((engine.outstanding().await, engine.waiting().await), (0, 0));
+        {
+            let jobs = engine.inner.jobs.lock().await;
+            assert!(ids[1..].iter().all(|id| jobs[id].stage == Stage::Idle), "none had a turn");
+        }
+
+        // And back, in the order they stand in rather than any other.
+        let order = vec![ids[2], ids[0], ids[1]];
+        engine.handle(&desktop(), Request::ReorderJobs { order }).await;
+        engine.handle(&desktop(), Request::ResumeAll).await;
+        assert_eq!((engine.outstanding().await, engine.waiting().await), (1, 2));
+        assert!(!engine.inner.jobs.lock().await[&ids[2]].waiting, "the first in the list");
+    }
+
+    #[tokio::test]
+    async fn a_download_paused_as_it_starts_stays_paused() {
+        // Straight after being handed its slot, over and over: the task has
+        // been made and may not have run a line of itself yet.
+        let (_dir, engine) = engine();
+        for n in 0..50 {
+            one_job(&engine, &silent(&format!("{n}.bin"))).await;
+            engine.handle(&desktop(), Request::PauseAll).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(states(&engine).await.iter().all(|state| *state == JobState::Paused));
+    }
+
+    #[tokio::test]
+    async fn pause_all_and_resume_all_leave_what_is_not_theirs() {
+        let (_dir, engine) = engine();
+        set_limit(&engine, 1).await;
+        let mut ids = Vec::new();
+        for name in ["scanning", "failed", "asking", "done", "going"] {
+            ids.push(one_job(&engine, &silent(name)).await);
+        }
+        let set = async |id: JobId, state: JobState, stage: Stage| {
+            let mut jobs = engine.inner.jobs.lock().await;
+            let job = jobs.get_mut(&id).unwrap();
+            job.status.state = state;
+            job.stage = stage;
+            job.waiting = false;
+        };
+        set(ids[0], JobState::Running, Stage::Finishing).await;
+        set(ids[1], JobState::Failed, Stage::Idle).await;
+        set(ids[2], JobState::Paused, Stage::Idle).await;
+        engine.inner.jobs.lock().await.get_mut(&ids[2]).unwrap().status.already =
+            Some(idm_ipc::AlreadyHave {
+                when_ms: 1,
+                path: "D:\\have.bin".into(),
+                there: true,
+                downloaded: true,
+            });
+        set(ids[3], JobState::Completed, Stage::Finishing).await;
+
+        let others = [JobState::Running, JobState::Failed, JobState::Paused, JobState::Completed];
+        engine.handle(&desktop(), Request::PauseAll).await;
+        assert_eq!(states(&engine).await[..4], others);
+        assert_eq!(states(&engine).await[4], JobState::Paused);
+
+        engine.handle(&desktop(), Request::ResumeAll).await;
+        assert_eq!(states(&engine).await[..4], others);
+        assert_eq!(states(&engine).await[4], JobState::Queued);
+        let jobs = engine.inner.jobs.lock().await;
+        assert!(jobs[&ids[2]].status.already.is_some(), "the question is still there");
+    }
+
+    #[test]
+    fn the_machine_stays_up_for_a_download_that_is_getting_somewhere() {
+        let long = QUIET_TORRENT * 2;
+        let magnet = "magnet:?xt=urn:btih:a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let file = "https://example.invalid/disk.iso";
+        let with = |url: &str, quiet, change: fn(&mut JobRecord)| {
+            let mut job = gone_quiet(url, quiet);
+            change(&mut job);
+            job.keeps_awake()
+        };
+
+        assert!(with(file, STALL_AFTER, |_| {}));
+        assert!(with(magnet, STALL_AFTER, |_| {}));
+        // Between one attempt and the next, which is still trying.
+        assert!(with(file, long, |job| {
+            job.status.state = JobState::Reconnecting;
+            job.attempts = 3;
+        }));
+        // An hour's unpacking says nothing the whole time.
+        assert!(with(magnet, long, |job| job.stage = Stage::Finishing));
+
+        assert!(!with(magnet, long, |_| {}), "a torrent nobody has");
+        assert!(!with(file, long, |job| job.attempts = VAIN_ATTEMPTS + 1), "a server that is gone");
+        assert!(!with(magnet, STALL_AFTER, |job| job.picking = true), "waiting on a person");
+        assert!(!with(file, STALL_AFTER, |job| {
+            job.status.state = JobState::Queued;
+            job.waiting = true;
+        }));
+        for over in [JobState::Paused, JobState::Completed, JobState::Failed, JobState::Cancelled] {
+            let mut job = gone_quiet(file, STALL_AFTER);
+            job.status.state = over;
+            assert!(!job.keeps_awake(), "{over:?}");
+        }
     }
 
     #[tokio::test]

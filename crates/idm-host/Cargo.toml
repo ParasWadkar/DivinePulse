@@ -19,5 +19,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "io-std", "io-util", "time"] }
 tracing.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Whether Alt is down, and nothing else about the keyboard. See `alt_is_down`.
+windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

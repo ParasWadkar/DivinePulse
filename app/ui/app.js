@@ -1253,6 +1253,10 @@ function renderJobs(jobs) {
   $("active-count").textContent = live.length ? `(${live.length})` : "";
   $("jobs").classList.toggle("can-drag", live.length > 1 && !listFilter);
 
+  // Of every download, whatever the search is showing: "all" means all.
+  $("pause-all").hidden = !jobs.some((job) => ["running", "queued", "reconnecting"].includes(job.state));
+  $("resume-all").hidden = !jobs.some((job) => job.state === "paused" && !job.already);
+
   renderLanded(jobs);
 }
 
@@ -2736,6 +2740,9 @@ $("queue-add").addEventListener("submit", async (event) => {
   });
   $("queue-name").value = "";
 });
+
+$("pause-all").addEventListener("click", () => act("pause_all"));
+$("resume-all").addEventListener("click", () => act("resume_all"));
 
 async function act(command, args = {}) {
   try {

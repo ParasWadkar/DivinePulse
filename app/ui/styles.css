@@ -507,6 +507,7 @@ button.with-icon svg {
 /* In the list header these sit beside a search box and a select, not
    beside the Download button, so they take that row's height instead of
    the topbar's. */
+.list-title button.with-icon,
 .list-tools button.with-icon {
   padding: 7px 12px;
   border-radius: 8px;
@@ -1044,9 +1045,12 @@ canvas {
 
 .list-head {
   display: flex;
+  /* The tools go below the heading when there is no room beside it, rather
+     than off the edge of the window. */
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 10px 16px;
   margin: 0 0 12px;
 }
 
@@ -1068,8 +1072,23 @@ canvas {
   font-variant-numeric: tabular-nums;
 }
 
+/* As tall as the buttons in it whether or not they are there, so that the
+   list does not jump when the last download finishes. */
+.list-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+}
+
+.list-title h2 {
+  margin: 0 6px 0 0;
+  white-space: nowrap;
+}
+
 .list-tools {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }

@@ -65,12 +65,17 @@ an extension you have not approved.
 - **From the browser.** With the extension paired and switched on, downloads
   over 2 MB are handed to DivinePulse automatically, before the browser asks
   where to save them. Smaller ones stay in the browser, which is usually what
-  you want.
+  you want. To leave a particular download to the browser, hold **Alt** as you
+  click it, and keep holding until the browser has started it.
 - **Where files go.** Settings → Download folder. Files are sorted into
   subfolders by type (`Programs`, `Archives`, `Video`, and so on).
-- **Pause and resume.** The buttons next to a download's status. Closing the
-  app or losing your connection is also safe: it picks up where it left off,
-  and verifies what it already has before adding to it.
+- **Pause and resume.** The buttons next to a download's status, or **Pause
+  all** and **Resume all** above the list and in the menu on the icon by the
+  clock. Closing the app or losing your connection is also safe: it picks up
+  where it left off, and verifies what it already has before adding to it.
+- **Leaving it running.** The PC does not go to sleep by itself while something
+  is downloading, though the screen still turns off. Once everything is done, or
+  has stopped getting anywhere, it sleeps as usual.
 - **Choosing what goes first.** Drag a download up or down the list, or press
   Alt with an arrow key while on one of its buttons. The order you see under
   **Sort: Custom** is the order waiting downloads start in. One already

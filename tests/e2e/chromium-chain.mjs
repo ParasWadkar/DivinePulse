@@ -9,6 +9,7 @@
 //   node chromium-chain.mjs                  # the first of the three it finds
 //   node chromium-chain.mjs brave            # or edge, or chrome
 //   node chromium-chain.mjs brave --as-installed
+//   node chromium-chain.mjs brave --alt      # presses the real Alt key too
 //
 // `--as-installed` leaves the registry alone and uses the host and extension
 // of the copy installed on this machine, which answers a different question:
@@ -33,6 +34,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { holdAlt } from "./alt-key.mjs";
 import { Devtools } from "./devtools.mjs";
 import {
   chromiumExtensionId,
@@ -237,6 +239,25 @@ async function main() {
     );
     check("a small one is left to the browser, which finishes it", Boolean(small));
     if (!small) await explain();
+
+    if (process.argv.includes("--alt")) {
+      const wanted = SIZE + 4096; // a size of its own, to be known by
+      const release = await holdAlt();
+      let left;
+      try {
+        await click(`/honest?size=${wanted}`);
+        left = await until(() =>
+          filesIn(browserDownloads).find((path) => !/\.(tmp|crdownload)$/.test(path) && statSync(path).size === wanted),
+        );
+      } finally {
+        await release();
+      }
+      check("with Alt held, the browser keeps a large one too", Boolean(left), left ?? "");
+      check("and DivinePulse never hears of it", !list().includes(`size=${wanted}`));
+      const after = await status();
+      check("nothing is said to be wrong", /connected and paired/i.test(after), after);
+      if (!left) await explain();
+    }
 
     // What a browser says about its old downloads each time it starts, and
     // about one being carried on with. A throwaway profile's extension does

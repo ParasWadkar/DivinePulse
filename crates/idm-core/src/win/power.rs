@@ -1,4 +1,7 @@
-//! What to do once the queue finishes: sleep, hibernate, or shut down.
+//! Keeping the machine up while there is something to do, and what to do
+//! once there is not: sleep, hibernate, or shut down.
+//!
+//! The first half is [`StayAwake`]. The rest is about the second.
 //!
 //! This is the most destructive thing the application can do, so the rules are
 //! deliberately strict and are enforced here rather than left to callers:
@@ -218,6 +221,45 @@ impl PowerBackend for SystemPower {
     }
 }
 
+/// Asks Windows not to go to sleep for want of anybody at the keyboard.
+///
+/// Windows counts keys and mouse movement, not bytes, so a machine left to
+/// download overnight was asleep in half an hour with the download stopped.
+/// Only that timer is held off. The screen still goes dark, and closing the
+/// lid or choosing Sleep still does what it says.
+///
+/// A named request rather than `SetThreadExecutionState`, which belongs to
+/// the thread that called it, and tasks here move between threads. It also
+/// gives `powercfg /requests` a reason to show whoever goes looking. Windows
+/// takes it back by itself if this process ends without doing so.
+#[derive(Debug, Default)]
+pub struct StayAwake {
+    /// Made on first use. An app that never downloads never asks.
+    request: Option<platform::Request>,
+    held: bool,
+}
+
+impl StayAwake {
+    /// Holds sleep off, or stops doing so. Saying the same again is free.
+    pub fn set(&mut self, wanted: bool) -> Result<(), PowerError> {
+        if wanted == self.held {
+            return Ok(());
+        }
+        if self.request.is_none() {
+            self.request = Some(platform::Request::new()?);
+        }
+        if let Some(request) = &self.request {
+            request.set(wanted)?;
+        }
+        self.held = wanted;
+        Ok(())
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use super::PowerError;
@@ -227,13 +269,69 @@ mod platform {
         AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
         TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
-    use windows::Win32::System::Power::SetSuspendState;
+    use windows::Win32::System::Power::{
+        PowerClearRequest, PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest,
+        SetSuspendState,
+    };
     use windows::Win32::System::Shutdown::{
         EWX_POWEROFF, EWX_SHUTDOWN, ExitWindowsEx, SHTDN_REASON_FLAG_PLANNED,
         SHTDN_REASON_MAJOR_APPLICATION, SHTDN_REASON_MINOR_MAINTENANCE,
     };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows::core::{PCWSTR, w};
+    use windows::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
+        REASON_CONTEXT_0,
+    };
+    use windows::core::{PCWSTR, PWSTR, w};
+
+    /// One power request, let go of when dropped.
+    #[derive(Debug)]
+    pub(super) struct Request(HANDLE);
+
+    // SAFETY: a power request is a kernel object named by its handle. Any
+    // thread may use it, and only `drop` closes it.
+    unsafe impl Send for Request {}
+    // SAFETY: as above; the kernel does its own locking.
+    unsafe impl Sync for Request {}
+
+    impl Request {
+        pub(super) fn new() -> Result<Self, PowerError> {
+            let context = REASON_CONTEXT {
+                Version: POWER_REQUEST_CONTEXT_VERSION,
+                Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+                Reason: REASON_CONTEXT_0 {
+                    // Never written to, whatever the type says: Windows
+                    // copies the words out.
+                    SimpleReasonString: PWSTR(w!("DivinePulse is downloading").as_ptr().cast_mut()),
+                },
+            };
+            // SAFETY: `context` is fully formed, and its string is static and
+            // NUL-terminated.
+            unsafe { PowerCreateRequest(&raw const context) }
+                .map(Self)
+                .map_err(|error| PowerError::Refused(format!("PowerCreateRequest: {error}")))
+        }
+
+        pub(super) fn set(&self, wanted: bool) -> Result<(), PowerError> {
+            // SAFETY: the handle is live for as long as `self` is.
+            unsafe {
+                if wanted {
+                    PowerSetRequest(self.0, PowerRequestSystemRequired)
+                } else {
+                    PowerClearRequest(self.0, PowerRequestSystemRequired)
+                }
+            }
+            .map_err(|error| PowerError::Refused(format!("PowerSetRequest: {error}")))
+        }
+    }
+
+    impl Drop for Request {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from PowerCreateRequest and is not used
+            // again. Closing it takes back anything still being asked for.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
 
     /// Shutting the machine down requires `SeShutdownPrivilege`, which a
     /// process holds but does not have enabled by default.
@@ -298,6 +396,19 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::PowerError;
+
+    #[derive(Debug)]
+    pub(super) struct Request;
+
+    impl Request {
+        pub(super) fn new() -> Result<Self, PowerError> {
+            Err(PowerError::Unsupported)
+        }
+
+        pub(super) fn set(&self, _wanted: bool) -> Result<(), PowerError> {
+            Err(PowerError::Unsupported)
+        }
+    }
 
     pub(super) fn shutdown() -> Result<(), PowerError> {
         Err(PowerError::Unsupported)
@@ -437,6 +548,23 @@ mod tests {
         // These leave the machine usable.
         assert!(!PostAction::Nothing.is_disruptive());
         assert!(!PostAction::ExitApp.is_disruptive());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn sleep_can_be_held_off_and_let_go_of_as_often_as_wanted() {
+        // Against Windows itself, which refuses to clear what was not set:
+        // that is what would show the two getting out of step.
+        let mut awake = StayAwake::default();
+        awake.set(false).unwrap();
+        assert!(awake.request.is_none(), "nothing was asked of Windows for that");
+        for _ in 0..3 {
+            awake.set(true).unwrap();
+            awake.set(true).unwrap();
+            assert!(awake.is_held());
+            awake.set(false).unwrap();
+            assert!(!awake.is_held());
+        }
     }
 
     #[test]

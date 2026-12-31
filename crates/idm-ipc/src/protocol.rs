@@ -848,6 +848,17 @@ pub enum Request {
     Pause {
         id: JobId,
     },
+    /// Holds everything that is under way or waiting its turn.
+    ///
+    /// Not the same as a [`Request::Pause`] for each. Every one of those
+    /// opens a slot, and the next download in line would start in it, only to
+    /// be stopped in its turn.
+    PauseAll,
+    /// Starts everything that is paused, in the order it stands in.
+    ///
+    /// Not what has failed: that stopped for a reason, and has a button of
+    /// its own beside the reason.
+    ResumeAll,
     /// Points an existing download at a new address, keeping what it has.
     ///
     /// For a link that has expired, which is the commonest reason a resume
@@ -1155,6 +1166,8 @@ impl Request {
             Request::Status { .. }
             | Request::Pause { .. }
             | Request::Resume { .. }
+            | Request::PauseAll
+            | Request::ResumeAll
             | Request::Cancel { .. } => None,
 
             // Both of these carry a replacement address for a download that

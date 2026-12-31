@@ -352,6 +352,9 @@ async function handOver(item) {
   const settings = await getSettings();
   const payload = {
     type: "download",
+    // The browser's own download, held out for the taking: with Alt down it
+    // is left where it is. Nothing asked for by name says this.
+    offered: true,
     url: item.finalUrl || item.url,
     filename: (item.filename ?? "").split(/[\\/]/).pop() || undefined,
     referrer: item.referrer || undefined,
@@ -374,6 +377,9 @@ async function handOver(item) {
     await setState({ unavailable: false });
     return true;
   }
+
+  // Alt was held. Nothing is wrong, so there is nothing to show for it.
+  if (reply.type === "left_to_browser") return false;
 
   if (reply.type === "declined") {
     // The engine understood and said no, so the browser keeps it.

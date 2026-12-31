@@ -7,6 +7,11 @@
 //! paired, whether integration is switched on, where files land — is decided
 //! by the engine, which does not trust anything arriving here.
 //!
+//! One question is answered here instead: whether Alt is held down, meaning
+//! "leave this one to the browser". It is about the person at the keyboard
+//! rather than about the page, it can only ever result in less being done, and
+//! by the time the engine had been reached, or started, they would have let go.
+//!
 //! That thinness is the point. This process is the part a compromised
 //! extension reaches first, so the less it can do, the better.
 //!
@@ -31,11 +36,13 @@ use idm_ipc::{BROWSER_CLIENT, IpcClient};
 struct Bridge {
     client_id: Option<String>,
     engine: Option<IpcClient>,
+    /// Asks whether Alt is down. Held so that a test can press it.
+    alt: fn() -> bool,
 }
 
 impl Bridge {
     fn new() -> Self {
-        Self { client_id: None, engine: None }
+        Self { client_id: None, engine: None, alt: alt_is_down }
     }
 
     /// Connects if needed, announcing the extension's id so the engine knows
@@ -160,6 +167,12 @@ impl Bridge {
     }
 
     async fn handle(&mut self, envelope: Envelope) -> ToExtension {
+        // Before anything else, while the key is still down.
+        if matches!(envelope.message, FromExtension::Download { offered: true, .. }) && (self.alt)()
+        {
+            return ToExtension::LeftToBrowser;
+        }
+
         // The id is taken from every message, never remembered from a previous
         // one: the process that was greeted has already exited by the time a
         // download arrives, so per-process memory of it is always empty.
@@ -203,6 +216,7 @@ impl Bridge {
                 user_agent,
                 size_hint,
                 mime,
+                offered: _,
             } => {
                 // Passed through unvalidated on purpose: the engine validates,
                 // and having one place that decides is better than two places
@@ -273,6 +287,26 @@ impl Bridge {
     }
 }
 
+/// Whether either Alt key is held down at this moment.
+///
+/// Asked of Windows because the browser will not say. An extension hears of a
+/// download only once the server has answered, and nothing in it mentions the
+/// keyboard; seeing the click itself would take a script in every page.
+#[cfg(windows)]
+fn alt_is_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
+    // SAFETY: takes a key's number and touches no memory of ours.
+    let state = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) };
+    // The top bit is "down now". The lowest is "pressed since anybody last
+    // asked", which could be a minute ago and meant for something else.
+    state < 0
+}
+
+#[cfg(not(windows))]
+fn alt_is_down() -> bool {
+    false
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     // The browser passes the calling extension origin as the first argument.
@@ -305,5 +339,28 @@ async fn main() {
         if write_message(&mut stdout, &reply).await.is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn download(offered: bool) -> Envelope {
+        let json = serde_json::json!({
+            "type": "download",
+            // Refused by any engine this might reach, so that a test run
+            // beside a real one asks nothing of it.
+            "url": "nothing:at-all",
+            "offered": offered,
+        });
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn alt_leaves_an_offered_download_to_the_browser() {
+        let mut bridge = Bridge { alt: || true, ..Bridge::new() };
+        assert_eq!(bridge.handle(download(true)).await, ToExtension::LeftToBrowser);
+        assert!(bridge.engine.is_none(), "and the app is not troubled, or started, over it");
     }
 }
