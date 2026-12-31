@@ -85,6 +85,12 @@ an extension you have not approved.
 - **Leaving it running.** The PC does not go to sleep by itself while something
   is downloading, though the screen still turns off. Once everything is done, or
   has stopped getting anywhere, it sleeps as usual.
+- **Every connection at once.** Settings → **Connection** can have large files
+  come over a cable, Wi-Fi and a plugged-in phone at the same time. With a VPN
+  on, only the VPN is used.
+- **Being told when it is all done.** While the window is out of sight, Windows
+  shows a notice for each download, and the last of several says that everything
+  is finished.
 - **Choosing what goes first.** Drag a download up or down the list, or press
   Alt with an arrow key while on one of its buttons. The order you see under
   **Sort: Custom** is the order waiting downloads start in. One already

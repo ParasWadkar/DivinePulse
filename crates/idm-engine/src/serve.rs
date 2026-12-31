@@ -5307,6 +5307,7 @@ impl Engine {
         let more = feed.items.len().saturating_sub(crate::grab::MOST_LINKS);
         let note = match (more, feed.only_to_read) {
             (0, 0) => None,
+            (0, 1) => Some("1 more has nothing to download".to_owned()),
             (0, pages) => Some(format!("{pages} more have nothing to download")),
             _ => Some(format!("only the first {} are shown", crate::grab::MOST_LINKS)),
         };
@@ -8892,7 +8893,7 @@ mod tests {
             panic!("a feed should be read")
         };
         assert_eq!(links[0].name.as_deref(), Some("One.mp3"));
-        assert_eq!((links.len(), note.as_deref()), (1, Some("1 more have nothing to download")));
+        assert_eq!((links.len(), note.as_deref()), (1, Some("1 more has nothing to download")));
 
         let follow = |url: &str| Request::Follow { url: url.to_owned(), words: " one ".into() };
         let Response::Follows { follows } = engine.handle(&desktop(), follow(&feed)).await else {

@@ -1896,6 +1896,13 @@ select {
 
 .advanced-grid .text-input {
   width: 100%;
+  padding: 9px 12px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font: inherit;
+  user-select: text;
 }
 
 .advanced-keep {

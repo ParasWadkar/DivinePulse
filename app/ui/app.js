@@ -5839,9 +5839,19 @@ const fetching = new Set();
 
 // ---------------------------------------------------------- followed lists
 
+let lookAgain;
+
 async function refreshFollows(command = "follows", args = {}) {
   try {
-    renderFollows(await invoke(command, args));
+    const follows = await invoke(command, args);
+    renderFollows(follows);
+    // Nothing announces the end of a look. A feed takes a moment, a long
+    // channel most of a minute, and it said "now" until Settings was opened
+    // again.
+    clearTimeout(lookAgain);
+    if (follows.some((follow) => follow.looked == null) && !$("follows-list").closest("[hidden]")) {
+      lookAgain = setTimeout(refreshFollows, 2000);
+    }
     return true;
   } catch (error) {
     toast(String(error), true);
@@ -5897,9 +5907,7 @@ function followRow(follow) {
 
 $("follows-check").addEventListener("click", async () => {
   if (await refreshFollows("check_follows")) {
-    toast("Looking. New videos start by themselves.");
-    // yt-dlp takes a few seconds per list, and nothing announces the end.
-    setTimeout(refreshFollows, 10_000);
+    toast("Looking. What is new starts by itself.");
   }
 });
 
