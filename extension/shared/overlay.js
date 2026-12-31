@@ -31,6 +31,11 @@
 // gives to yt-dlp to find the video behind. So the button is there on those
 // too. This used to say "this player streams in pieces" and offer nothing,
 // on exactly the sites anybody would switch it on for.
+//
+// # Nor is the page always the video's own
+//
+// A front page, a search and a channel play a preview of whatever the mouse is
+// on. The page there is a list, and the video is where the preview links to.
 
 (() => {
   // Registered scripts are re-injected on every navigation, and a
@@ -70,6 +75,8 @@
          shrink-wraps to the narrowest box the words will fit in and the
          label comes out one word per line. */
       white-space: nowrap;
+      overflow: hidden;
+      box-sizing: border-box;
       cursor: pointer;
       pointer-events: auto;
     }
@@ -92,38 +99,66 @@
     const src = video.currentSrc || video.src || "";
     // Nothing until it is played, which is how YouTube's waits when it is not
     // allowed to start by itself. The page is the answer either way.
-    if (!src) return { page: true };
+    if (!src) return { page: pageOf(video) };
     // See the header: there is nothing at the other end of these for
     // anything outside the page to fetch, so it is the page that goes.
     if (src.startsWith("blob:") || src.startsWith("data:") || src.startsWith("mediasource:")) {
-      return { page: true };
+      return { page: pageOf(video) };
     }
     if (!/^https?:/i.test(src)) return { why: "not a web address" };
     return { url: src };
   }
 
   /**
-   * The part of the page a video fills, or is about to.
+   * The address of the page about a video: what it links to if it is a
+   * preview, and otherwise the page it is on.
    *
-   * YouTube keeps a video that has not been played one full height above the
-   * player, where the player's edge hides it. A button placed on the video
-   * itself went up there with it. So where a video lies wholly outside what
-   * it is in, it is what it is in that counts.
+   * Only a link the video is inside of, and only within the same site. One
+   * beside it is a guess, and one leading away is an advertisement.
+   */
+  function pageOf(video) {
+    const link = video.closest("a[href]");
+    if (!link || !/^https?:$/.test(link.protocol) || link.host !== location.host) {
+      return location.href;
+    }
+    return link.href;
+  }
+
+  /**
+   * The part of the page a video can be seen in, or is about to be.
+   *
+   * Not the same as where the video is. YouTube previews a Short in a player
+   * taller than its card and lets the card cut off both ends, so a button on
+   * the corner of the video was above the card, where reaching for it meant
+   * leaving the card and losing the preview. And it keeps a video that has not
+   * been played one full height above the player, out of sight altogether;
+   * then it is the player that counts.
    */
   function boxOf(video) {
     const own = video.getBoundingClientRect();
-    let around = video.parentElement;
-    for (let up = 0; around && up < 4; up += 1, around = around.parentElement) {
+    let seen = { left: own.left, top: own.top, right: own.right, bottom: own.bottom };
+    let position = getComputedStyle(video).position;
+    for (
+      let around = video.parentElement;
+      around && around !== document.body && position !== "fixed";
+      around = around.parentElement
+    ) {
+      const style = getComputedStyle(around);
+      // What is placed absolutely is not cut off by what it is not placed in.
+      const holds = style.position !== "static" || style.transform !== "none";
+      if (position === "absolute" && !holds) continue;
+      position = style.position;
+      if (style.overflowX === "visible" && style.overflowY === "visible") continue;
       const box = around.getBoundingClientRect();
+      // Closed up, which is not the edge of anything.
       if (box.width < SMALLEST || box.height < 60) continue;
-      const outside =
-        own.bottom <= box.top ||
-        own.top >= box.bottom ||
-        own.right <= box.left ||
-        own.left >= box.right;
-      return outside ? box : own;
+      const left = Math.max(seen.left, box.left);
+      const top = Math.max(seen.top, box.top);
+      const right = Math.min(seen.right, box.right);
+      const bottom = Math.min(seen.bottom, box.bottom);
+      seen = left < right && top < bottom ? { left, top, right, bottom } : box;
     }
-    return own;
+    return { left: seen.left, top: seen.top, width: seen.right - seen.left, height: seen.bottom - seen.top };
   }
 
   /**
@@ -139,13 +174,36 @@
   function place(pill, video) {
     const box = boxOf(video);
     pill.style.left = `${Math.round(box.left + window.scrollX + 10)}px`;
-    pill.style.top = `${Math.round(box.top + window.scrollY + 10)}px`;
+    // Under the row of buttons a tall player has along its top, where a wide
+    // one has nothing. The Shorts page keeps pause and sound there.
+    const down = box.height > box.width && box.width >= 300 ? 70 : 10;
+    pill.style.top = `${Math.round(box.top + window.scrollY + down)}px`;
+    // Never past the far edge either: a Short is narrower than the words.
+    pill.style.maxWidth = `${Math.max(0, Math.round(box.width - 20))}px`;
+    if (!busy.has(pill)) label(pill, box.width);
     // Hidden rather than removed when the video is off screen or collapsed,
     // so scrolling back does not mean waiting for the next rescan.
-    pill.hidden = box.width < SMALLEST || box.height < 60;
+    pill.hidden =
+      box.width < SMALLEST ||
+      box.height < 60 ||
+      video.checkVisibility?.({ visibilityProperty: true }) === false;
+  }
+
+  /** What an idle pill says, in as many words as there is room for. */
+  function label(pill, width) {
+    const words = pill.disabled
+      ? pill.textContent
+      : width < 230
+        ? "Download"
+        : "Download with DivinePulse";
+    // Written only when it changes: this runs several times a second.
+    if (pill.textContent !== words) pill.textContent = words;
+    pill.title = pill.disabled ? "" : "Download with DivinePulse";
   }
 
   const pills = new Map();
+  /** The pills saying how it went, which are not to be talked over. */
+  const busy = new Set();
 
   // A player changes size without the window doing so: a wide view, a
   // sidebar closing, the page still arranging itself around it.
@@ -179,42 +237,46 @@
     return pill;
   }
 
+  async function send(event, pill, video) {
+    // The page may have its own click handler on the player.
+    event.preventDefault();
+    event.stopPropagation();
+    // Read now rather than when the button was made: a site keeps one player
+    // and changes what is in it, YouTube's previews among them.
+    const { url, page } = addressOf(video);
+    busy.add(pill);
+    pill.disabled = true;
+    pill.textContent = "Sending…";
+    try {
+      const reply = await api.runtime.sendMessage(
+        page
+          ? { type: "grabPage", url: page }
+          : { type: "grabVideo", url, pageUrl: location.href },
+      );
+      pill.textContent = reply?.ok ? "Sent to DivinePulse" : (reply?.reason ?? "Refused");
+    } catch {
+      pill.textContent = "DivinePulse is not running";
+    }
+    pill.title = pill.textContent;
+    // Back to an offer after a moment: the same video may well be
+    // worth sending again after a seek or a quality change.
+    setTimeout(() => {
+      busy.delete(pill);
+      scan();
+    }, 2500);
+  }
+
   function scan() {
     const seen = new Set();
     for (const video of document.querySelectorAll("video")) {
       seen.add(video);
-      const found = addressOf(video);
+      const { why } = addressOf(video);
       const pill = pillFor(video);
 
-      if (found.why) {
-        pill.textContent = `DivinePulse: ${found.why}`;
-        pill.disabled = true;
-        pill.onclick = null;
-      } else {
-        pill.textContent = "Download with DivinePulse";
-        pill.disabled = false;
-        pill.onclick = async (event) => {
-          // The page may have its own click handler on the player.
-          event.preventDefault();
-          event.stopPropagation();
-          pill.disabled = true;
-          pill.textContent = "Sending…";
-          try {
-            // Read now rather than when the button was made: a site that
-            // changes video without loading a page keeps the same player.
-            const reply = await api.runtime.sendMessage(
-              found.page
-                ? { type: "grabPage", url: location.href }
-                : { type: "grabVideo", url: found.url, pageUrl: location.href },
-            );
-            pill.textContent = reply?.ok ? "Sent to DivinePulse" : (reply?.reason ?? "Refused");
-          } catch {
-            pill.textContent = "DivinePulse is not running";
-          }
-          // Back to an offer after a moment: the same video may well be
-          // worth sending again after a seek or a quality change.
-          setTimeout(() => scan(), 2500);
-        };
+      if (!busy.has(pill)) {
+        pill.disabled = Boolean(why);
+        if (why) pill.textContent = `DivinePulse: ${why}`;
+        pill.onclick = why ? null : (event) => send(event, pill, video);
       }
       place(pill, video);
     }
@@ -223,6 +285,7 @@
       if (!seen.has(video)) {
         pill.remove();
         pills.delete(video);
+        busy.delete(pill);
         sizes.unobserve(video);
       }
     }
@@ -272,8 +335,65 @@
   // made for an empty player would go on sending the page after the player
   // had been given a file. These do not bubble, but they can be caught on the
   // way down.
-  for (const loaded of ["loadstart", "loadedmetadata"]) {
+  for (const loaded of ["loadstart", "loadedmetadata", "playing", "pause"]) {
     document.addEventListener(loaded, soon, { capture: true, passive: true });
+  }
+  // One player for every preview on a page is moved from card to card by
+  // moving what it is in, which no observer of the video hears of. This
+  // comes about four times a second, and only while something plays.
+  document.addEventListener(
+    "timeupdate",
+    ({ target }) => {
+      const pill = pills.get(target);
+      if (pill) place(pill, target);
+    },
+    { capture: true, passive: true },
+  );
+
+  // -- Reaching for a button without leaving the video ----------------------
+  //
+  // The button is not inside the player, so to the page a mouse on it has
+  // left the player -- and a preview that plays under the mouse is put away
+  // at that, button and all. So the page is not told the mouse has left until
+  // it has left the button too, for somewhere that is not the player.
+  const untold = [];
+  const isPill = (target) => target === host;
+
+  function leaving(event) {
+    if (!isPill(event.relatedTarget)) return;
+    event.stopImmediatePropagation();
+    untold.push({ target: event.target, event });
+  }
+  function entering(event) {
+    if (!isPill(event.relatedTarget)) return;
+    const at = untold.findIndex(
+      (one) =>
+        one.target === event.target &&
+        one.event.type.replace("out", "over").replace("leave", "enter") === event.type,
+    );
+    // Back where it was, as far as the page knows. It never left.
+    if (at < 0) return;
+    untold.splice(at, 1);
+    event.stopImmediatePropagation();
+  }
+  for (const kind of ["pointer", "mouse"]) {
+    for (const how of ["out", "leave"]) window.addEventListener(kind + how, leaving, true);
+    for (const how of ["over", "enter"]) window.addEventListener(kind + how, entering, true);
+  }
+  host.addEventListener("mouseleave", ({ relatedTarget: whereTo }) => {
+    // After the browser has said where the mouse went, which comes next.
+    setTimeout(() => {
+      if (host.matches(":hover")) return;
+      for (const { target, event } of untold.splice(0)) {
+        const { type, bubbles, clientX, clientY, screenX, screenY } = event;
+        const told = { bubbles, clientX, clientY, screenX, screenY, relatedTarget: whereTo };
+        target.dispatchEvent(new event.constructor(type, { composed: true, view: window, ...told }));
+      }
+    });
+  });
+  // Nor is what the mouse does on the button any of the player's business.
+  for (const type of ["pointerover", "mouseover", "pointermove", "mousemove", "pointerdown", "mousedown", "pointerup", "mouseup"]) {
+    host.addEventListener(type, (event) => event.stopPropagation());
   }
 
   // There is no scroll handler, deliberately. There was one, and it

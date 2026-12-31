@@ -85,6 +85,32 @@ const PLAYER = `<title>A talk about buttons</title>
     v.style.top = "0px";
     v.src = URL.createObjectURL(new MediaSource());
   }</script>`;
+// As YouTube's lists are: one player for every preview, put over the card the
+// mouse is on and put away when the mouse leaves it. The player is taller than
+// the card, which cuts off both ends of it, and what it is a preview of is
+// where the link around it goes. The first card is left for the second, so
+// that the button has to follow the player and not only find it.
+const LIST = `<title>Many talks</title><style>
+    .card, #preview { position: absolute; top: 200px; width: 200px; height: 300px }
+    .card { background: #888 }
+    #preview { overflow: hidden; display: none }
+  </style>
+  <div class="card" data-v="one" style="left:100px"></div>
+  <div class="card" data-v="two" style="left:400px"></div>
+  <div id="preview"><a id="link"><video id="v" style="position:absolute;width:200px;height:400px;top:-50px"></video></a></div>
+  <script>
+    window.putAway = 0;
+    v.src = URL.createObjectURL(new MediaSource());
+    for (const card of document.querySelectorAll(".card")) card.addEventListener("mouseenter", () => {
+      preview.style.left = card.style.left;
+      preview.style.display = "block";
+      link.href = "/watch?v=" + card.dataset.v;
+      // What a player that is playing says, over and over.
+      clearInterval(window.playing);
+      window.playing = setInterval(() => v.dispatchEvent(new Event("timeupdate")), 250);
+    });
+    preview.addEventListener("mouseleave", () => { putAway += 1; preview.style.display = "none" });
+  </script>`;
 const FILE = `<title>A plain file</title><video src="/v.mp4" width="640" height="360"></video>`;
 
 function serve() {
@@ -95,7 +121,8 @@ function serve() {
       return;
     }
     response.writeHead(200, { "content-type": "text/html" });
-    response.end(request.url.startsWith("/plain") ? FILE : PLAYER);
+    const page = { "/plain": FILE, "/list": LIST }[request.url] ?? PLAYER;
+    response.end(page);
   });
   return new Promise((ready) => server.listen(PORT, "127.0.0.1", () => ready(server)));
 }
@@ -227,6 +254,46 @@ async function main() {
     }
     const file = await until(() => arrived()[0]);
     check("pressing it brings the video, under its own name", /(^|[\\/])a video\.mp4$/.test(file ?? ""), file ?? said.join("").slice(-600));
+
+    // -- The button on a preview in a list ---------------------------------
+    const list = (await front("/list")).sessionId;
+    const inList = async (expression) => {
+      const wanted = { expression, returnByValue: true };
+      return (await devtools.send("Runtime.evaluate", wanted, list)).result.value;
+    };
+    const mouse = async (x, y, type = "mouseMoved", more = {}) => {
+      await devtools.send("Input.dispatchMouseEvent", { type, x, y, ...more }, list);
+      await sleep(60);
+    };
+    await mouse(200, 400);
+    await sleep(700);
+    await mouse(350, 400);
+    await mouse(500, 400);
+    await sleep(700);
+    await inList("putAway = 0");
+    // Just inside the top corner of the second card, where there is a button
+    // only if the cut-off part of the player was not counted.
+    const corner = [430, 222];
+    const button = `document.elementFromPoint(${corner}).shadowRoot === null
+      && !document.elementFromPoint(${corner}).closest(".card, #preview")`;
+    check("a preview's button is inside its card, whichever card that is", await inList(button));
+    await mouse(460, 300);
+    await mouse(...corner);
+    await sleep(700);
+    check(
+      "reaching for it does not put the preview away",
+      (await inList("putAway")) === 0 && (await inList(button)),
+    );
+    const press = { button: "left", clickCount: 1 };
+    await mouse(...corner, "mousePressed", press);
+    await mouse(...corner, "mouseReleased", press);
+    const listed = () => spawnSync(IDM, ["--jobs"], { encoding: "utf8" }).stdout;
+    const sent = await until(() => listed().match(/\/(watch\?v=(one|two)|list)"/)?.[1]);
+    check("pressing it sends that video, and not the list it was in", sent === "watch?v=two", sent ?? listed());
+    check("without opening it", (await inList("location.pathname")) === "/list");
+    await mouse(500, 700);
+    await sleep(200);
+    check("and leaving the button for the page puts the preview away", (await inList("putAway")) === 1);
 
     // -- What must not be sent ---------------------------------------------
     for (const url of ["https://www.youtube.com/", "https://www.youtube.com/@somebody/videos"]) {

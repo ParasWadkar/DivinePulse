@@ -295,8 +295,13 @@ async function main() {
     const first = await running();
     check("a newer copy seen once is waited on", first === manifest.version, first);
     await background("reloadIfReplaced()").catch(() => {}); // it takes itself away
-    await sleep(1500);
-    const second = await running();
+    // Not a fixed wait: a PC with something else to do takes longer over it.
+    let second = null;
+    for (let tries = 0; tries < 10 && second !== "99.0.0"; tries += 1) {
+      await sleep(1000);
+      // A question put to it as it goes away is never answered.
+      second = await Promise.race([running().catch(() => null), sleep(5000)]);
+    }
     check("and seen again is the one that runs", second === "99.0.0", second);
 
     if (taken) check("the file is not empty", readFileSync(taken).some((byte) => byte !== 0));
