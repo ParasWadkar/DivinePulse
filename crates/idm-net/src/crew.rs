@@ -185,6 +185,16 @@ impl Crew {
             || self.workers.values().any(|worker| worker.races == Some(id))
     }
 
+    /// Whether there is anything left of this one's to take over or to race for.
+    ///
+    /// Not of one side of a race: two connections are at those bytes already,
+    /// and only one of them owns any. Nor of the side that has just lost one,
+    /// which is still here until it notices.
+    pub fn can_be_helped(&self, id: ClaimId) -> bool {
+        !self.in_a_race(id)
+            && self.workers.get(&id).is_some_and(|worker| worker.owns.end() > worker.claim.cursor())
+    }
+
     /// Ends races that both sides are losing, so they can be run again.
     ///
     /// A second connection to the same server is no less likely than the
@@ -211,14 +221,11 @@ impl Crew {
     }
 
     /// Takes everything from `at` onwards away from `donor`, for whoever asked.
-    ///
-    /// Not from either side of a race: two connections are at those bytes
-    /// already, and only one of them owns any to give.
     pub fn take_tail(&mut self, donor: ClaimId, at: u64, now_ms: u64) -> Option<ByteRange> {
-        if self.in_a_race(donor) {
+        if !self.can_be_helped(donor) {
             return None;
         }
-        let worker = self.workers.get_mut(&donor)?;
+        let worker = self.workers.get_mut(&donor).filter(|worker| at < worker.owns.end())?;
         let taken = worker.claim.try_steal_at(at, now_ms)?;
         // Or the donor hands back, when it finishes, bytes that are by then
         // somebody else's, and they are given out a second time.
@@ -394,6 +401,29 @@ mod tests {
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             told.as_mut().poll(&mut context).is_ready()
         }
+    }
+
+    #[test]
+    fn whoever_has_lost_a_race_has_nothing_to_give() {
+        // The owner gets there first. The other is told, and until it has
+        // noticed was asked for half of what it never owned: the download
+        // came down with it.
+        let mut bench = Bench::new();
+        let owner = bench.hire(0, 16, 15, None);
+        let racer = bench.hire(8, 16, 9, Some(owner));
+        bench.advance(owner, 1);
+        bench.retire(owner);
+        assert!(!bench.crew.can_be_helped(racer));
+        assert_eq!(bench.crew.take_tail(racer, 12 * MIB, 0), None);
+
+        // And the other way about.
+        let mut bench = Bench::new();
+        let owner = bench.hire(0, 16, 9, None);
+        let racer = bench.hire(8, 16, 16, Some(owner));
+        assert!(!bench.crew.can_be_helped(owner));
+        bench.retire(racer);
+        assert!(!bench.crew.can_be_helped(owner));
+        assert_eq!(bench.crew.take_tail(owner, 12 * MIB, 0), None);
     }
 
     #[test]

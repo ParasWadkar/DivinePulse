@@ -1750,7 +1750,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
 
             // Bytes two connections are racing for are nobody's to give away.
             let loose: Vec<ClaimSnapshot> =
-                snapshots.iter().filter(|claim| !crew.in_a_race(claim.id)).copied().collect();
+                snapshots.iter().filter(|claim| crew.can_be_helped(claim.id)).copied().collect();
             let action = match free {
                 Some(gap) if !gap.is_empty() => Action::TakeGap(gap),
                 _ if line.has_spare() => {

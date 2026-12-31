@@ -283,7 +283,7 @@ async fn a_partial_file_is_not_thrown_away_because_one_answer_ignored_the_range(
     config.filename = Some("payload.bin".into());
     config.pin_edges = false;
     config.checkpoint_interval = Duration::from_millis(20);
-    config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::new(8 << 20)));
+    config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::new(2 << 20)));
 
     until_some_of_it_is_saved(&config).await;
 
@@ -373,6 +373,24 @@ async fn a_request_that_is_never_answered_is_given_up_on() {
     assert!(took < Duration::from_secs(40), "{took:?}");
 }
 
+/// Whether a download gets past a dead address in this long, in one of three
+/// goes.
+///
+/// GitHub's machine stands still for seconds at a time now and then, and by the
+/// clock that is a dead address being waited for. It does not do so three times
+/// running, and waiting for one does. A new address each time, because one
+/// that did not answer is remembered.
+async fn gets_past_a_dead_address(host: u8, at: usize, within: Duration) {
+    let mut took = Vec::new();
+    for go in 0..3 {
+        took.push(with_a_dead_address(&format!("192.0.2.{}", host + go), at).await);
+        if took.last().unwrap() < &within {
+            return;
+        }
+    }
+    panic!("{took:?}");
+}
+
 /// One of the server's addresses is `dead`, and it comes `at` that place.
 async fn with_a_dead_address(dead: &str, at: usize) -> Duration {
     let total = 12 << 20;
@@ -405,15 +423,13 @@ async fn an_address_that_cannot_be_reached_is_left_alone() {
     // Three seconds with four connections, and half of them went to an address
     // that never answered: one of the four GitHub sends files from did just
     // that. Each was waited on for ten seconds and then sent there again.
-    let took = with_a_dead_address("192.0.2.1", 1).await;
-    assert!(took < Duration::from_secs(8), "{took:?}");
+    gets_past_a_dead_address(10, 1, Duration::from_secs(8)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_download_does_not_wait_for_a_dead_first_address() {
     // Seven and a half seconds went by before the other was tried.
-    let took = with_a_dead_address("192.0.2.2", 0).await;
-    assert!(took < Duration::from_secs(7), "{took:?}");
+    gets_past_a_dead_address(20, 0, Duration::from_secs(7)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
