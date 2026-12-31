@@ -27,9 +27,13 @@ use std::sync::Arc;
 use russh::keys::PublicKeyOrCertificate;
 use russh::keys::ssh_key::PublicKey;
 use russh::{client, keys};
+use russh_sftp::protocol::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use url::Url;
 
+use idm_core::win::prealloc;
+
+use crate::cause::Cause;
 use crate::place::working_file;
 
 #[derive(Debug, thiserror::Error)]
@@ -45,15 +49,32 @@ pub enum SftpError {
     /// Kept separate so a caller can tell a key problem from a key mismatch.
     #[error("{0}")]
     HostKey(String),
+    /// The name or the password, or the key, was not taken.
+    #[error("{0}")]
+    Login(String),
+    /// Not there, or not for this account.
+    #[error("{0}")]
+    Missing(String),
 }
 
 impl SftpError {
+    /// What to make of it.
+    pub fn cause(&self) -> Cause<'_> {
+        match self {
+            Self::Ssh(_) | Self::Sftp(_) => Cause::Passing,
+            Self::Io(error) => Cause::of_io(error),
+            Self::Refused(_) | Self::HostKey(_) => Cause::Final,
+            Self::Login(_) => Cause::LoginRefused,
+            Self::Missing(_) => Cause::Missing,
+        }
+    }
+
     /// As [`crate::download::DownloadError::kind`], for the same readers.
     pub fn kind(&self) -> crate::download::ErrorKind {
         use crate::download::ErrorKind;
         match self {
             Self::Ssh(_) => ErrorKind::Network,
-            Self::Sftp(_) => ErrorKind::Server,
+            Self::Sftp(_) | Self::Login(_) | Self::Missing(_) => ErrorKind::Server,
             Self::Io(error) => ErrorKind::of_io(error),
             Self::Refused(_) => ErrorKind::Unsupported,
             // Somebody else may be answering for that server.
@@ -343,10 +364,20 @@ where
         (have, _) => have,
     };
 
-    let mut remote = sftp
-        .open(target.path.clone())
-        .await
-        .map_err(|error| SftpError::Sftp(format!("{}: {error}", target.path)))?;
+    let mut remote = sftp.open(target.path.clone()).await.map_err(|error| {
+        let said = format!("{}: {error}", target.path);
+        match error {
+            russh_sftp::client::error::Error::Status(status)
+                if matches!(
+                    status.status_code,
+                    StatusCode::NoSuchFile | StatusCode::PermissionDenied
+                ) =>
+            {
+                SftpError::Missing(said)
+            }
+            _ => SftpError::Sftp(said),
+        }
+    })?;
 
     if resume_from > 0 {
         // Unlike FTP's REST, seeking is part of the protocol's read: every
@@ -390,9 +421,11 @@ where
         return Err(SftpError::Sftp(format!("the server said {size} bytes and sent {written}")));
     }
 
-    let path = options
-        .place
-        .finish(&final_path, |path| std::fs::rename(working_file(path, "idmpart"), path))?;
+    // See the same step in `ftp`.
+    let from = format!("sftp://{}{}", target.host, target.path);
+    let path = options.place.finish(&final_path, |path| {
+        prealloc::finalize(&working_file(path, "idmpart"), path, &from, "")
+    })?;
     Ok(SftpReport { path, bytes: written, resumed_bytes: resume_from })
 }
 
@@ -408,7 +441,7 @@ async fn authenticate(
 ) -> Result<()> {
     if let Some(identity) = &options.identity {
         let key = keys::load_secret_key(identity, options.identity_passphrase.as_deref())
-            .map_err(|error| SftpError::Ssh(format!("{}: {error}", identity.display())))?;
+            .map_err(|error| SftpError::Refused(format!("{}: {error}", identity.display())))?;
         let hash = session
             .best_supported_rsa_hash()
             .await
@@ -440,7 +473,7 @@ async fn authenticate(
             return Ok(());
         }
         // Deliberately not echoing the password, or how long it was.
-        return Err(SftpError::Refused("the server rejected the password".to_owned()));
+        return Err(SftpError::Login("the server rejected the password".to_owned()));
     }
 
     if options.use_default_identities {

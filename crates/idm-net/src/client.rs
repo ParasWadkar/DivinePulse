@@ -298,6 +298,14 @@ fn base_builder(config: &HttpConfig, role: Role) -> Result<ClientBuilder, Client
         Role::Segment => builder.redirect(reqwest::redirect::Policy::none()),
     };
 
+    through_proxy(builder, config)
+}
+
+/// Sends what a client asks for the way the settings say.
+pub(crate) fn through_proxy(
+    builder: ClientBuilder,
+    config: &HttpConfig,
+) -> Result<ClientBuilder, ClientError> {
     Ok(match &config.proxy {
         ProxyMode::System => builder,
         ProxyMode::Direct => builder.no_proxy(),

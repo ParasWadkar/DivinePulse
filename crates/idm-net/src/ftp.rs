@@ -25,6 +25,9 @@ use suppaftp::types::FileType;
 use suppaftp::{FtpStream, NativeTlsConnector, NativeTlsFtpStream};
 use url::Url;
 
+use idm_core::win::prealloc;
+
+use crate::cause::Cause;
 use crate::place::working_file;
 
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +38,10 @@ pub enum FtpError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Refused(String),
+    /// The server's own no, by its number. Everything from 500 up is one it
+    /// means; what is below is about this moment.
+    #[error("{said}")]
+    Denied { code: u32, said: String },
 }
 
 impl FtpError {
@@ -46,9 +53,21 @@ impl FtpError {
             Self::Protocol(said) if said.to_ascii_lowercase().contains("connect") => {
                 ErrorKind::Network
             }
-            Self::Protocol(_) => ErrorKind::Server,
+            Self::Protocol(_) | Self::Denied { .. } => ErrorKind::Server,
             Self::Io(error) => ErrorKind::of_io(error),
             Self::Refused(_) => ErrorKind::Unsupported,
+        }
+    }
+
+    /// What to make of it.
+    pub fn cause(&self) -> Cause<'_> {
+        match self {
+            Self::Protocol(_) => Cause::Passing,
+            Self::Io(error) => Cause::of_io(error),
+            Self::Refused(_) => Cause::Final,
+            Self::Denied { code: 530, .. } => Cause::LoginRefused,
+            Self::Denied { code: 550, .. } => Cause::Missing,
+            Self::Denied { .. } => Cause::Final,
         }
     }
 }
@@ -346,9 +365,13 @@ where
         return Err(FtpError::Protocol(format!("the server said {size} bytes and sent {written}")));
     }
 
-    let path = options
-        .place
-        .finish(final_path, |path| std::fs::rename(working_file(path, "idmpart"), path))?;
+    let scheme = if target.secure { "ftps" } else { "ftp" };
+    // Marked as having come from outside, like any other download. Without the
+    // name and password: the mark can be read by anybody who gets the file.
+    let from = format!("{scheme}://{}{}", target.host, target.path);
+    let path = options.place.finish(final_path, |path| {
+        prealloc::finalize(&working_file(path, "idmpart"), path, &from, "")
+    })?;
     Ok(FtpReport {
         path,
         bytes: written,
@@ -363,10 +386,31 @@ where
 /// suppaftp's errors quote the command that failed, and the command that
 /// failed is sometimes `PASS`.
 fn protocol(error: suppaftp::FtpError) -> FtpError {
+    if let suppaftp::FtpError::UnexpectedResponse(response) = &error {
+        return refusal(response.status.code(), &String::from_utf8_lossy(&response.body), &error);
+    }
     let text = error.to_string();
     let cleaned =
         if text.contains("PASS") { "the server rejected the credentials".to_owned() } else { text };
     FtpError::Protocol(cleaned)
+}
+
+/// What a server's no comes to.
+fn refusal(code: u32, body: &str, error: &dyn std::fmt::Display) -> FtpError {
+    let words = body.to_ascii_lowercase();
+    // The number for a wrong password is also what a full server says to
+    // somebody it would let in a minute from now.
+    let full = ["too many", "maximum", "try again", "limit", "busy", "connections"]
+        .iter()
+        .any(|word| words.contains(word));
+    match code {
+        530 if !full => {
+            FtpError::Denied { code, said: "the server rejected the credentials".to_owned() }
+        }
+        550 => FtpError::Denied { code, said: "the server has no such file for us".to_owned() },
+        500.. if !full => FtpError::Denied { code, said: format!("ftp: {error}") },
+        _ => FtpError::Protocol(error.to_string()),
+    }
 }
 
 fn percent_decode(text: &str) -> String {
@@ -405,6 +449,23 @@ fn sanitise(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_no_is_told_from_a_not_now() {
+        let cause = |code, body: &str| match refusal(code, body, &body).cause() {
+            Cause::Passing => "passing",
+            Cause::LoginRefused => "login",
+            Cause::Missing => "missing",
+            Cause::Final => "final",
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(cause(530, "530 Login incorrect."), "login");
+        assert_eq!(cause(530, "530 Sorry, the maximum number of clients (50)"), "passing");
+        assert_eq!(cause(421, "421 Too many users"), "passing");
+        assert_eq!(cause(426, "426 Connection closed"), "passing");
+        assert_eq!(cause(550, "550 No such file"), "missing");
+        assert_eq!(cause(502, "502 Command not implemented"), "final");
+    }
 
     fn options() -> FtpOptions {
         FtpOptions::new("D:/downloads")

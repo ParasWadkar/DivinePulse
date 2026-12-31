@@ -72,7 +72,10 @@ async fn add_download(
     advanced: Option<state::Advanced>,
     again: Option<bool>,
 ) -> Result<usize, String> {
-    let addresses = batch::expand(url.trim())?;
+    // The address of a file that was downloaded once is that file's, whatever
+    // brackets are in it.
+    let addresses =
+        if again == Some(true) { vec![url.trim().to_owned()] } else { batch::expand(url.trim())? };
     let mirrors: Vec<String> = mirrors
         .unwrap_or_default()
         .into_iter()
@@ -281,7 +284,7 @@ async fn import_list(
     }
 
     let text = std::fs::read(&path)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .map(|bytes| idm_engine::list::decode(&bytes))
         .map_err(|error| format!("could not read that file: {error}"))?;
     let name = path.file_name().map(|part| part.to_string_lossy().into_owned()).unwrap_or_default();
 

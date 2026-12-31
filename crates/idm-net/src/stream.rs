@@ -16,10 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use idm_core::sched::probe::is_worth_waiting_for;
 use idm_media::sidecar::{self, Tool};
 use idm_media::{Decryption, Plan, Track, assemble, container_for, crypto, dash, hls};
 use tokio::sync::Semaphore;
 
+use crate::cause::Cause;
 use crate::client::HttpConfig;
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +30,9 @@ pub enum StreamError {
     Media(#[from] idm_media::MediaError),
     #[error("http: {0}")]
     Http(String),
+    /// The server answered, with something that is not the piece.
+    #[error("http: {status} for {url}")]
+    Status { status: u16, url: String },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -41,7 +46,28 @@ impl StreamError {
         match self {
             Self::Media(_) | Self::Refused(_) => ErrorKind::Unsupported,
             Self::Http(_) => ErrorKind::Network,
+            Self::Status { .. } => ErrorKind::Server,
             Self::Io(error) => ErrorKind::of_io(error),
+        }
+    }
+
+    /// What to make of it.
+    pub fn cause(&self) -> Cause<'_> {
+        match self {
+            Self::Media(idm_media::MediaError::Io(error)) | Self::Io(error) => Cause::of_io(error),
+            // Protected, live, or not a stream. Asking again changes none.
+            Self::Media(_) | Self::Refused(_) => Cause::Final,
+            Self::Http(_) => Cause::Passing,
+            Self::Status { status, .. } => Cause::Status(*status),
+        }
+    }
+
+    /// Whether the same piece is worth asking for again.
+    fn may_pass(&self) -> bool {
+        match self {
+            Self::Http(_) => true,
+            Self::Status { status, .. } => is_worth_waiting_for(*status),
+            _ => false,
         }
     }
 }
@@ -59,6 +85,8 @@ pub struct StreamOptions {
     pub concurrency: usize,
     pub referrer: Option<String>,
     pub cookies: Option<String>,
+    /// The proxy to go through, and who to say is asking.
+    pub http: HttpConfig,
     /// The engine-wide speed limit, if there is one.
     pub limiter: Option<Arc<crate::limiter::RateLimiter>>,
     /// A directory the app fetched its own sidecars into, if it did.
@@ -83,6 +111,7 @@ impl StreamOptions {
             concurrency: 8,
             referrer: None,
             cookies: None,
+            http: HttpConfig::default(),
             limiter: None,
             sidecar_dir: None,
         }
@@ -149,7 +178,7 @@ pub struct StreamProgress {
 /// large happens.
 pub async fn plan(url: &str, options: &StreamOptions) -> Result<Plan> {
     let client = manifest_client(options)?;
-    let body = get_text(&client, url, options).await?;
+    let body = get_text(&client, url, url, options).await?;
 
     match sniff(&body, url)
         .ok_or_else(|| StreamError::Refused("that address is not a stream manifest".to_owned()))?
@@ -175,13 +204,13 @@ async fn plan_hls(
         .clone();
 
         let audio = master.audio_for(&variant).and_then(|r| r.url.clone());
-        let media_body = get_text(client, &variant.url, options).await?;
+        let media_body = get_text(client, &variant.url, url, options).await?;
         let media = hls::parse_media(&media_body, &variant.url)?;
         media.is_downloadable()?;
 
         let audio_track = match audio {
             Some(audio_url) => {
-                let audio_body = get_text(client, &audio_url, options).await?;
+                let audio_body = get_text(client, &audio_url, url, options).await?;
                 let audio_media = hls::parse_media(&audio_body, &audio_url)?;
                 audio_media.is_downloadable()?;
                 Some(track_from(&audio_media))
@@ -292,6 +321,7 @@ where
 
     let video_parts = fetch_track(
         &client,
+        url,
         &plan.video,
         scratch,
         "v",
@@ -304,8 +334,19 @@ where
     .await?;
     let audio_parts = match &plan.audio {
         Some(audio) => Some(
-            fetch_track(&client, audio, scratch, "a", options, &done, &bytes, total, &mut progress)
-                .await?,
+            fetch_track(
+                &client,
+                url,
+                audio,
+                scratch,
+                "a",
+                options,
+                &done,
+                &bytes,
+                total,
+                &mut progress,
+            )
+            .await?,
         ),
         None => None,
     };
@@ -463,6 +504,7 @@ fn finish(
 #[allow(clippy::too_many_arguments)]
 async fn fetch_track<F>(
     client: &reqwest::Client,
+    page: &str,
     track: &Track,
     scratch: &Path,
     prefix: &str,
@@ -487,13 +529,7 @@ where
     // sixteen bytes is both slow and conspicuous.
     let key = match &track.decryption {
         Some(decryption) => {
-            let bytes = get_bytes(
-                client,
-                &decryption.key_url,
-                options.referrer.as_deref(),
-                options.cookies.as_deref(),
-            )
-            .await?;
+            let bytes = get_bytes(client, &decryption.key_url, page, options).await?;
             Some(crypto::key_from_bytes(&bytes)?)
         }
         None => None,
@@ -512,7 +548,7 @@ where
         let done = Arc::clone(done);
         let bytes = Arc::clone(bytes);
         let referrer = options.referrer.clone();
-        let cookies = options.cookies.clone();
+        let cookies = cookies_for(page, &url, options).map(str::to_owned);
         let limiter = options.limiter.clone();
         // The initialisation segment is not part of the encrypted sequence,
         // so only media segments are numbered for a vector.
@@ -523,8 +559,10 @@ where
 
         tasks.0.push(tokio::spawn(async move {
             let _permit = limit.acquire().await;
-            let body = get_limited(&client, &url, referrer.as_deref(), cookies.as_deref(), limiter)
-                .await?;
+            let body = patiently(|| {
+                get_limited(&client, &url, referrer.as_deref(), cookies.as_deref(), limiter.clone())
+            })
+            .await?;
 
             let body = match (key, iv) {
                 (Some(key), Some(iv)) => crypto::decrypt_segment(&key, &iv, &body)?,
@@ -551,45 +589,85 @@ where
 }
 
 fn manifest_client(options: &StreamOptions) -> Result<reqwest::Client> {
-    let _ = options;
-    let config = HttpConfig::default();
-    reqwest::Client::builder()
+    let config = &options.http;
+    let builder = reqwest::Client::builder()
         .user_agent(config.user_agent.clone())
         .connect_timeout(config.connect_timeout)
         // Between one read and the next, not for the whole of a segment: a
         // long one on a slow link is fine, a server that has stopped talking
         // is not. The engine leaves streams to keep their own time, so this
         // is the only thing that notices.
-        .read_timeout(std::time::Duration::from_secs(60))
+        .read_timeout(std::time::Duration::from_secs(60));
+    crate::client::through_proxy(builder, config)
+        .map_err(|error| StreamError::Refused(error.to_string()))?
         .build()
         .map_err(|error| StreamError::Http(error.to_string()))
 }
 
-async fn get_text(client: &reqwest::Client, url: &str, options: &StreamOptions) -> Result<String> {
-    let body =
-        get_bytes(client, url, options.referrer.as_deref(), options.cookies.as_deref()).await?;
+/// How long to leave between one try at a piece and the next, in seconds.
+///
+/// About a minute and a half in all. Giving up on one piece throws away all of
+/// them, and there may be a thousand: a connection that blinked once used to
+/// cost the whole film.
+const TRY_AGAIN_AFTER: [u64; 9] = [1, 2, 4, 8, 15, 15, 15, 15, 15];
+
+/// Asks for a piece until it comes, or until it is clear that it will not.
+async fn patiently<F>(mut ask: impl FnMut() -> F) -> Result<Vec<u8>>
+where
+    F: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    for wait in TRY_AGAIN_AFTER {
+        match ask().await {
+            Err(error) if error.may_pass() => {
+                tracing::debug!(%error, wait, "asking for a piece of a stream again");
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            }
+            done => return done,
+        }
+    }
+    ask().await
+}
+
+/// The cookies, where `url` is on the site they belong to.
+///
+/// They are the visitor's, for the address the stream was found at. The list
+/// it leads to can name pieces on any server it likes.
+fn cookies_for<'a>(page: &str, url: &str, options: &'a StreamOptions) -> Option<&'a str> {
+    let site = |address: &str| {
+        let host = reqwest::Url::parse(address).ok()?.host_str()?.to_ascii_lowercase();
+        if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
+            return Some(host);
+        }
+        let parts: Vec<&str> = host.rsplit('.').collect();
+        // Two names, or three where the second is the country's own: `co.uk`.
+        let names = match parts[..] {
+            [country, kind, _, ..] if country.len() == 2 && kind.len() <= 3 => 3,
+            _ => 2,
+        };
+        Some(parts.into_iter().take(names).collect::<Vec<_>>().join("."))
+    };
+    options.cookies.as_deref().filter(|_| site(page).is_some_and(|page| site(url) == Some(page)))
+}
+
+async fn get_text(
+    client: &reqwest::Client,
+    url: &str,
+    page: &str,
+    options: &StreamOptions,
+) -> Result<String> {
+    let body = get_bytes(client, url, page, options).await?;
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
+/// Something small that the stream needs: a list, or a key.
 async fn get_bytes(
     client: &reqwest::Client,
     url: &str,
-    referrer: Option<&str>,
-    cookies: Option<&str>,
+    page: &str,
+    options: &StreamOptions,
 ) -> Result<Vec<u8>> {
-    let mut request = client.get(url);
-    if let Some(referrer) = referrer {
-        request = request.header(reqwest::header::REFERER, referrer);
-    }
-    if let Some(cookies) = cookies {
-        request = request.header(reqwest::header::COOKIE, cookies);
-    }
-
-    let response = request.send().await.map_err(|error| StreamError::Http(error.to_string()))?;
-    if !response.status().is_success() {
-        return Err(StreamError::Http(format!("{} for {url}", response.status())));
-    }
-    Ok(response.bytes().await.map_err(|error| StreamError::Http(error.to_string()))?.to_vec())
+    let cookies = cookies_for(page, url, options);
+    get_limited(client, url, options.referrer.as_deref(), cookies, None).await
 }
 
 /// Fetches a segment, holding to the speed limit as it arrives.
@@ -618,7 +696,10 @@ async fn get_limited(
     }
     let response = request.send().await.map_err(|error| StreamError::Http(error.to_string()))?;
     if !response.status().is_success() {
-        return Err(StreamError::Http(format!("{} for {url}", response.status())));
+        return Err(StreamError::Status {
+            status: response.status().as_u16(),
+            url: url.to_owned(),
+        });
     }
 
     use tokio_stream::StreamExt;
@@ -689,6 +770,48 @@ fn sanitise(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_that_did_not_come_is_asked_for_again() {
+        let asked = std::cell::Cell::new(0);
+        let answer = |refusals: u32, status: u16| {
+            asked.set(0);
+            let asked = &asked;
+            patiently(move || {
+                asked.set(asked.get() + 1);
+                let now = asked.get();
+                async move {
+                    if now > refusals {
+                        return Ok(b"piece".to_vec());
+                    }
+                    Err(StreamError::Status { status, url: String::new() })
+                }
+            })
+        };
+        assert_eq!(answer(3, 503).await.unwrap(), b"piece");
+        assert_eq!(asked.get(), 4);
+        // Not there is not there.
+        assert!(answer(3, 404).await.is_err());
+        assert_eq!(asked.get(), 1);
+        // And it does end.
+        assert!(answer(1000, 503).await.is_err());
+        assert_eq!(asked.get(), 10);
+    }
+
+    #[test]
+    fn a_visitors_cookies_stay_on_the_site_they_came_from() {
+        let mut options = StreamOptions::new("x");
+        options.cookies = Some("session=1".into());
+        let page = "https://www.films.example/a/master.m3u8";
+        let sent = |page: &str, url: &str| cookies_for(page, url, &options).is_some();
+        assert!(sent(page, "https://www.films.example/a/1.ts"));
+        assert!(sent(page, "https://cdn.films.example/1.ts"));
+        assert!(!sent(page, "https://films.elsewhere.example/1.ts"));
+        assert!(!sent("https://a.co.uk/m.m3u8", "https://b.co.uk/1.ts"));
+        assert!(sent("https://www.a.co.uk/m.m3u8", "https://cdn.a.co.uk/1.ts"));
+        assert!(sent("http://127.0.0.1:1/m.m3u8", "http://127.0.0.1:2/1.ts"));
+        assert!(!sent("http://10.0.0.1/m.m3u8", "http://10.9.0.1/1.ts"));
+    }
 
     #[test]
     fn a_second_stream_of_the_same_name_does_not_replace_the_first() {

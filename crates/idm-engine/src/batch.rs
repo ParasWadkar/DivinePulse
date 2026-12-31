@@ -70,7 +70,9 @@ pub fn expand(url: &str) -> Result<Vec<String>, BatchError> {
     if range.from > range.to {
         return Err(BatchError::Backwards { from: range.from, to: range.to });
     }
-    let count = (range.to - range.from + 1) as usize;
+    // Saturating: the largest range there is has one more in it than can be
+    // counted, and coming round to none let all of them through.
+    let count = usize::try_from(range.to - range.from).unwrap_or(usize::MAX).saturating_add(1);
     if count > MAX_EXPANSION {
         return Err(BatchError::TooMany { wanted: count, limit: MAX_EXPANSION });
     }
@@ -193,6 +195,7 @@ mod tests {
     fn an_enormous_range_is_refused_rather_than_queued() {
         // Reachable from a browser extension, so this is a limit rather
         // than a convention.
+        assert!(expand("https://x.invalid/[0-18446744073709551615].bin").is_err());
         let error = expand("https://x.invalid/[1-99999999].bin").unwrap_err();
         assert!(matches!(error, BatchError::TooMany { .. }));
         assert!(error.to_string().contains("1000"), "{error}");

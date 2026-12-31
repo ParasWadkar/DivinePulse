@@ -33,6 +33,9 @@ pub struct VolumeCaps {
     pub filesystem: String,
     /// `FSCTL_SET_SPARSE` can succeed here.
     pub supports_sparse: bool,
+    /// A file here can carry a second stream beside its contents, which is
+    /// where the mark of the web goes. Not on a USB stick, as a rule.
+    pub supports_streams: bool,
     /// The volume *supports* quotas. Informational only — NTFS always reports
     /// this, so it must never be used to decide anything. See
     /// [`quota_restricted`](Self::quota_restricted).
@@ -53,6 +56,14 @@ pub struct VolumeCaps {
 }
 
 impl VolumeCaps {
+    /// Whether a single file can be this long here.
+    ///
+    /// FAT32 counts a file's length in 32 bits, and plenty of USB sticks are
+    /// still sold with it.
+    pub fn holds_a_file_of(&self, len: u64) -> bool {
+        !self.filesystem.eq_ignore_ascii_case("FAT32") || len <= u64::from(u32::MAX)
+    }
+
     /// Whether the sparse path should be taken on this volume.
     pub fn should_try_sparse(&self) -> bool {
         self.supports_sparse && !self.quota_restricted
@@ -117,7 +128,9 @@ mod platform {
         DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
         STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
     };
-    use windows::Win32::System::SystemServices::{FILE_SUPPORTS_SPARSE_FILES, FILE_VOLUME_QUOTAS};
+    use windows::Win32::System::SystemServices::{
+        FILE_NAMED_STREAMS, FILE_SUPPORTS_SPARSE_FILES, FILE_VOLUME_QUOTAS,
+    };
     use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
     use windows::core::PCWSTR;
 
@@ -165,6 +178,7 @@ mod platform {
         Ok(VolumeCaps {
             filesystem: wide_to_string(&filesystem),
             supports_sparse: flags & FILE_SUPPORTS_SPARSE_FILES != 0,
+            supports_streams: flags & FILE_NAMED_STREAMS != 0,
             supports_quotas: flags & FILE_VOLUME_QUOTAS != 0,
             quota_restricted: space.quota_restricted(),
             space,

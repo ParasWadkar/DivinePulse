@@ -147,6 +147,8 @@ pub enum PreallocError {
         human(needed.saturating_sub(*available)),
     )]
     InsufficientSpace { volume: String, needed: u64, available: u64, headroom: u64 },
+    #[error("{volume} is formatted as FAT32, which cannot hold a file over 4 GB")]
+    TooBigForFat32 { volume: String },
 }
 
 /// Prepares a freshly created `.part` file for out-of-order parallel writes.
@@ -166,6 +168,9 @@ pub fn preallocate(
     // cannot know what another program will do during the hour that
     // follows.
     let space = caps.space;
+    if !caps.holds_a_file_of(options.total_len) {
+        return Err(PreallocError::TooBigForFat32 { volume: caps.root.display().to_string() });
+    }
     let needed = options.total_len.saturating_add(FREE_SPACE_HEADROOM);
     if space.available_to_caller < needed {
         return Err(PreallocError::InsufficientSpace {
@@ -269,8 +274,38 @@ pub fn finalize(
     host_url: &str,
     referrer_url: &str,
 ) -> io::Result<()> {
-    platform::move_write_through(part_path, final_path)?;
-    write_mark_of_the_web(final_path, host_url, referrer_url)
+    move_when_let_go_of(part_path, final_path)?;
+    match write_mark_of_the_web(final_path, host_url, referrer_url) {
+        // Nowhere to put it on a USB stick. The file is whole and has its
+        // name; calling that a failed download helps nobody.
+        Err(_) if !can_be_marked(final_path) => Ok(()),
+        marked => marked,
+    }
+}
+
+/// Whether the disk this is on has anywhere to keep the mark.
+fn can_be_marked(path: &Path) -> bool {
+    volume::caps_for(path).map_or(true, |caps| caps.supports_streams)
+}
+
+/// Renames a file that something else may be reading for a moment.
+///
+/// A virus scanner opens a file as soon as it is written, and Windows will not
+/// rename one that is open. It is over in an instant, and giving up on it cost
+/// the whole download.
+fn move_when_let_go_of(from: &Path, to: &Path) -> io::Result<()> {
+    let mut wait = std::time::Duration::from_millis(25);
+    loop {
+        match platform::move_write_through(from, to) {
+            Err(error)
+                if platform::is_in_use(&error) && wait < std::time::Duration::from_secs(2) =>
+            {
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Writes the `Zone.Identifier` alternate data stream (zone 3 = Internet).
@@ -298,7 +333,10 @@ mod platform {
     use super::{ByteRange, File, Path, io};
     use std::os::windows::io::AsRawHandle;
 
-    use windows::Win32::Foundation::{ERROR_DISK_QUOTA_EXCEEDED, ERROR_MORE_DATA, HANDLE};
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_DISK_QUOTA_EXCEEDED, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA,
+        ERROR_SHARING_VIOLATION, HANDLE,
+    };
     use windows::Win32::Storage::FileSystem::{
         FILE_ALLOCATION_INFO, FileAllocationInfo, MOVEFILE_REPLACE_EXISTING,
         MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle, SetFileValidData,
@@ -428,8 +466,8 @@ mod platform {
     }
 
     pub(super) fn move_write_through(from: &Path, to: &Path) -> io::Result<()> {
-        let from_wide = crate::win::wide(from);
-        let to_wide = crate::win::wide(to);
+        let from_wide = crate::win::wide_file(from);
+        let to_wide = crate::win::wide_file(to);
         // SAFETY: both buffers are NUL-terminated and outlive the call.
         unsafe {
             MoveFileExW(
@@ -438,7 +476,20 @@ mod platform {
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
         }
-        .map_err(|error| io::Error::other(format!("MoveFileExW: {error}")))
+        // With its number, which is what says why.
+        .map_err(|error| match error.code().0 as u32 {
+            code if code >> 16 == 0x8007 => {
+                io::Error::from_raw_os_error((code & 0xffff) as i32)
+            }
+            _ => io::Error::other(format!("MoveFileExW: {error}")),
+        })
+    }
+
+    /// Whether something else has the file open.
+    pub(super) fn is_in_use(error: &io::Error) -> bool {
+        [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_ACCESS_DENIED]
+            .iter()
+            .any(|code| error.raw_os_error() == Some(code.0 as i32))
     }
 }
 
@@ -644,6 +695,48 @@ mod tests {
         // this process happens to hold -- it exposes stale disk content.
         let prepared = preallocate(&file, &path, &PreallocOptions::new(TOTAL)).unwrap();
         assert_ne!(prepared.mode, WriteMode::ValidDataSet);
+    }
+
+    #[test]
+    fn a_file_is_given_its_name_however_deep_the_folder_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("d".repeat(120)).join("e".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let (part, whole) = (deep.join("a.zip.idmpart"), deep.join("a.zip"));
+        assert!(whole.as_os_str().len() > 260);
+        std::fs::write(&part, b"all of it").unwrap();
+        finalize(&part, &whole, "", "").unwrap();
+        assert_eq!(std::fs::read(&whole).unwrap(), b"all of it");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_somebody_is_looking_at_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (part, whole) = (dir.path().join("a.idmpart"), dir.path().join("a.zip"));
+        std::fs::write(&part, b"all of it").unwrap();
+        // As a virus scanner has it: nobody else may touch it meanwhile.
+        let scanner = File::options().read(true).share_mode(1).open(&part).unwrap();
+        let looking = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(scanner);
+        });
+        assert!(platform::move_write_through(&part, &whole).is_err(), "it really is held");
+        finalize(&part, &whole, "", "").unwrap();
+        looking.join().unwrap();
+        assert!(whole.exists() && !part.exists());
+    }
+
+    #[test]
+    fn what_a_usb_stick_cannot_do_is_known_beforehand() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = volume::caps_for(dir.path()).unwrap();
+        assert!(here.supports_streams, "this test runs on NTFS");
+        assert!(here.holds_a_file_of(5 << 30));
+        let stick = volume::VolumeCaps { filesystem: "FAT32".into(), ..here };
+        assert!(stick.holds_a_file_of((4 << 30) - 1));
+        assert!(!stick.holds_a_file_of(4 << 30));
     }
 
     #[test]

@@ -464,7 +464,7 @@ function stateLabel(job) {
   }
   if (job.state === "reconnecting") {
     return typeof job.retry_in_secs === "number"
-      ? `Reconnecting in ${job.retry_in_secs}s`
+      ? `Reconnecting in ${duration(job.retry_in_secs)}`
       : "Reconnecting";
   }
   const names = {
@@ -603,7 +603,12 @@ const dismissed = new Set();
  * other by tests/e2e/failed-card.mjs, which fails if either side grows a
  * kind the other does not have.
  */
-const NEEDS_NEW_LINK = new Set(["url.expired", "http.not_found", "http.forbidden"]);
+const NEEDS_NEW_LINK = new Set([
+  "url.expired",
+  "http.not_found",
+  "http.forbidden",
+  "http.bad_request",
+]);
 
 const matchesFilter = (job) => !listFilter || job.filename.toLowerCase().includes(listFilter);
 
@@ -720,7 +725,11 @@ function pickNone() {
 /** The downloads that are ticked, in the order they are listed. */
 const pickedJobs = () => pickable().filter((id) => picked.has(id)).map(jobNow);
 
-const canPause = (job) => ["running", "queued", "reconnecting"].includes(job.state);
+// Not in the moment between the last byte and "Finished": there is nothing left
+// to stop, and the engine says no. A torrent checks for minutes, and can be.
+const canPause = (job) =>
+  ["running", "queued", "reconnecting"].includes(job.state) &&
+  (job.state !== "running" || Boolean(job.torrent) || !hasEveryByte(job));
 const canResume = (job) => ["paused", "failed"].includes(job.state);
 
 /** Shows what is ticked, on the rows and above them. */
@@ -782,9 +791,14 @@ async function cancelPicked() {
     // All at once first. Cancelled one by one, each would make room for the
     // next of them to start and be cancelled in its turn.
     await invoke("pause_these", { ids });
-    for (const id of ids) await invoke("cancel_job", { id });
   } catch (error) {
     toast(String(error), true);
+  }
+  for (const id of ids) {
+    // One that finished while the question was up says no. The others were
+    // still asked for, and stopping there would leave them merely paused.
+    if (jobNow(id)?.state === "completed") continue;
+    await invoke("cancel_job", { id }).catch((error) => toast(String(error), true));
   }
   pickNone();
   refresh();
@@ -1118,7 +1132,7 @@ function fillCard(card, job, kept) {
   // No pause for a torrent that is only seeding: the download is over, and
   // the engine refuses both Pause and Resume for a finished job -- a button
   // whose only outcome is a refusal is worse than no button.
-  if (!seeding) {
+  if (!seeding && (!going || canPause(job))) {
     // Resume is the right word for a download that stopped half way and the
     // wrong one for a download that broke: there is nothing to resume, and
     // the honest promise is another attempt that may fail the same way.
@@ -3215,7 +3229,7 @@ function dayHeading(dayMs) {
     )
     .toUpperCase();
   if (dayMs === today) return `TODAY \u00B7 ${spelled}`;
-  if (dayMs === today - DAY) return `YESTERDAY \u00B7 ${spelled}`;
+  if (dayMs === startOfDay(today - 1)) return `YESTERDAY \u00B7 ${spelled}`;
   return spelled;
 }
 

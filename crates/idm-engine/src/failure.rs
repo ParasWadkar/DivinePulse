@@ -22,8 +22,9 @@
 //! "10.21 GB more space required", because the subtraction is the answer and
 //! the two operands are merely how it was arrived at.
 
-use idm_core::sched::probe::{ProbeOutcome, RestartReason};
+use idm_core::sched::probe::{ProbeOutcome, RestartReason, is_worth_waiting_for};
 use idm_core::win::prealloc::PreallocError;
+use idm_net::cause::Cause;
 use idm_net::download::DownloadError;
 use idm_net::fetch::FetchError;
 
@@ -118,7 +119,12 @@ impl Kind {
     /// everything that failed, because offering it on a full disk is an
     /// invitation to waste time.
     pub fn wants_new_url(self) -> bool {
-        matches!(self, Self::UrlExpired | Self::HttpNotFound | Self::HttpForbidden)
+        // "Bad request" too: it is what Google's file servers say to a link
+        // that has run out.
+        matches!(
+            self,
+            Self::UrlExpired | Self::HttpNotFound | Self::HttpForbidden | Self::HttpBadRequest
+        )
     }
 }
 
@@ -133,20 +139,57 @@ pub struct Failure {
     /// True when the network went away rather than the download being
     /// impossible. See [`DownloadError::is_transient`].
     pub transient: bool,
+    /// Set when the server answered and said not now, with how long it asked
+    /// to be left alone for. Nothing, if it did not say.
+    ///
+    /// Not the same as a network that is away. That comes back by itself and
+    /// nobody is bothered by the asking; a server that is struggling is, and
+    /// one that is broken for good says the same thing.
+    pub busy: Option<std::time::Duration>,
 }
 
 impl Failure {
     /// For the transports whose errors are not [`DownloadError`].
     ///
-    /// FTP, SFTP and the stream fetcher each have their own error type, and
-    /// all three run over a network that can go away. Treating their failures
-    /// as worth another try is the same bet as for HTTP; a genuinely
-    /// impossible transfer fails again straight away and the attempt costs a
-    /// few seconds. They are unclassified because their error types are
-    /// `{0}` passthroughs with nothing inside to classify.
+    /// They run over a network that can go away, so another try is the same
+    /// bet as for HTTP. Not for what is known to be final: this is tried again
+    /// for ever. See [`Failure::from_cause`].
     pub fn from_transport(error: impl std::fmt::Display) -> Self {
         let detail = error.to_string();
-        Self { kind: Kind::Unclassified, summary: first_sentence(&detail), detail, transient: true }
+        Self {
+            kind: Kind::Unclassified,
+            summary: first_sentence(&detail),
+            detail,
+            transient: true,
+            busy: None,
+        }
+    }
+
+    /// For FTP, SFTP and streams, which know why they stopped.
+    pub fn from_cause(error: &impl std::fmt::Display, cause: Cause<'_>) -> Self {
+        let (kind, summary) = match cause {
+            Cause::Passing => return Self::from_transport(error),
+            Cause::Final => return Self::from_tool(error),
+            Cause::Status(status) => {
+                let asked = is_worth_waiting_for(status);
+                let mut failure = if asked {
+                    Self::from(DownloadError::Busy { status, retry_after: None })
+                } else {
+                    let (kind, summary) = from_status(status);
+                    Self { kind, summary, ..Self::from_tool("") }
+                };
+                failure.detail = error.to_string();
+                return failure;
+            }
+            // Both are put right in the address, which is where the name and
+            // the password for these are kept.
+            Cause::LoginRefused => {
+                (Kind::HttpForbidden, "The server did not accept the name or password".into())
+            }
+            Cause::Missing => (Kind::HttpNotFound, "The file is no longer at that address".into()),
+            Cause::Disk(io) => from_io(io),
+        };
+        Self { kind, summary, ..Self::from_tool(error) }
     }
 
     /// A helper program that ran and refused.
@@ -169,6 +212,7 @@ impl Failure {
             summary: first_sentence(&detail),
             detail,
             transient: false,
+            busy: None,
         }
     }
 
@@ -197,6 +241,7 @@ impl Failure {
             summary: first_sentence(&detail),
             detail,
             transient: false,
+            busy: None,
         }
     }
 
@@ -211,6 +256,7 @@ impl Failure {
             summary: "The connection went away".into(),
             detail: "no bytes reached the disk before the stall timeout".into(),
             transient: true,
+            busy: None,
         }
     }
 }
@@ -221,9 +267,13 @@ const A_PAGE: &str = "That address is a web page, not a file";
 impl From<DownloadError> for Failure {
     fn from(error: DownloadError) -> Self {
         let transient = error.is_transient();
+        let busy = match &error {
+            DownloadError::Busy { retry_after, .. } => Some(retry_after.unwrap_or_default()),
+            _ => None,
+        };
         let detail = error.to_string();
         let (kind, summary) = classify(&error);
-        Self { kind, summary, detail, transient }
+        Self { kind, summary, detail, transient, busy }
     }
 }
 
@@ -242,6 +292,10 @@ fn classify(error: &DownloadError) -> (Kind, String) {
             format!("{} more space required", human(needed.saturating_sub(*available))),
         ),
         DownloadError::Prealloc(PreallocError::Io(io)) => from_io(io),
+        DownloadError::Prealloc(PreallocError::TooBigForFat32 { .. }) => (
+            Kind::StorageDestinationUnavailable,
+            "That drive is FAT32, which cannot hold a file over 4 GB".into(),
+        ),
 
         DownloadError::Io(io) => from_io(io),
         DownloadError::Fetch(FetchError::Write(io)) => from_io(io),
@@ -260,6 +314,15 @@ fn classify(error: &DownloadError) -> (Kind, String) {
         DownloadError::WebPage => (Kind::DownloadUnknownSize, A_PAGE.into()),
 
         DownloadError::Unusable(outcome) => from_probe(outcome),
+        DownloadError::Busy { status: 429, .. } => {
+            (Kind::ServerUnavailable, "The server asked us to slow down".into())
+        }
+        DownloadError::Busy { status: 503, .. } => {
+            (Kind::ServerUnavailable, "The server is busy".into())
+        }
+        DownloadError::Busy { status, .. } => {
+            (Kind::HttpServerError, format!("Server error (HTTP {status})"))
+        }
 
         DownloadError::RepresentationChanged => {
             (Kind::DownloadIntegrity, "The file changed on the server mid-download".into())
@@ -397,6 +460,27 @@ fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_will_not_change_is_not_tried_for_ever() {
+        let full = std::io::ErrorKind::StorageFull.into();
+        let from = |cause| Failure::from_cause(&"what it said", cause);
+        assert!(from(Cause::Passing).transient);
+        for (cause, kind) in [
+            (Cause::Final, Kind::Unclassified),
+            (Cause::LoginRefused, Kind::HttpForbidden),
+            (Cause::Missing, Kind::HttpNotFound),
+            (Cause::Status(403), Kind::HttpForbidden),
+            (Cause::Disk(&full), Kind::StorageInsufficientSpace),
+        ] {
+            let failure = from(cause);
+            assert_eq!(failure.kind, kind);
+            assert!(!failure.transient, "{kind:?}");
+            assert_eq!(failure.detail, "what it said");
+        }
+        let busy = from(Cause::Status(503));
+        assert!(busy.transient && busy.busy.is_some(), "asked again, and not for ever");
+    }
 
     #[test]
     fn a_full_disk_reports_the_shortfall_and_not_the_two_numbers_it_came_from() {

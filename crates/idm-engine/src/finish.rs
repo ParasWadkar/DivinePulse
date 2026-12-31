@@ -54,6 +54,7 @@ pub fn judge(verdict: &Verdict) -> Option<Failure> {
             ),
             // Never retried. Downloading it again would find the same thing.
             transient: false,
+            busy: None,
         }),
     }
 }

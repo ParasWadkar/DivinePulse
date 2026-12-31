@@ -208,11 +208,21 @@ fn encoding_breaks_offsets(encoding: Option<&str>) -> bool {
     }
 }
 
+/// Whether a server that answered this may answer something else in a while.
+pub fn is_worth_waiting_for(status: u16) -> bool {
+    match status {
+        429 | 500 | 502..=504 | 509 => true,
+        // "You took too long" and "not yet". Then Cloudflare's own numbers,
+        // which are all ways of saying the site behind it is having a moment.
+        408 | 425 | 520..=530 => true,
+        _ => false,
+    }
+}
+
 /// Classifies a probe response against what was requested.
 pub fn classify(requested: ByteRange, facts: &ResponseFacts<'_>) -> ProbeOutcome {
     match facts.status {
-        429 | 503 | 509 => return ProbeOutcome::Throttled,
-        500 | 502 | 504 => return ProbeOutcome::Throttled,
+        status if is_worth_waiting_for(status) => return ProbeOutcome::Throttled,
         // Before 403, which is the other "you may not have this": a 401
         // carries `WWW-Authenticate` and is answerable, where a 403 on a
         // signed URL means the signature expired and re-resolving is what
@@ -469,7 +479,7 @@ mod tests {
     #[test]
     fn throttling_statuses_are_recognised() {
         // /throttle-429, plus the transient server errors worth retrying.
-        for status in [429, 503, 509, 500, 502, 504] {
+        for status in [429, 503, 509, 500, 502, 504, 408, 425, 520, 522, 524] {
             assert_eq!(
                 classify(PROBE, &facts(status)),
                 ProbeOutcome::Throttled,

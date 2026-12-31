@@ -8,6 +8,7 @@
 
 pub mod auth;
 pub mod budget;
+pub mod cause;
 pub mod checksum;
 pub mod client;
 mod crew;

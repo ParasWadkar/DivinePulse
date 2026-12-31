@@ -60,7 +60,8 @@ pub fn expand(input: &str) -> Result<Vec<String>, String> {
         return Ok(vec![input.to_owned()]);
     }
 
-    let count = (to - from + 1) as usize;
+    // See the same line in the engine's: the widest range came round to none.
+    let count = usize::try_from(to - from).unwrap_or(usize::MAX).saturating_add(1);
     if count > MOST {
         return Err(format!("{count} addresses is too many at once; {MOST} is the most"));
     }

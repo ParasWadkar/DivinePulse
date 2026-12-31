@@ -221,6 +221,39 @@ async fn a_whole_file_cut_short_is_begun_again_and_not_for_ever() {
     assert!(!dir.path().join("whole-cut-short").exists(), "half a file is not the file");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn being_refused_one_connection_more_is_not_being_refused_the_file() {
+    // Four at a time, and "forbidden" to the fifth. The whole download was
+    // called an expired link, with four connections busy sending it.
+    let total = 24 << 20;
+    for status in [403, 404, 400] {
+        let server = MockServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let url = server.url(&format!("/refuses-more?size={total}&status={status}"));
+        let mut config = DownloadConfig::new(url, dir.path());
+        config.filename = Some("payload.bin".into());
+        config.pin_edges = false;
+        let report = download(&config).await.unwrap_or_else(|error| panic!("{status}: {error}"));
+        assert!(report.stats.refusals > 0, "{status}: nothing was refused, so nothing was tested");
+        assert_file_matches(&report.path, total);
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_is_busy_is_worth_asking_again() {
+    let server = MockServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let config = DownloadConfig::new(server.url("/refuses-more?size=1000&busy=1"), dir.path());
+    let error = download(&config).await.unwrap_err();
+    assert!(error.is_transient());
+    let asked = Some(Duration::from_secs(7));
+    assert!(
+        matches!(error, DownloadError::Busy { status: 503, retry_after } if retry_after == asked),
+        "{error:?}"
+    );
+    download(&config).await.expect("and the second time it was not");
+}
+
 #[tokio::test]
 async fn a_web_page_is_not_saved_as_though_it_were_the_file() {
     // With or without a length: what decides is that it is a page. A sign-in

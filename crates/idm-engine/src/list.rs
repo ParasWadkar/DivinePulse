@@ -58,6 +58,24 @@ pub const MOST_ENTRIES: usize = 2_000;
 /// How long a line may be before it is ignored.
 pub const LONGEST_LINE: usize = 8_192;
 
+/// The text of a list, however it was saved.
+///
+/// Notepad and PowerShell both save as UTF-16 when asked for "Unicode", and
+/// put a mark in front of UTF-8. Read as plain UTF-8, the one had nothing in
+/// it and the other lost its first line.
+pub fn decode(bytes: &[u8]) -> String {
+    let wide = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest.as_chunks().0.iter().map(|pair| unit(*pair)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xff, 0xfe, rest @ ..] => wide(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => wide(rest, u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 /// Writes a list in aria2's input-file format.
 pub fn write(items: &[Wanted]) -> String {
     let mut out = String::from("# DivinePulse download list\n");
@@ -237,7 +255,8 @@ pub fn leaf(name: &str) -> Option<String> {
 
 /// Whether something is an address worth trying.
 ///
-/// http and https only. A list can say `file:///C:/Windows/...`, and a
+/// What this program writes into a list of its own, and nothing that names
+/// a file on this machine. A list can say `file:///C:/Windows/...`, and a
 /// program that fetched it would be copying local files on the say-so of a
 /// text file. The engine refuses those anyway; refusing here means the
 /// count shown to the person is the count that will actually start.
@@ -246,7 +265,9 @@ fn is_address(text: &str) -> bool {
     // `LONGEST_LINE` before they get this far, and two places enforcing one
     // limit is two places to change it.
     let lower = text.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    ["http://", "https://", "ftp://", "ftps://", "sftp://", "magnet:?"]
+        .iter()
+        .any(|start| lower.starts_with(start))
 }
 
 #[cfg(test)]
@@ -261,6 +282,31 @@ mod tests {
     }
     fn read_ef2(text: &str) -> Vec<Wanted> {
         super::read_ef2(text).0
+    }
+
+    #[test]
+    fn a_list_is_read_however_it_was_saved() {
+        let text = "https://a.invalid/1\r\nhttps://a.invalid/2\r\n";
+        let wide = |unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            format!("\u{feff}{text}").encode_utf16().flat_map(unit).collect()
+        };
+        let marked = format!("\u{feff}{text}").into_bytes();
+        for saved in [text.into(), marked, wide(u16::to_le_bytes), wide(u16::to_be_bytes)] {
+            assert_eq!(decode(&saved), text);
+        }
+    }
+
+    #[test]
+    fn everything_that_can_be_written_can_be_read_back() {
+        let items: Vec<Wanted> = [
+            "https://a.invalid/1",
+            "ftp://a.invalid/2",
+            "sftp://a.invalid/3",
+            "magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056",
+        ]
+        .map(|url| Wanted { url: url.into(), ..Wanted::default() })
+        .into();
+        assert_eq!(super::read_text(&write(&items)), (items, 0));
     }
 
     #[test]
@@ -291,13 +337,13 @@ mod tests {
     }
 
     #[test]
-    fn anything_that_is_not_an_http_address_is_skipped() {
+    fn anything_that_is_not_somewhere_else_is_skipped() {
         // `file:///C:/Windows/...` in a list would otherwise be a text file
         // asking this program to copy local files.
         let read = read_text(
             "file:///C:/Windows/System32/config/SAM\n\
              javascript:alert(1)\n\
-             ftp://a.invalid/x\n\
+             C:\\Windows\\win.ini\n\
              just some words\n\
              https://a.invalid/ok.bin\n",
         );

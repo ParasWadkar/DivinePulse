@@ -27,7 +27,8 @@ use idm_ipc::protocol::{
 use idm_ipc::server::{ClientInfo, Handler};
 use idm_ipc::{IpcServer, SessionToken};
 use idm_net::download::{
-    DownloadConfig, DownloadError, Progress, download_with_progress, sanitise_filename,
+    DownloadConfig, DownloadError, Progress, download_with_progress, filename_from_url,
+    sanitise_filename,
 };
 use idm_net::place::{RenameError, move_working_files};
 use tokio::sync::Mutex;
@@ -140,6 +141,11 @@ impl JobRecord {
                 JobState::Queued | JobState::Reconnecting => true,
                 _ => false,
             }
+    }
+
+    /// Whether every byte is here and only the looking over is left.
+    fn is_finishing(&self) -> bool {
+        self.status.state == JobState::Running && self.stage == Stage::Finishing
     }
 
     /// Whether this one may be given another name.
@@ -639,7 +645,10 @@ impl Engine {
     /// about it; naming none would leave a browser extension unable to tell
     /// a queued batch from a refused one.
     async fn enqueue_batch(&self, client: &ClientInfo, request: DownloadRequest) -> Response {
-        if !crate::batch::is_pattern(&request.url) {
+        // Only for somebody who typed it. A page's own link can have brackets
+        // in it, `Series [01-12].zip`, and was fetched as twelve files that do
+        // not exist. The same goes for one being downloaded a second time.
+        if !client.is_trusted() || request.again || !crate::batch::is_pattern(&request.url) {
             return self.enqueue(client, request).await;
         }
 
@@ -766,19 +775,22 @@ impl Engine {
         // is decided. See `name_from_server`. Never for a torrent: there is
         // no server to ask, and a magnet would be sent as an HTTP address.
         // The real name comes from the metadata, once the swarm supplies it.
-        let filename =
-            if torrent.is_none() && request.filename.is_none() && !has_extension(&filename) {
-                // The proxy goes with it: this is a real request to the origin,
-                // and a network where downloads must be proxied is one where
-                // this probe would otherwise hang until its timeout and then
-                // silently fall back to guessing from the URL.
-                let proxy =
-                    crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &request.url)
-                        .await;
-                name_from_server(&request, proxy).await.unwrap_or(filename)
-            } else {
-                filename
-            };
+        let filename = if torrent.is_none()
+            && request.filename.is_none()
+            && !idm_net::stream::looks_like_manifest(&request.url)
+            && !names_a_file(&request.url)
+        {
+            // The proxy goes with it: this is a real request to the origin,
+            // and a network where downloads must be proxied is one where
+            // this probe would otherwise hang until its timeout and then
+            // silently fall back to guessing from the URL.
+            let proxy =
+                crate::proxy::mode_for(&self.inner.settings.lock().await.clone(), &request.url)
+                    .await;
+            name_from_server(&request, proxy).await.unwrap_or(filename)
+        } else {
+            filename
+        };
 
         // Asking for something already here continues it rather than
         // starting a second copy beside it. Without this, downloading the
@@ -787,7 +799,7 @@ impl Engine {
         // already done was abandoned rather than used.
         let existing = self.unfinished_job_for(&request.url).await;
         if let Some((id, true)) = existing {
-            return self.resume_or_report(id, request.again).await;
+            return self.asked_again(id, &request).await;
         }
 
         // Checked against the queues that exist, not taken on trust. An id
@@ -856,7 +868,7 @@ impl Engine {
         if already.is_none()
             && let Some((id, _)) = existing
         {
-            return self.resume_or_report(id, request.again).await;
+            return self.asked_again(id, &request).await;
         }
 
         // Settled before anything is written, and held until the job ends.
@@ -878,6 +890,7 @@ impl Engine {
         config.conn.per_host_max = self.inner.max_connections;
         config.referrer = request.referrer.clone();
         config.cookies = request.cookies.clone();
+        says_who(&mut config, request.user_agent.as_deref());
         config.mirrors = request.mirrors.clone();
         // Nested, never swapped in: a cap on one download must not let it
         // out of its queue's, nor either of them out of the shared ceiling.
@@ -1257,6 +1270,7 @@ impl Engine {
         config.filename = Some(row.filename.clone());
         config.conn.per_host_max = self.inner.max_connections;
         config.referrer = row.referrer.clone();
+        says_who(&mut config, row.user_agent.as_deref());
         config.mirrors = row.mirrors.clone();
         config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::within(
             row.speed_limit.max(0) as u64,
@@ -1376,6 +1390,7 @@ impl Engine {
             config.filename = Some(row.filename.clone());
             config.conn.per_host_max = self.inner.max_connections;
             config.referrer = row.referrer.clone();
+            says_who(&mut config, row.user_agent.as_deref());
             config.mirrors = row.mirrors.clone();
             config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::within(
                 row.speed_limit.max(0) as u64,
@@ -1570,6 +1585,43 @@ impl Engine {
             .max_by_key(|(id, _)| id.0)
     }
 
+    /// Continues a download that has been asked for once more, with whatever
+    /// this time brought that would let it in.
+    ///
+    /// Cookies are never written down, so after a restart one that needed the
+    /// browser's says to start it there again. Doing that led here, and here
+    /// the fresh ones were dropped: it was refused, and said the same thing.
+    async fn asked_again(&self, id: JobId, request: &DownloadRequest) -> Response {
+        let typed = request
+            .username
+            .clone()
+            .zip(request.password.clone())
+            .filter(|(name, _)| !name.is_empty());
+        let auth = match typed {
+            Some(typed) => {
+                let mut config = DownloadConfig::new(request.url.clone(), PathBuf::new());
+                self.attach_credential(&mut config, Some(typed)).await;
+                config.http.auth
+            }
+            None => None,
+        };
+        if let Some(job) = self.inner.jobs.lock().await.get_mut(&id)
+            && job.status.state != JobState::Running
+        {
+            if request.cookies.is_some() {
+                job.config.cookies.clone_from(&request.cookies);
+            }
+            if request.referrer.is_some() {
+                job.config.referrer.clone_from(&request.referrer);
+            }
+            if auth.is_some() {
+                job.config.http.auth = auth;
+            }
+            says_who(&mut job.config, request.user_agent.as_deref());
+        }
+        self.resume_or_report(id, request.again).await
+    }
+
     /// Continues an existing job, or reports it if it needs no help.
     ///
     /// Either way the answer is the same id, so a caller that asked twice is
@@ -1607,6 +1659,13 @@ impl Engine {
                 None => return Response::Rejected { reason: format!("no such job: {id}") },
                 Some(job) if job.status.state == JobState::Completed => {
                     return Response::Rejected { reason: "that download has finished".into() };
+                }
+                // Stopped here it would have a finished file under its own
+                // name, nothing to carry on from, and all of it to fetch over.
+                Some(job) if job.is_finishing() => {
+                    return Response::Rejected {
+                        reason: "all of it is here already, and is being checked".into(),
+                    };
                 }
                 // Not started, so there is nothing to stop, and the question
                 // it is waiting on is still to be answered.
@@ -1813,6 +1872,13 @@ impl Engine {
                 Some(job) if job.status.state == JobState::Completed => {
                     return Response::Rejected { reason: "that download has finished".into() };
                 }
+                // Stopped here it would have a finished file under its own
+                // name, nothing to carry on from, and all of it to fetch over.
+                Some(job) if job.is_finishing() => {
+                    return Response::Rejected {
+                        reason: "all of it is here already, and is being checked".into(),
+                    };
+                }
                 Some(job) => {
                     if let Some(abort) = job.abort.take() {
                         abort.abort();
@@ -1907,6 +1973,14 @@ impl Engine {
             let mut jobs = self.inner.jobs.lock().await;
             match jobs.get_mut(&id) {
                 None => return Response::Rejected { reason: format!("no such job: {id}") },
+                // Over by the time the button was pressed. A torrent that is
+                // still being shared can be stopped.
+                Some(record)
+                    if record.status.state == JobState::Completed
+                        && !record.status.torrent.as_ref().is_some_and(|view| view.seeding) =>
+                {
+                    return Response::Rejected { reason: "that download has finished".into() };
+                }
                 Some(record) => {
                     if let Some(abort) = record.abort.take() {
                         abort.abort();
@@ -2589,7 +2663,10 @@ async fn schedule_retry(inner: &Arc<Inner>, id: JobId, failure: Failure) {
         // Reset so the watchdog does not fire again the instant this one
         // starts running, before any bytes have had a chance to arrive.
         job.last_progress = std::time::Instant::now();
-        let delay = retry_delay(job.attempts);
+        let delay = match failure.busy {
+            Some(asked) => busy_delay(job.attempts, asked),
+            None => retry_delay(job.attempts),
+        };
         job.status.state = JobState::Reconnecting;
         job.status.bytes_per_sec = 0.0;
         job.status.connections = 0;
@@ -2650,6 +2727,43 @@ fn retry_delay(attempts: u32) -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// How many times a server that says "not now" is asked, about forty minutes
+/// from the first to the last.
+const BUSY_TRIES: u32 = 12;
+
+/// As [`retry_delay`], for a server that is there and turned us away.
+///
+/// Doubling, because asking is what it wants less of, and no sooner than it
+/// said. Within reason: some say a day, and the person can press Resume.
+fn busy_delay(attempts: u32, asked: std::time::Duration) -> std::time::Duration {
+    let secs = (5u64 << attempts.saturating_sub(1).min(6)).min(300);
+    std::time::Duration::from_secs(secs).max(asked.min(std::time::Duration::from_secs(3600)))
+}
+
+/// Whether a busy server has been given its chances.
+///
+/// A broken page on a server says the same as a server having a bad minute.
+/// Going on for ever would leave a download that never admits it is not
+/// coming, and a computer that is never switched off after the last one.
+async fn has_waited_enough(inner: &Inner, id: JobId, failure: &Failure) -> bool {
+    failure.busy.is_some()
+        && inner.jobs.lock().await.get(&id).is_some_and(|job| job.attempts >= BUSY_TRIES)
+}
+
+/// Has a download introduce itself as the browser it came from.
+///
+/// A site may tie what it lets through to the browser it let through, the
+/// cookies most of all. Anything that is not a plain header is left out: this
+/// came from outside, and would stop the download from starting at all.
+fn says_who(config: &mut DownloadConfig, user_agent: Option<&str>) {
+    if let Some(name) = user_agent
+        && !name.is_empty()
+        && name.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+    {
+        config.http.user_agent = name.to_owned();
+    }
+}
+
 /// Whether a name ends in something that looks like a file extension.
 fn has_extension(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(stem, ext)| {
@@ -2682,6 +2796,7 @@ async fn name_from_server(
     let mut config = idm_net::download::DownloadConfig::new(request.url.clone(), PathBuf::new());
     config.referrer = request.referrer.clone();
     config.cookies = request.cookies.clone();
+    says_who(&mut config, request.user_agent.as_deref());
     config.http.proxy = proxy;
 
     // Bounded: an unresponsive server must not hold up accepting the job.
@@ -2704,6 +2819,7 @@ async fn size_from_server(
     let mut config = DownloadConfig::new(request.url.clone(), PathBuf::new());
     config.referrer = request.referrer.clone();
     config.cookies = request.cookies.clone();
+    says_who(&mut config, request.user_agent.as_deref());
     config.http.proxy = proxy;
     // As long as `name_from_server` gives one, and for the same reason.
     tokio::time::timeout(std::time::Duration::from_secs(8), idm_net::download::server_size(&config))
@@ -3426,7 +3542,7 @@ async fn place_torrent(
     let chosen = base.join(category);
     // Created here, because librqbit is about to be told to write into it and
     // would fail less clearly.
-    std::fs::create_dir_all(&chosen).map_err(Failure::from_transport)?;
+    std::fs::create_dir_all(&chosen).map_err(|error| Failure::from(DownloadError::Io(error)))?;
     Ok(chosen)
 }
 
@@ -3566,7 +3682,7 @@ async fn run_ftp(
         record_transfer(&progress_inner, id, done, total);
     })
     .await
-    .map_err(Failure::from_transport)?;
+    .map_err(|error| Failure::from_cause(&error, error.cause()))?;
     Ok(Some(report.bytes))
 }
 
@@ -3589,7 +3705,7 @@ async fn run_sftp(
         record_transfer(&progress_inner, id, done, total);
     })
     .await
-    .map_err(Failure::from_transport)?;
+    .map_err(|error| Failure::from_cause(&error, error.cause()))?;
     Ok(Some(report.bytes))
 }
 
@@ -3630,11 +3746,24 @@ fn pages_are_videos(url: &str) -> bool {
 
 /// What a download is called when nobody has said: the end of its address.
 fn name_from_url(url: &str) -> String {
-    url.split(['?', '#'])
-        .next()
-        .and_then(|path| path.rsplit('/').next())
-        .and_then(sanitise_filename)
-        .unwrap_or_else(|| "download.bin".to_owned())
+    filename_from_url(url).unwrap_or_else(|| "download.bin".to_owned())
+}
+
+/// Whether the end of an address is worth calling a file.
+///
+/// `download.php?id=7` is the program that sends the file, and an address
+/// that ends in a slash has no name in it at all.
+fn names_a_file(url: &str) -> bool {
+    const PROGRAMS: [&str; 14] = [
+        "php", "phtml", "asp", "aspx", "ashx", "axd", "jsp", "jspx", "do", "action", "cgi", "pl",
+        "cfm", "dll",
+    ];
+    filename_from_url(url).is_some_and(|name| {
+        has_extension(&name)
+            && name.rsplit_once('.').is_none_or(|(_, extension)| {
+                !PROGRAMS.iter().any(|program| extension.eq_ignore_ascii_case(program))
+            })
+    })
 }
 
 /// Whether a download's name is only the end of its address, with or without
@@ -3847,6 +3976,7 @@ async fn run_stream(
     options.filename = config.filename.clone();
     options.referrer = config.referrer.clone();
     options.cookies = config.cookies.clone();
+    options.http = config.http.clone();
     options.limiter = config.fetch.limiter.clone();
     // Where `Request::FetchSidecar` installs ffmpeg. Without this the fetch
     // would succeed and change nothing: the copy would sit in the state
@@ -3868,7 +3998,7 @@ async fn run_stream(
         }
     })
     .await
-    .map_err(Failure::from_transport)?;
+    .map_err(|error| Failure::from_cause(&error, error.cause()))?;
 
     if let Some(note) = report.note
         && let Some(record) = inner.jobs.lock().await.get_mut(&id)
@@ -4105,7 +4235,7 @@ async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
                 Err(failure) => {
                     // The partial file and journal are deliberately left in
                     // place, so a retry resumes rather than restarts.
-                    if failure.transient {
+                    if failure.transient && !has_waited_enough(&inner, id, &failure).await {
                         schedule_retry(&inner, id, failure).await;
                     } else {
                         finish(&inner, id, JobState::Failed, None, Some(failure)).await;
@@ -9095,6 +9225,138 @@ mod tests {
         assert_eq!(store.history(10).unwrap()[0].state, idm_store::JobState::Completed);
     }
 
+    /// A server that turns the first `times` requests away, and then sends
+    /// `hello` to whoever has what it wants in the request.
+    async fn after_refusing(times: usize, refusal: &'static str, wants: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut asked = 0;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let got = socket.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..got]).to_lowercase();
+                asked += 1;
+                let reply = if asked <= times || !request.contains(wants) { refusal } else { HERE };
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        base
+    }
+
+    const BUSY: &str = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\n\
+                        Content-Length: 0\r\nConnection: close\r\n\r\n";
+    const FORBIDDEN: &str =
+        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn a_busy_server_is_asked_again_and_not_given_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            engine_with_store(dir.path(), Arc::new(idm_store::Store::in_memory().unwrap()));
+        let url = format!("{}/a.bin", after_refusing(1, BUSY, "get").await);
+        let Response::Accepted { id } = engine.enqueue(&desktop(), request(&url)).await else {
+            panic!()
+        };
+        let job = ended(&engine, id).await;
+        assert_eq!(job.state, JobState::Completed, "{:?}", job.error);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_always_busy_is_given_up_on_in_the_end() {
+        let (_dir, engine) = engine();
+        let id = JobId(1);
+        let mut job = gone_quiet("https://files.example.invalid/a.bin", ZERO);
+        let busy = Failure::from(DownloadError::Busy { status: 503, retry_after: None });
+        let away = Failure::stalled();
+        job.attempts = BUSY_TRIES - 1;
+        engine.inner.jobs.lock().await.insert(id, job);
+        assert!(!has_waited_enough(&engine.inner, id, &busy).await);
+        engine.inner.jobs.lock().await.get_mut(&id).unwrap().attempts = BUSY_TRIES;
+        assert!(has_waited_enough(&engine.inner, id, &busy).await);
+        assert!(!has_waited_enough(&engine.inner, id, &away).await, "a network does come back");
+
+        let secs =
+            |attempts, asked| busy_delay(attempts, std::time::Duration::from_secs(asked)).as_secs();
+        assert_eq!([secs(1, 0), secs(2, 0), secs(3, 0), secs(40, 0)], [5, 10, 20, 300]);
+        assert_eq!(secs(1, 90), 90, "it said when");
+        assert_eq!(secs(1, 999_999), 3600, "but not for ever");
+    }
+
+    #[tokio::test]
+    async fn starting_it_in_the_browser_again_brings_the_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            engine_with_store(dir.path(), Arc::new(idm_store::Store::in_memory().unwrap()));
+        let url = format!("{}/a.bin", after_refusing(0, FORBIDDEN, "cookie: in=yes").await);
+        let Response::Accepted { id } = engine.enqueue(&desktop(), request(&url)).await else {
+            panic!()
+        };
+        assert_eq!(ended(&engine, id).await.state, JobState::Failed);
+
+        let again = DownloadRequest { cookies: Some("in=yes".into()), ..request(&url) };
+        let reply = engine.enqueue(&desktop(), again).await;
+        assert!(matches!(reply, Response::Accepted { id: same } if same == id), "{reply:?}");
+        assert_eq!(ended(&engine, id).await.state, JobState::Completed);
+    }
+
+    #[tokio::test]
+    async fn a_download_says_which_browser_it_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            engine_with_store(dir.path(), Arc::new(idm_store::Store::in_memory().unwrap()));
+        let base = after_refusing(0, FORBIDDEN, "user-agent: somebrowser/1").await;
+        let from_a_browser = DownloadRequest {
+            user_agent: Some("SomeBrowser/1".into()),
+            ..request(&format!("{base}/a.bin"))
+        };
+        let Response::Accepted { id } = engine.enqueue(&desktop(), from_a_browser).await else {
+            panic!()
+        };
+        assert_eq!(ended(&engine, id).await.state, JobState::Completed);
+
+        let mut config = DownloadConfig::new("https://x.invalid/", PathBuf::new());
+        let own = config.http.user_agent.clone();
+        says_who(&mut config, Some("two\r\nlines: here"));
+        says_who(&mut config, Some(""));
+        says_who(&mut config, None);
+        assert_eq!(config.http.user_agent, own);
+    }
+
+    #[tokio::test]
+    async fn a_file_being_looked_over_cannot_be_stopped_and_fetched_again() {
+        let (_dir, engine) = engine();
+        let id = JobId(1);
+        let mut job = gone_quiet("https://files.example.invalid/a.zip", ZERO);
+        job.stage = Stage::Finishing;
+        engine.inner.jobs.lock().await.insert(id, job);
+        assert!(matches!(engine.pause(id).await, Response::Rejected { .. }));
+        let elsewhere = "https://files.example.invalid/b.zip".to_owned();
+        let reply = engine.refresh_url(id, elsewhere, None, None).await;
+        assert!(matches!(reply, Response::Rejected { .. }));
+        assert_eq!(engine.inner.jobs.lock().await[&id].status.state, JobState::Running);
+
+        // Nor one that was over before the button was reached.
+        engine.inner.jobs.lock().await.get_mut(&id).unwrap().status.state = JobState::Completed;
+        assert!(matches!(engine.cancel(id).await, Response::Rejected { .. }));
+    }
+
+    #[test]
+    fn the_program_that_sends_a_file_is_not_the_name_of_it() {
+        for url in [
+            "https://x.invalid/download.php?id=7",
+            "https://x.invalid/get.ASPX",
+            "https://x.invalid/files/",
+            "https://x.invalid/files/7f3a",
+        ] {
+            assert!(!names_a_file(url), "{url}");
+        }
+        for url in ["https://x.invalid/a.zip", "https://x.invalid/My%20Film.mkv?token=1"] {
+            assert!(names_a_file(url), "{url}");
+        }
+    }
+
     #[tokio::test]
     async fn an_old_failure_does_not_stop_the_computer_being_switched_off() {
         let (_dir, engine) = engine();
@@ -9792,6 +10054,25 @@ milk
         assert_eq!(jobs.len(), 5, "one job per number in the range");
         assert!(jobs.iter().any(|job| job.url.ends_with("page-1.jpg")));
         assert!(jobs.iter().any(|job| job.url.ends_with("page-5.jpg")));
+    }
+
+    #[tokio::test]
+    async fn brackets_in_a_link_from_a_page_are_part_of_its_name() {
+        let (_dir, engine) = engine();
+        let client = browser();
+        pair(&engine, &client).await;
+        let url = "https://example.invalid/Series [01-12].zip";
+        let request = DownloadRequest { url: url.into(), ..Default::default() };
+        engine.enqueue_batch(&client, request.clone()).await;
+        let Response::Status { jobs } = engine.status(None).await else { panic!() };
+        assert_eq!(jobs.len(), 1);
+
+        // Nor when that file is asked for a second time in the window.
+        let url = "https://example.invalid/Other [01-12].zip".into();
+        let request = DownloadRequest { again: true, url, ..request };
+        engine.enqueue_batch(&desktop(), request).await;
+        let Response::Status { jobs } = engine.status(None).await else { panic!() };
+        assert_eq!(jobs.len(), 2);
     }
 
     #[tokio::test]

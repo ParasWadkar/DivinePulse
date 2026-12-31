@@ -39,6 +39,9 @@ function byteAt(offset) {
  */
 let robotsText = null;
 
+/** How many responses `/refuses-more` has on the go. */
+let sending = 0;
+
 /** The key the encrypted HLS routes use. Fixed, so tests are repeatable. */
 const HLS_KEY = Buffer.from("0123456789abcdef0123456789abcdef", "hex");
 
@@ -821,6 +824,28 @@ const routes = {
         return res.end();
       }
       return serveHonestly(req, res, total);
+    },
+  },
+
+  "/refuses-more": {
+    description:
+      "Sends to four connections at once and answers any more with `?status=`, 403 unless " +
+      "said otherwise, as many file hosts do. No request is honoured while `?busy=` of them " +
+      "are still to be turned away with 503.",
+    handler: (req, res, url) => {
+      const status = Number(url.searchParams.get("status") ?? 403);
+      if (bumpHits("refuses-more") <= Number(url.searchParams.get("busy") ?? 0)) {
+        res.writeHead(503, { "Retry-After": "7", "Content-Length": "0" });
+        return res.end();
+      }
+      if (sending >= 4) {
+        res.writeHead(status, { "Content-Length": "0" });
+        return res.end();
+      }
+      sending += 1;
+      res.on("close", () => (sending -= 1));
+      // Long enough for the others to arrive while this one is going.
+      return setTimeout(() => serveHonestly(req, res, sizeFromQuery(url)), 60);
     },
   },
 

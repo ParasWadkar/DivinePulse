@@ -322,6 +322,13 @@ pub enum DownloadError {
     WebPage,
     #[error("{}", .0.explain())]
     Unusable(ProbeOutcome),
+    /// The server is there, and not now.
+    #[error("the server could not answer just now (HTTP {status})")]
+    Busy {
+        status: u16,
+        /// How long it asked to be left alone for.
+        retry_after: Option<Duration>,
+    },
     #[error("the file changed on the server mid-download; the partial file was kept")]
     RepresentationChanged,
     #[error("gave up after {attempts} attempts without finishing")]
@@ -362,6 +369,8 @@ impl DownloadError {
             // Every worker retired without finishing. On a flaky link this is
             // what a stall looks like from the inside.
             Self::Stalled { .. } => true,
+            // It said so itself.
+            Self::Busy { .. } => true,
 
             // Nothing about waiting changes these.
             Self::Client(_)
@@ -397,7 +406,7 @@ impl DownloadError {
             Self::Io(error) if is_transient_io(error) => ErrorKind::Network,
 
             // The far end answered, and the answer was no use.
-            Self::Unusable(_) | Self::Stalled { .. } => ErrorKind::Server,
+            Self::Unusable(_) | Self::Busy { .. } | Self::Stalled { .. } => ErrorKind::Server,
 
             // The bytes are not the bytes that were asked for.
             Self::RepresentationChanged => ErrorKind::Integrity,
@@ -853,6 +862,9 @@ async fn ask(config: &DownloadConfig, first: u64) -> Result<Answer, DownloadErro
         ProbeOutcome::SingleStreamUnknownLength | ProbeOutcome::NeedsSuffixProbe { .. } => {
             DownloadError::UnknownLength
         }
+        ProbeOutcome::Throttled => {
+            DownloadError::Busy { status: facts.status, retry_after: facts.retry_after }
+        }
         other => DownloadError::Unusable(other),
     };
     let whole = (facts.status == 200).then(|| Box::new(Whole { response, facts, filename }));
@@ -883,6 +895,17 @@ fn one_connection_may_do(error: &DownloadError) -> bool {
         DownloadError::Unusable(ProbeOutcome::Restart(reason)) => {
             !matches!(reason, RestartReason::UnexpectedStatus(_))
         }
+        _ => false,
+    }
+}
+
+/// Whether a server refused one request in a way that sounds final.
+///
+/// Not the answer to `If-Match`, which is that the file is another one now.
+fn says_no(outcome: &ProbeOutcome) -> bool {
+    match outcome {
+        ProbeOutcome::ReResolve | ProbeOutcome::NeedsNewUrl => true,
+        ProbeOutcome::Restart(RestartReason::UnexpectedStatus(status)) => *status != 412,
         _ => false,
     }
 }
@@ -918,13 +941,18 @@ async fn ask_for_all_of_it(config: &DownloadConfig) -> Result<Whole, DownloadErr
     let facts = OwnedFacts::from_response(&response);
     if facts.status != 200 {
         let requested = ByteRange::try_new(0, PROBE_BYTES)?;
-        return Err(DownloadError::Unusable(match classify(requested, &facts.as_facts()) {
+        return Err(match classify(requested, &facts.as_facts()) {
             // Part of a file, to somebody who asked for all of one.
             ProbeOutcome::Ranged { .. } | ProbeOutcome::NeedsSuffixProbe { .. } => {
-                ProbeOutcome::Restart(RestartReason::ContentRangeUnparseable)
+                DownloadError::Unusable(ProbeOutcome::Restart(
+                    RestartReason::ContentRangeUnparseable,
+                ))
             }
-            other => other,
-        }));
+            ProbeOutcome::Throttled => {
+                DownloadError::Busy { status: facts.status, retry_after: facts.retry_after }
+            }
+            other => DownloadError::Unusable(other),
+        });
     }
     let filename = filename_for(config, &response, &facts);
     Ok(Whole { response, facts, filename })
@@ -1116,20 +1144,123 @@ fn is_a_page(response: &reqwest::Response) -> bool {
 }
 
 fn filename_from_disposition(response: &reqwest::Response) -> Option<String> {
-    let value = response.headers().get(CONTENT_DISPOSITION)?.to_str().ok()?;
-    // `filename*` may carry a path separator or traversal, so only the final
-    // component is ever taken and it is sanitised by the caller.
-    let raw = value
-        .split(';')
-        .filter_map(|part| part.trim().strip_prefix("filename="))
-        .map(|name| name.trim_matches('"'))
-        .next()?;
-    sanitise_filename(raw)
+    named_in(response.headers().get(CONTENT_DISPOSITION)?.as_bytes())
 }
 
-fn filename_from_url(url: &str) -> Option<String> {
+/// The name in a `Content-Disposition` header.
+///
+/// `filename*` over `filename` where both are given: it is the one that can
+/// spell anything, and the other is there for programs that cannot read it.
+/// Neither is trusted. Only the last component is taken, and that sanitised.
+fn named_in(header: &[u8]) -> Option<String> {
+    // Not text by the letter of HTTP, and sent as UTF-8 all the same.
+    let header = match std::str::from_utf8(header) {
+        Ok(text) => text.to_owned(),
+        Err(_) => header.iter().map(|&byte| byte as char).collect(),
+    };
+    let mut plain = None;
+    for (key, value) in parameters(&header) {
+        if key.eq_ignore_ascii_case("filename*") {
+            let mut parts = value.splitn(3, '\'');
+            let (charset, text) = (parts.next()?, parts.nth(1));
+            let name = text.and_then(|text| {
+                if charset.eq_ignore_ascii_case("utf-8") {
+                    String::from_utf8(percent_decoded(text)).ok()
+                } else {
+                    Some(percent_decoded(text).into_iter().map(char::from).collect())
+                }
+            });
+            if let Some(name) = name.as_deref().and_then(sanitise_filename) {
+                return Some(name);
+            }
+        } else if key.eq_ignore_ascii_case("filename") && plain.is_none() {
+            plain = sanitise_filename(&unescaped(&value));
+        }
+    }
+    plain
+}
+
+/// The `key=value` pairs of a header, minding that a quoted value may hold a
+/// semicolon.
+fn parameters(header: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let (mut key, mut value) = (String::new(), None::<String>);
+    let (mut quoted, mut escaped) = (false, false);
+    for c in header.chars().chain([';']) {
+        match &mut value {
+            Some(value) if escaped => {
+                value.push(c);
+                escaped = false;
+            }
+            Some(_) if quoted && c == '\\' => escaped = true,
+            Some(_) if c == '"' => quoted = !quoted,
+            Some(value) if quoted || c != ';' => value.push(c),
+            None if c == '=' => value = Some(String::new()),
+            None if c != ';' => key.push(c),
+            _ => {
+                if let Some(value) = value.take() {
+                    found.push((key.trim().to_owned(), value.trim().to_owned()));
+                }
+                key.clear();
+            }
+        }
+    }
+    found
+}
+
+/// What the end of an address calls the file.
+pub fn filename_from_url(url: &str) -> Option<String> {
     let path = url.split(['?', '#']).next()?;
-    sanitise_filename(path.rsplit('/').next()?)
+    sanitise_filename(&unescaped(path.rsplit('/').next()?))
+}
+
+fn percent_decoded(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escape = (bytes[at] == b'%')
+            .then(|| text.get(at + 1..at + 3))
+            .flatten()
+            .filter(|digits| digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        out.push(escape.unwrap_or(bytes[at]));
+        at += if escape.is_some() { 3 } else { 1 };
+    }
+    out
+}
+
+/// `My%20File` as `My File`, or as it was where that does not come to text.
+fn unescaped(text: &str) -> String {
+    String::from_utf8(percent_decoded(text)).unwrap_or_else(|_| text.to_owned())
+}
+
+/// The longest name given to a file, as Windows counts.
+///
+/// It allows 255. The rest is for what is added while it downloads and for
+/// the number that tells two of the same name apart.
+const LONGEST_NAME: usize = 235;
+
+/// Cuts a name to fit, from before the extension.
+fn shortened(name: String) -> String {
+    let units = |text: &str| text.encode_utf16().count();
+    if units(&name) <= LONGEST_NAME {
+        return name;
+    }
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if units(extension) <= 16 => (stem, format!(".{extension}")),
+        _ => (name.as_str(), String::new()),
+    };
+    let mut left = LONGEST_NAME - units(&extension);
+    let kept: String = stem
+        .chars()
+        .take_while(|c| {
+            let fits = c.len_utf16() <= left;
+            left = left.saturating_sub(c.len_utf16());
+            fits
+        })
+        .collect();
+    format!("{}{extension}", kept.trim_end_matches(['.', ' ']))
 }
 
 /// Strips anything that could escape the output directory or confuse Windows.
@@ -1143,7 +1274,7 @@ pub fn sanitise_filename(raw: &str) -> Option<String> {
     }
     let cleaned: String = base
         .chars()
-        .filter(|c| !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'))
+        .filter(|c| !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control())
         .collect();
     // Trailing dots and spaces are silently dropped by Windows, which turns
     // "evil.exe " into "evil.exe".
@@ -1159,7 +1290,7 @@ pub fn sanitise_filename(raw: &str) -> Option<String> {
     if RESERVED.contains(&stem.as_str()) {
         return Some(format!("_{cleaned}"));
     }
-    Some(cleaned)
+    Some(shortened(cleaned))
 }
 
 /// Runs one download to completion, resuming from an existing journal if there
@@ -1702,11 +1833,23 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                     }
                     Some(Ok(FetchOutcome::Refused { outcome, facts })) => {
                         stats.refusals += 1;
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        let still_open = crew.len();
                         match outcome {
-                            ProbeOutcome::Throttled => {
+                            // Many file hosts that allow a few connections
+                            // answer the next with "forbidden" or "not found"
+                            // rather than "slow down". The file is plainly
+                            // neither while others are being sent it, and it
+                            // takes the host a moment to notice that the last
+                            // of them is over.
+                            _ if says_no(&outcome)
+                                && still_open == 0
+                                && (retired_bytes == 0 || backoff.refused(now_ms, None)) =>
+                            {
+                                return Err(DownloadError::Unusable(outcome));
+                            }
+                            _ if says_no(&outcome) || outcome == ProbeOutcome::Throttled => {
                                 stats.retries += 1;
-                                let now_ms = started.elapsed().as_millis() as u64;
-                                let still_open = crew.len();
                                 if still_open == 0 {
                                     proven = 0;
                                     backoff.refused(now_ms, facts.retry_after);
@@ -2297,6 +2440,49 @@ mod tests {
             Some("file.zip".into())
         );
         assert_eq!(filename_from_url("https://x.invalid/"), None);
+    }
+
+    #[test]
+    fn a_name_in_an_address_is_read_and_not_copied() {
+        let named = |url| filename_from_url(url).unwrap();
+        assert_eq!(named("https://x.invalid/My%20File%20%281%29.zip"), "My File (1).zip");
+        assert_eq!(named("https://x.invalid/r%C3%A9sum%C3%A9.pdf"), "r\u{e9}sum\u{e9}.pdf");
+        assert_eq!(named("https://x.invalid/a+b.zip"), "a+b.zip", "only a form means a space");
+        // Not text once read, or not an escape at all.
+        assert_eq!(named("https://x.invalid/r%E9sum%E9.pdf"), "r%E9sum%E9.pdf");
+        assert_eq!(named("https://x.invalid/100%.zip"), "100%.zip");
+        assert_eq!(named("https://x.invalid/..%2F..%2Fevil.exe"), "evil.exe");
+    }
+
+    #[test]
+    fn a_server_may_name_a_file_in_any_of_the_usual_ways() {
+        let named = |header: &str| named_in(header.as_bytes());
+        for (header, name) in [
+            ("attachment; filename=plain.zip", "plain.zip"),
+            ("attachment; filename=\"one; two.zip\"", "one; two.zip"),
+            ("attachment; FileName=\"Caps.zip\"", "Caps.zip"),
+            ("attachment;filename*=UTF-8''r%C3%A9sum%C3%A9%20x.pdf", "r\u{e9}sum\u{e9} x.pdf"),
+            ("attachment; filename=\"r.pdf\"; filename*=UTF-8'en'r%C3%A9.pdf", "r\u{e9}.pdf"),
+            ("attachment; filename*=ISO-8859-1''r%E9.pdf", "r\u{e9}.pdf"),
+            ("attachment; filename=\"r\u{e9}sum\u{e9}.pdf\"", "r\u{e9}sum\u{e9}.pdf"),
+            ("attachment; filename=\"My%20File.pdf\"", "My File.pdf"),
+            ("attachment; filename=\"..\\\\..\\\\evil.exe\"", "evil.exe"),
+        ] {
+            assert_eq!(named(header).as_deref(), Some(name), "{header}");
+        }
+        assert_eq!(named_in(b"attachment; filename=\"r\xe9.pdf\"").as_deref(), Some("r\u{e9}.pdf"));
+        assert_eq!(named("inline"), None);
+        assert_eq!(named("attachment; filename=\"\""), None);
+    }
+
+    #[test]
+    fn a_name_windows_would_refuse_is_made_one_it_takes() {
+        assert_eq!(sanitise_filename("a\tb\n.zip").as_deref(), Some("ab.zip"));
+        let long = sanitise_filename(&format!("{}.zip", "\u{1f600}".repeat(300))).unwrap();
+        assert!(long.ends_with(".zip"));
+        assert!(long.encode_utf16().count() <= LONGEST_NAME);
+        let nothing_to_keep = sanitise_filename(&"x".repeat(400)).unwrap();
+        assert_eq!(nothing_to_keep.len(), LONGEST_NAME);
     }
 
     #[test]

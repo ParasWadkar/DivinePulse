@@ -381,13 +381,23 @@ async function handOver(item) {
   // Alt was held. Nothing is wrong, so there is nothing to show for it.
   if (reply.type === "left_to_browser") return false;
 
+  // The browser keeps it.
+  await sayWhyNot(reply);
+  return false;
+}
+
+/** Shows on the toolbar that a download was not taken, and why. */
+async function sayWhyNot(reply) {
   if (reply.type === "declined") {
-    // The engine understood and said no, so the browser keeps it.
-    await setState({ paired: !/not paired/i.test(reply.reason ?? ""), reason: reply.reason });
+    // The engine understood and said no.
+    await setState({
+      paired: !/not paired/i.test(reply.reason ?? ""),
+      unavailable: false,
+      reason: reply.reason,
+    });
   } else {
     await setState({ unavailable: true, reason: reply.reason ?? "unavailable" });
   }
-  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -497,13 +507,16 @@ api.contextMenus?.onClicked.addListener(async (info) => {
   const url = info.linkUrl || info.srcUrl;
   if (!url) return;
   const settings = await getSettings();
-  await sendToHost({
+  const reply = await sendToHost({
     type: "download",
     url,
     referrer: info.pageUrl || undefined,
     user_agent: navigator.userAgent,
     cookies: await cookieHeaderFor(url, settings),
   });
+  // Asked for by name, so silence would look like it had worked.
+  if (reply.type === "accepted") await setState({ unavailable: false });
+  else await sayWhyNot(reply);
 });
 
 // ---------------------------------------------------------------------------

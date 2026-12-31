@@ -32,8 +32,9 @@ function extract(opener, closer) {
 }
 
 const hasEveryByte = extract("const hasEveryByte = (job) =>", ";");
+const duration = extract("function duration(seconds) {", "\n}\n");
 const stateLabel = extract("function stateLabel(job) {", "\n}\n");
-const label = new Function(`${hasEveryByte}\n${stateLabel}\nreturn stateLabel;`)();
+const label = new Function(`${hasEveryByte}\n${duration}\n${stateLabel}\nreturn stateLabel;`)();
 
 let failures = 0;
 function expect(job, wanted, why = "") {
@@ -56,6 +57,7 @@ expect({ state: "failed", downloaded: 1, total: 10 }, "Failed");
 expect({ state: "paused", downloaded: 0, already: {} }, "Already downloaded", "nobody paused it");
 expect({ state: "cancelled", downloaded: 1, total: 10 }, "Cancelled");
 expect({ state: "reconnecting", retry_in_secs: 7 }, "Reconnecting in 7s");
+expect({ state: "reconnecting", retry_in_secs: 300 }, "Reconnecting in 5m 0s", "a busy server");
 expect({ state: "reconnecting" }, "Reconnecting", "no countdown to report");
 
 // The bug this file exists for.
