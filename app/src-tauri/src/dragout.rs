@@ -86,4 +86,56 @@ mod tests {
         assert!(unsafe { file.QueryGetData(&raw const wanted) }.is_ok());
         assert!(offer(&dir.path().join("gone.zip")).is_err());
     }
+
+    /// Let go over a folder, as far as the folder can tell.
+    ///
+    /// The folder is the one Explorer shows: what takes the file is the same
+    /// drop target, asked the same three things in the same order.
+    #[test]
+    fn a_folder_it_is_dropped_on_gets_a_copy() {
+        use windows::Win32::Foundation::{HWND, POINTL};
+        use windows::Win32::System::Ole::{DROPEFFECT, IDropTarget};
+        use windows::Win32::System::SystemServices::MK_LBUTTON;
+        use windows::Win32::UI::Shell::{BHID_SFObject, IShellFolder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (downloads, folder) = (dir.path().join("downloads"), dir.path().join("a folder"));
+        std::fs::create_dir(&downloads).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let path = downloads.join("Récord 100% [final] & #2.zip");
+        std::fs::write(&path, b"all of it").unwrap();
+
+        // SAFETY: this thread is the test's own, and every pointer is to
+        // something that outlives the call it is given to.
+        let took = unsafe {
+            OleInitialize(None).unwrap();
+            let file = offer(&path).unwrap();
+            let item: IShellItem =
+                SHCreateItemFromParsingName(&HSTRING::from(folder.as_os_str()), None).unwrap();
+            let shown: IShellFolder = item.BindToHandler(None, &BHID_SFObject).unwrap();
+            let target: IDropTarget = shown.CreateViewObject(HWND::default()).unwrap();
+            let allowed = DROPEFFECT_COPY | DROPEFFECT_LINK;
+            let at = POINTL::default();
+            let mut effect: DROPEFFECT = allowed;
+            target.DragEnter(&file, MK_LBUTTON, at, &raw mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY, "with no key held it is a copy");
+            effect = allowed;
+            target.DragOver(MK_LBUTTON, at, &raw mut effect).unwrap();
+            effect = allowed;
+            target.Drop(&file, MK_LBUTTON, at, &raw mut effect).unwrap();
+            effect
+        };
+
+        assert_ne!(took, DROPEFFECT_NONE);
+        // The shell may do the copying after it has answered.
+        let copy = folder.join(path.file_name().unwrap());
+        for _ in 0..50 {
+            if std::fs::read(&copy).is_ok_and(|bytes| bytes == b"all of it") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(std::fs::read(&copy).unwrap(), b"all of it");
+        assert_eq!(std::fs::read(&path).unwrap(), b"all of it", "and the original is still there");
+    }
 }
