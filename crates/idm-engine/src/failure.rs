@@ -165,6 +165,21 @@ impl Failure {
         }
     }
 
+    /// For a torrent, which was running and stopped by itself.
+    ///
+    /// Its peers coming and going does not do that, so it is nearly always the
+    /// disk. The library says so in words, with Windows' number at the end.
+    pub fn from_torrent(reason: &str) -> Self {
+        let number = reason
+            .rsplit_once("(os error ")
+            .and_then(|(_, rest)| rest.split(')').next())
+            .and_then(|digits| digits.parse().ok());
+        let Some(number) = number else { return Self::from_transport(reason) };
+        let mut failure = Self::from(DownloadError::Io(std::io::Error::from_raw_os_error(number)));
+        failure.detail = reason.to_owned();
+        failure
+    }
+
     /// For FTP, SFTP and streams, which know why they stopped.
     pub fn from_cause(error: &impl std::fmt::Display, cause: Cause<'_>) -> Self {
         let (kind, summary) = match cause {
@@ -313,6 +328,12 @@ fn classify(error: &DownloadError) -> (Kind, String) {
         // video it is about.
         DownloadError::WebPage => (Kind::DownloadUnknownSize, A_PAGE.into()),
 
+        // A changed file by another road: what is there is not what was
+        // wanted, and asking again will not make it so.
+        DownloadError::AnotherFile => {
+            (Kind::DownloadIntegrity, "The server sends something else when asked again".into())
+        }
+
         DownloadError::Unusable(outcome) => from_probe(outcome),
         DownloadError::Busy { status: 429, .. } => {
             (Kind::ServerUnavailable, "The server asked us to slow down".into())
@@ -460,6 +481,16 @@ fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_torrent_the_disk_has_no_room_for_says_so_and_stops() {
+        let full = Failure::from_torrent(
+            "error writing to file 0: There is not enough space on the disk. (os error 112)",
+        );
+        assert_eq!(full.kind, Kind::StorageInsufficientSpace);
+        assert!(!full.transient && full.detail.contains("file 0"));
+        assert!(Failure::from_torrent("no peers would talk to us").transient);
+    }
 
     #[test]
     fn what_will_not_change_is_not_tried_for_ever() {

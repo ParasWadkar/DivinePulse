@@ -1,4 +1,4 @@
-//! Playlists and channels that are looked at again for new videos.
+//! Playlists, channels and feeds that are looked at again for what is new.
 //!
 //! Which videos are new is decided here, away from yt-dlp and the clock.
 //! What is already there when somebody starts following a list is not new:
@@ -13,6 +13,8 @@ use crate::video::Listed;
 
 /// How long between two looks at one list.
 pub const EVERY_SECS: u64 = 6 * 3600;
+/// A feed is one small file, made to be asked for often.
+pub const FEED_EVERY_SECS: u64 = 3600;
 /// After one that went wrong, which is usually a connection that was not up.
 const AFTER_A_FAILURE_SECS: u64 = 3600;
 /// As many as are worth asking a site about by itself.
@@ -47,15 +49,36 @@ pub struct Follow {
     /// How many downloads it has started.
     #[serde(default)]
     pub started: u64,
+    /// RSS or Atom, read here, and not a list for yt-dlp to read.
+    #[serde(default)]
+    pub feed: bool,
+    /// Which of its titles are wanted; see [`crate::feed::is_wanted`]. A site
+    /// that lists everything it has is no use without.
+    #[serde(default)]
+    pub words: String,
 }
 
 impl Follow {
     pub fn new(id: u64, url: String) -> Self {
-        Self { id, title: url.clone(), url, seen: None, checked: 0, error: None, started: 0 }
+        Self {
+            id,
+            title: url.clone(),
+            url,
+            seen: None,
+            checked: 0,
+            error: None,
+            started: 0,
+            feed: false,
+            words: String::new(),
+        }
     }
 
     pub fn is_due(&self, now: u64) -> bool {
-        let wait = if self.error.is_some() { AFTER_A_FAILURE_SECS } else { EVERY_SECS };
+        let wait = match (self.error.is_some(), self.feed) {
+            (true, _) => AFTER_A_FAILURE_SECS,
+            (false, true) => FEED_EVERY_SECS,
+            (false, false) => EVERY_SECS,
+        };
         // Put back, the clock would otherwise say it was looked at just now
         // for however long it had been put back by.
         now < self.checked || now - self.checked >= wait
@@ -82,16 +105,22 @@ impl Follow {
         }
         let first = self.seen.is_none();
         let seen = self.seen.get_or_insert_default();
-        let known: std::collections::HashSet<&str> = seen.iter().map(String::as_str).collect();
-        let mut new: Vec<Listed> =
-            listed.iter().filter(|video| !known.contains(video.url.as_str())).cloned().collect();
-        seen.extend(new.iter().map(|video| video.url.clone()));
+        let mut known: std::collections::HashSet<String> = seen.iter().cloned().collect();
+        let mut new: Vec<Listed> = listed
+            .iter()
+            .filter(|video| known.insert(video.id.as_ref().unwrap_or(&video.url).clone()))
+            .cloned()
+            .collect();
+        seen.extend(new.iter().map(|video| video.id.as_ref().unwrap_or(&video.url).clone()));
         if seen.len() > MOST_SEEN {
             seen.drain(..seen.len() - MOST_SEEN);
         }
         if first {
             return Vec::new();
         }
+        // Only now: what was not asked for has been seen all the same, and
+        // does not come back as new when somebody asks for something else.
+        new.retain(|video| crate::feed::is_wanted(&video.title, &self.words));
         new.truncate(MOST_AT_ONCE);
         self.started += new.len() as u64;
         new
@@ -167,6 +196,8 @@ mod tests {
                 url: format!("https://v.test/{name}"),
                 title: (*name).to_owned(),
                 list: "A channel".to_owned(),
+                name: None,
+                id: None,
             })
             .collect()
     }
@@ -183,6 +214,31 @@ mod tests {
         assert_eq!(follow.take_in(&videos(&["c"]), 400), []);
         assert_eq!(follow.take_in(&videos(&["c", "b"]), 500), []);
         assert_eq!(follow.started, 1);
+    }
+
+    #[test]
+    fn a_feed_starts_what_was_asked_for_and_knows_an_entry_by_its_own_name() {
+        let mut feed = Follow::new(1, "https://a.test/rss".into());
+        (feed.feed, feed.words) = (true, "show -trailer".into());
+        let item = |id: &str, title: &str, ticket: &str| Listed {
+            url: format!("https://a.test/{id}?ticket={ticket}"),
+            title: title.into(),
+            id: Some(id.into()),
+            ..Default::default()
+        };
+        feed.take_in(&[item("1", "Show 1", "a")], 100);
+        let now = [
+            item("1", "Show 1", "b"),
+            item("2", "Show 2", "b"),
+            item("2", "Show 2", "c"),
+            item("3", "Show 3 trailer", "b"),
+            item("4", "Something else", "b"),
+        ];
+        let titles: Vec<String> = feed.take_in(&now, 200).into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, ["Show 2"]);
+        feed.words.clear();
+        assert_eq!(feed.take_in(&now, 300), [], "what was passed over is not new later");
+        assert!(feed.is_due(300 + FEED_EVERY_SECS) && !feed.is_due(300 + FEED_EVERY_SECS - 1));
     }
 
     #[test]

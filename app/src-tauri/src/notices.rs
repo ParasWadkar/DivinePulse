@@ -32,13 +32,16 @@ pub struct Notice {
 #[derive(Debug, Default)]
 pub struct Watcher {
     last: HashMap<JobId, JobState>,
+    /// How many have finished, and stopped, since there was last nothing to do.
+    finished: usize,
+    stopped: usize,
 }
 
 impl Watcher {
     /// Starts with the downloads that were there before the app was. They are
     /// not news, however they are getting on.
     pub fn knowing(ids: impl IntoIterator<Item = JobId>) -> Self {
-        Self { last: ids.into_iter().map(|id| (id, JobState::Paused)).collect() }
+        Self { last: ids.into_iter().map(|id| (id, JobState::Paused)).collect(), ..Self::default() }
     }
 
     /// What has happened since the last look.
@@ -71,10 +74,27 @@ impl Watcher {
         }
         self.last.retain(|id, _| jobs.iter().any(|job| job.id == *id));
 
+        self.finished += finished.len();
+        self.stopped += stopped.len();
+        let mut all_done = None;
+        if !jobs.iter().any(|job| is_under_way(job.state)) {
+            let (done, not) =
+                (std::mem::take(&mut self.finished), std::mem::take(&mut self.stopped));
+            // Of one download it would only say the same thing twice, and with
+            // nothing new it is the last being paused or taken off the list.
+            if done + not > 1 && !(finished.is_empty() && stopped.is_empty()) {
+                all_done = Some(everything_done(done, not));
+            }
+        }
+
         if in_front {
             return Vec::new();
         }
         let mut notices = Vec::new();
+        // In place of the last one's own. Why one stopped is still worth saying.
+        if all_done.is_some() {
+            finished.retain(|job| job.note.is_some());
+        }
         notices.extend(about(&taken, "Downloading with DivinePulse", "downloads added", |job| {
             job.filename.clone()
         }));
@@ -92,8 +112,28 @@ impl Watcher {
             let why = job.error.as_deref().unwrap_or("stopped unexpectedly");
             format!("{} \u{2014} {why}", job.filename)
         }));
+        notices.extend(all_done);
         notices
     }
+}
+
+/// Whether it will come to something without anybody doing anything.
+fn is_under_way(state: JobState) -> bool {
+    matches!(state, JobState::Queued | JobState::Running | JobState::Reconnecting)
+}
+
+/// The one to wait for before switching the computer off.
+fn everything_done(finished: usize, stopped: usize) -> Notice {
+    let count = |n: usize| if n == 1 { "1 download".to_owned() } else { format!("{n} downloads") };
+    let (title, body) = match (finished, stopped) {
+        (_, 0) => ("Everything is downloaded", format!("{} finished.", count(finished))),
+        (0, _) => ("Nothing left to download", format!("{} stopped.", count(stopped))),
+        _ => (
+            "Nothing left to download",
+            format!("{} finished, {stopped} stopped before the end.", count(finished)),
+        ),
+    };
+    Notice { title: title.to_owned(), body }
 }
 
 /// One notice, however many downloads it is about: a page of forty links
@@ -275,6 +315,38 @@ mod tests {
         assert_eq!(titles(&notices), ["Already downloaded"], "and a paused one says nothing");
         // Answered, it is not news that it has started.
         assert!(watcher.look(&[job(1, "running"), job(2, "paused")], false).is_empty());
+    }
+
+    #[test]
+    fn the_last_of_several_says_that_everything_is_done() {
+        let mut watcher = Watcher::default();
+        watcher.look(&[job(1, "running"), job(2, "queued"), job(3, "queued")], false);
+        let first = watcher.look(&[job(1, "completed"), job(2, "running")], false);
+        assert_eq!(titles(&first), ["Download finished"], "there is more to come");
+        let last = watcher.look(&[job(1, "completed"), job(2, "completed")], false);
+        assert_eq!(titles(&last), ["Everything is downloaded"]);
+        assert_eq!(last[0].body, "2 downloads finished.");
+        // Counted afresh from here, and one by itself is only that one.
+        watcher.look(&[job(4, "running")], false);
+        assert_eq!(titles(&watcher.look(&[job(4, "completed")], false)), ["Download finished"]);
+    }
+
+    #[test]
+    fn one_that_stopped_is_not_passed_over_when_the_rest_are_done() {
+        let mut watcher = Watcher::default();
+        watcher.look(&[job(1, "running"), job(2, "reconnecting")], false);
+        watcher.look(&[job(1, "completed"), job(2, "reconnecting")], false);
+        let last = watcher.look(&[job(1, "completed"), job(2, "failed")], false);
+        assert_eq!(titles(&last), ["Download stopped", "Nothing left to download"]);
+        assert_eq!(last[1].body, "1 download finished, 1 stopped before the end.");
+    }
+
+    #[test]
+    fn pausing_the_last_one_is_not_everything_done() {
+        let mut watcher = Watcher::default();
+        let jobs = |third| [job(1, "completed"), job(2, "completed"), job(3, third)];
+        watcher.look(&jobs("running"), false);
+        assert!(watcher.look(&jobs("paused"), false).is_empty());
     }
 
     #[test]

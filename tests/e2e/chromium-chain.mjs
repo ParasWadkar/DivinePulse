@@ -240,6 +240,19 @@ async function main() {
     check("a small one is left to the browser, which finishes it", Boolean(small));
     if (!small) await explain();
 
+    // The answer to a form is not at the form's address. Taken like any other,
+    // the form itself was fetched and the file was gone from both.
+    const answer = SIZE + 8192;
+    const form = await devtools.open(`http://127.0.0.1:${PORT}/form-answer?size=${answer}`);
+    await sleep(500);
+    await form("document.forms[0].submit()");
+    const exported = await until(() =>
+      filesIn(browserDownloads).find((path) => /export\.zip$/.test(path) && statSync(path).size === answer),
+    );
+    check("the answer to a form stays with the browser, which has it", Boolean(exported));
+    check("and leaves nothing in the list", !list().includes("form-answer"));
+    if (!exported) await explain();
+
     if (process.argv.includes("--alt")) {
       const wanted = SIZE + 4096; // a size of its own, to be known by
       const release = await holdAlt();

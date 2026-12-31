@@ -49,6 +49,8 @@ tracing.workspace = true
 # the publisher's, and whose contents are then checked against the lock. No
 # compression features beyond the one these archives use.
 zip = { version = "9.3.0", default-features = false, features = ["deflate"] }
+# For RSS and Atom. The same version idm-media reads manifests with.
+quick-xml = "0.41.0"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -60,6 +62,10 @@ windows = { version = "0.62", features = [
     # LoadLibraryExW, for the library Windows opens .rar and .7z with.
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    # Which network cards there are and which of them lead out. See src/lines.rs.
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     # GetLocalTime, for the bandwidth schedule: the machine's own idea of
     # what day and time it is, including when the clocks go forward.
     "Win32_System_SystemInformation",

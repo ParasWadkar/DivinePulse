@@ -129,6 +129,7 @@ pub fn parse(text: &str, base: &str) -> Result<Manifest> {
     let mut scopes: Vec<Inherited> = vec![Inherited::default()];
     let mut pending: Vec<Option<Representation>> = Vec::new();
     let mut reading_base_url = false;
+    let mut base_text = String::new();
     let mut saw_mpd = false;
     let mut duration_seconds = 0.0f64;
 
@@ -162,7 +163,10 @@ pub fn parse(text: &str, base: &str) -> Result<Manifest> {
                             duration_seconds = parse_iso_duration(&iso);
                         }
                     }
-                    "BaseURL" => reading_base_url = true,
+                    "BaseURL" => {
+                        reading_base_url = true;
+                        base_text.clear();
+                    }
                     "SegmentTemplate" => {
                         // Replaces rather than merges: an inner template is a
                         // complete answer, and merging it with an outer one
@@ -242,12 +246,22 @@ pub fn parse(text: &str, base: &str) -> Result<Manifest> {
                 }
             }
 
+            // In as many pieces as there are `&amp;`s in it.
             Event::Text(ref body) if reading_base_url => {
-                let value = body.decode().unwrap_or_default().trim().to_owned();
-                if !value.is_empty()
-                    && let Some(scope) = scopes.last_mut()
+                base_text.push_str(&body.decode().unwrap_or_default());
+            }
+            Event::CData(ref body) if reading_base_url => {
+                base_text.push_str(&body.decode().unwrap_or_default());
+            }
+            Event::GeneralRef(ref body) if reading_base_url => {
+                if let Ok(Some(letter)) = body.resolve_char_ref() {
+                    base_text.push(letter);
+                } else if let Some(text) = body
+                    .decode()
+                    .ok()
+                    .and_then(|name| quick_xml::escape::resolve_predefined_entity(&name))
                 {
-                    scope.base = Some(value);
+                    base_text.push_str(text);
                 }
             }
 
@@ -255,6 +269,12 @@ pub fn parse(text: &str, base: &str) -> Result<Manifest> {
                 let name = local_name(element.name().as_ref());
                 if name == "BaseURL" {
                     reading_base_url = false;
+                    let value = base_text.trim();
+                    if !value.is_empty()
+                        && let Some(scope) = scopes.last_mut()
+                    {
+                        scope.base = Some(value.to_owned());
+                    }
                 }
                 if owns_scope(&name) {
                     close_scope(
@@ -405,7 +425,12 @@ fn local_name(raw: &[u8]) -> String {
 fn attribute(element: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
     element.attributes().flatten().find_map(|attribute| {
         (local_name(attribute.key.as_ref()) == name)
-            .then(|| String::from_utf8_lossy(&attribute.value).into_owned())
+            // `&amp;` is how an address with more than one parameter is
+            // written here, and it is not part of the address.
+            .then(|| {
+                let raw = String::from_utf8_lossy(&attribute.value).into_owned();
+                quick_xml::escape::unescape(&raw).map(|text| text.into_owned()).unwrap_or(raw)
+            })
     })
 }
 
@@ -444,6 +469,23 @@ fn parse_iso_duration(text: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_with_several_parameters_keeps_them_all() {
+        let manifest = parse(
+            r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period>
+            <BaseURL>https://cdn.test/a/?x=1&amp;y=2</BaseURL>
+            <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentList duration="4"><SegmentURL media="https://cdn.test/s1.m4s?t=3&amp;u=4"/>
+            <SegmentURL media="?z=5&amp;w=6"/></SegmentList>
+            </Representation></AdaptationSet></Period></MPD>"#,
+            "https://site.test/m.mpd",
+        )
+        .unwrap();
+        let segments = format!("{:?}", manifest.representations[0].segments);
+        assert!(segments.contains("s1.m4s?t=3&u=4"), "{segments}");
+        assert!(segments.contains("https://cdn.test/a/?z=5&w=6"), "{segments}");
+    }
 
     const TEMPLATE_MPD: &str = r#"<?xml version="1.0"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1M0S">

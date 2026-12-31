@@ -129,6 +129,26 @@ impl Stage {
 }
 
 impl JobRecord {
+    /// Whether this is one of the few that may run at a time.
+    ///
+    /// Not one waiting on a person, which uses no connection, and would stall
+    /// everything behind it while somebody reads a list of files. Nor a
+    /// torrent that nobody has anything to give for: three magnet links whose
+    /// people have all gone home used to be the end of every other download.
+    fn holds_a_slot(&self) -> bool {
+        !self.waiting
+            && !self.picking
+            && matches!(self.status.state, JobState::Queued | JobState::Running)
+            && !self.is_a_lonely_torrent()
+    }
+
+    fn is_a_lonely_torrent(&self) -> bool {
+        self.last_progress.elapsed() > LONELY_TORRENT
+            && self.stage == Stage::Supervised
+            && matches!(self.status.state, JobState::Queued | JobState::Running)
+            && idm_torrent::Source::parse(&self.config.url).is_some()
+    }
+
     /// Whether "Pause all" has anything to stop here.
     ///
     /// Not one whose bytes are all here: it is using no connection, and
@@ -258,6 +278,9 @@ impl JobRecord {
 /// Long, because one that is slow to find anybody is ordinary, and because
 /// checking what is already on disk shows no progress until it is done.
 const QUIET_TORRENT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
+/// How long a torrent may go without a byte before others start beside it.
+const LONELY_TORRENT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How many attempts in a row may come to nothing before the machine may
 /// sleep. At fifteen seconds between them, five minutes at the very least,
@@ -892,6 +915,11 @@ impl Engine {
         config.cookies = request.cookies.clone();
         says_who(&mut config, request.user_agent.as_deref());
         config.mirrors = request.mirrors.clone();
+        config.expected = request.offered.then(|| idm_net::download::Expected {
+            size: request.size_hint,
+            // One that did not say what it was may have been anything.
+            page: request.mime.as_deref().is_none_or(|kind| kind.contains("html")),
+        });
         // Nested, never swapped in: a cap on one download must not let it
         // out of its queue's, nor either of them out of the shared ceiling.
         // See `RateLimiter::within`.
@@ -1010,7 +1038,65 @@ impl Engine {
             write_state(&self.inner, id, JobState::Paused, Some(outcome)).await;
         }
         pump(Arc::clone(&self.inner)).await;
+        if request.offered
+            && let Some(reason) = self.is_not_to_be_had(id).await
+        {
+            self.forget_job(id).await;
+            return Response::Rejected { reason };
+        }
         Response::Accepted { id }
+    }
+
+    /// Why a download the browser offered is better left with it, once the
+    /// server has been asked for it.
+    ///
+    /// The browser cancels its own as soon as it is told this one was taken,
+    /// and what it was getting may not be had by asking again: the answer to
+    /// a form, a file behind a sign-in, a link that was good for one visit.
+    /// It was cancelled first, and there was then nothing at all.
+    ///
+    /// Nothing is said about one that is waiting for a slot, or for a server
+    /// that is slow or busy. Those are taken, and carry on as they always did.
+    async fn is_not_to_be_had(&self, id: JobId) -> Option<String> {
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
+        let until = std::time::Instant::now() + PATIENCE;
+        while std::time::Instant::now() < until {
+            {
+                let jobs = self.inner.jobs.lock().await;
+                let job = jobs.get(&id)?;
+                let has_a_file = job.config.place.with(|_| ()).is_some();
+                let is_a_file = job.stage == Stage::Fetching || job.stage == Stage::Idle;
+                if has_a_file || !is_a_file {
+                    return None;
+                }
+                match job.status.state {
+                    JobState::Failed => {
+                        let why = job.status.error.clone().unwrap_or_default();
+                        return Some(format!("left to the browser, which already has it: {why}"));
+                    }
+                    JobState::Queued if !job.waiting => {}
+                    JobState::Running => {}
+                    _ => return None,
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    /// Takes a download off the list and out of History, as if it had never
+    /// been asked for.
+    async fn forget_job(&self, id: JobId) {
+        let Some(job) = self.inner.jobs.lock().await.remove(&id) else { return };
+        if let Some(path) = job.claimed {
+            self.inner.claimed.lock().await.remove(&path);
+        }
+        if let Some((store, row)) = row_of(&self.inner, id).await
+            && let Err(error) = store.remove_job(row)
+        {
+            tracing::warn!(%error, "could not forget a download nobody wanted");
+        }
+        forget_row(&self.inner, id).await;
     }
 
     /// The copy this machine already has of what is being asked for, and the
@@ -1884,6 +1970,8 @@ impl Engine {
                         abort.abort();
                     }
                     job.config.url = url.clone();
+                    // Said of the address before this one.
+                    job.config.expected = None;
                     address.clone_from(&url);
                     // Only what was actually given. A caller that pasted an
                     // address and nothing else means "the headers are still
@@ -1928,22 +2016,11 @@ impl Engine {
     /// nothing was downloaded, so there is nothing for History to say.
     async fn dismiss(&self, id: JobId) -> Response {
         let unwanted = {
-            let mut jobs = self.inner.jobs.lock().await;
-            match jobs.get(&id) {
-                Some(job) if job.status.already.is_some() => jobs.remove(&id),
-                _ => None,
-            }
+            let jobs = self.inner.jobs.lock().await;
+            jobs.get(&id).is_some_and(|job| job.status.already.is_some())
         };
-        if let Some(job) = unwanted {
-            if let Some(path) = job.claimed {
-                self.inner.claimed.lock().await.remove(&path);
-            }
-            if let Some((store, row)) = row_of(&self.inner, id).await
-                && let Err(error) = store.remove_job(row)
-            {
-                tracing::warn!(%error, "could not forget a download nobody wanted");
-            }
-            forget_row(&self.inner, id).await;
+        if unwanted {
+            self.forget_job(id).await;
             return Response::Accepted { id };
         }
 
@@ -2265,7 +2342,7 @@ fn start_following(inner: Arc<Inner>) {
             // One at a time. They are nearly always all the same site, which
             // takes a dozen questions at once for a robot.
             for follow in due {
-                look_at_followed(&inner, follow.id, &follow.url, follow.to_read()).await;
+                look_at_followed(&inner, &follow).await;
             }
             tokio::select! {
                 () = tokio::time::sleep(FOLLOW_TICK) => {}
@@ -2275,11 +2352,16 @@ fn start_following(inner: Arc<Inner>) {
     });
 }
 
-async fn look_at_followed(inner: &Arc<Inner>, id: u64, url: &str, most: usize) {
+async fn look_at_followed(inner: &Arc<Inner>, follow: &crate::follows::Follow) {
+    let (id, url) = (follow.id, follow.url.as_str());
     let engine = Engine { inner: Arc::clone(inner) };
     let settings = inner.settings.lock().await.clone();
     let proxy = crate::proxy::mode_for(&settings, url).await;
-    let listed = Engine::videos_of(url, &proxy, most).await;
+    let listed = if follow.feed {
+        read_feed(url, proxy).await.map(|feed| feed.items)
+    } else {
+        Engine::videos_of(url, &proxy, follow.to_read()).await
+    };
 
     let new = {
         let mut follows = inner.follows.lock().await;
@@ -2298,16 +2380,28 @@ async fn look_at_followed(inner: &Arc<Inner>, id: u64, url: &str, most: usize) {
 
     let client = ClientInfo { name: idm_ipc::DESKTOP_CLIENT.to_owned(), client_id: None };
     for video in new {
-        let request = idm_ipc::DownloadRequest {
-            filename: (!video.title.is_empty())
-                .then(|| format!("{}.mp4", video.title.replace(['/', '\\'], "-"))),
-            url: video.url,
-            ..Default::default()
-        };
+        let request =
+            idm_ipc::DownloadRequest { filename: video.name, url: video.url, ..Default::default() };
         if let Response::Rejected { reason } = engine.enqueue(&client, request).await {
             tracing::warn!(%reason, "a new video in a followed list was not taken");
         }
     }
+}
+
+/// Fetches a feed, and says in words what else it was.
+async fn read_feed(
+    url: &str,
+    proxy: idm_net::client::ProxyMode,
+) -> Result<crate::feed::Feed, String> {
+    let mut config = DownloadConfig::new(url.to_owned(), PathBuf::new());
+    config.http.proxy = proxy;
+    let whole = idm_net::download::small_file(&config, crate::feed::MOST_BYTES);
+    let bytes = tokio::time::timeout(crate::feed::PATIENCE, whole)
+        .await
+        .map_err(|_| "the site took too long to answer".to_owned())?
+        .map_err(|error| Failure::from(error).summary)?;
+    crate::feed::read(&String::from_utf8_lossy(&bytes), url)
+        .ok_or_else(|| "that address is not a feed".to_owned())
 }
 
 /// Keeps the speed limit in step with the time of day.
@@ -2640,6 +2734,17 @@ fn start_stall_watchdog(inner: Arc<Inner>) {
                 }
                 schedule_retry(&inner, id, Failure::stalled()).await;
             }
+
+            // A torrent gives its place up by being quiet for long enough,
+            // which is nothing happening, so nothing else would notice.
+            let queue_is_held_up = {
+                let jobs = inner.jobs.lock().await;
+                jobs.values().any(|job| job.waiting)
+                    && jobs.values().any(|job| job.is_a_lonely_torrent())
+            };
+            if queue_is_held_up {
+                pump(Arc::clone(&inner)).await;
+            }
         }
     });
 }
@@ -2943,6 +3048,9 @@ async fn run_file(
 
     let mut config = config.clone();
     config.notes = Some(notes);
+    if inner.settings.lock().await.use_every_line {
+        config.lines = crate::lines::now().others;
+    }
 
     let mut changes = 0;
     let report = loop {
@@ -3214,13 +3322,50 @@ async fn run_torrent(
         }
         None => {
             let session = torrent_session(inner).await?;
+            let known = match row_of(inner, id).await {
+                Some((store, row)) => {
+                    store.job(row).ok().flatten().and_then(|row| row.torrent_hash)
+                }
+                None => None,
+            }
+            .or_else(|| source.declared_hash());
 
             // Read before it is started, so the destination can be settled
             // before the first byte -- the same rule every other download
             // here follows. For a magnet this is a swarm lookup and the job
             // sits in `Preparing` while it happens; starting from the
             // listing costs no second lookup.
-            let listing = session.inspect(&source).await.map_err(Failure::from_transport)?;
+            let held = match &known {
+                Some(hash) => session.inspect_held(hash).await,
+                None => None,
+            };
+            let listing = match (held, &source) {
+                (Some(held), _) => held,
+                // Asked for as any other file at that address would be. The
+                // library sends no cookies, no password and goes round the
+                // proxy, and a tracker's links are mostly behind a sign-in.
+                (None, idm_torrent::Source::Metadata(_)) => {
+                    const MOST: usize = 64 << 20;
+                    let bytes = idm_net::download::small_file(config, MOST).await?;
+                    session.inspect_bytes(bytes.into()).await.map_err(|error| {
+                        let mut failure = Failure::from_tool(&error);
+                        failure.summary = "That link did not lead to a torrent".into();
+                        failure
+                    })?
+                }
+                // It is there or it is not, and is a torrent or is not.
+                (None, idm_torrent::Source::File(_)) => {
+                    session.inspect(&source).await.map_err(Failure::from_tool)?
+                }
+                (None, idm_torrent::Source::Magnet(_)) => {
+                    session.inspect(&source).await.map_err(Failure::from_transport)?
+                }
+            };
+            if let Some(other) = already_fetching(inner, id, &listing.info_hash).await {
+                return Err(Failure::from_tool(format!(
+                    "This torrent is already here, as {other}"
+                )));
+            }
             let output_dir = place_torrent(inner, config, &listing).await?;
 
             // The metadata is the first moment anyone could be asked, and
@@ -3230,20 +3375,34 @@ async fn run_torrent(
 
             let limiter =
                 config.fetch.limiter.clone().unwrap_or_else(|| Arc::clone(&inner.limiter));
-            let torrent = Arc::new(
-                session
-                    .start_listed(
-                        &listing,
-                        &folder_for(&listing, &output_dir),
-                        chosen.as_deref(),
-                        Arc::new(Gate::new(limiter)),
-                    )
-                    .await
-                    .map_err(Failure::from_transport)?,
-            );
             adopt_torrent_destination(inner, id, &listing, &output_dir).await;
-            inner.live_torrents.lock().await.insert(id, Arc::clone(&torrent));
-            torrent
+            // In a task of its own, because this one ends wherever it is when
+            // somebody presses Pause. Ended in the middle of this, the torrent
+            // ran on in the session with no row that knew of it.
+            let inner = Arc::clone(inner);
+            let starting = tokio::spawn(async move {
+                let folder = folder_for(&listing, &output_dir);
+                let gate = Arc::new(Gate::new(limiter));
+                let torrent = session
+                    .start_listed(&listing, &folder, chosen.as_deref(), gate)
+                    .await
+                    .map_err(|error| Failure::from_torrent(&error.to_string()))?;
+                let torrent = Arc::new(torrent);
+                inner.live_torrents.lock().await.insert(id, Arc::clone(&torrent));
+                let state = inner.jobs.lock().await.get(&id).map(|job| job.status.state);
+                match state {
+                    Some(JobState::Running) => {}
+                    Some(JobState::Cancelled) | None => {
+                        inner.live_torrents.lock().await.remove(&id);
+                        let _ = torrent.remove(false).await;
+                    }
+                    Some(_) => {
+                        let _ = torrent.pause().await;
+                    }
+                }
+                Ok::<_, Failure>(torrent)
+            });
+            starting.await.map_err(Failure::from_transport)??
         }
     };
 
@@ -3271,7 +3430,7 @@ async fn run_torrent(
             }
             idm_torrent::Phase::Failed(reason) => {
                 inner.live_torrents.lock().await.remove(&id);
-                return Err(Failure::from_transport(reason));
+                return Err(Failure::from_torrent(reason));
             }
             // Held paused from before a restart: librqbit put it back the way
             // it left it, and asking for the torrent again does not start it.
@@ -3293,6 +3452,22 @@ async fn run_torrent(
             _ => {}
         }
     }
+}
+
+/// What another row calls this torrent, if one has it going already.
+///
+/// The session holds a torrent once, however it was asked for: as a magnet
+/// and as a file it is the same one. Two rows sharing it would each stop it
+/// for the other.
+async fn already_fetching(inner: &Inner, id: JobId, info_hash: &str) -> Option<String> {
+    let other = inner
+        .live_torrents
+        .lock()
+        .await
+        .iter()
+        .find(|(other, torrent)| **other != id && torrent.info_hash() == info_hash)
+        .map(|(other, _)| *other)?;
+    Some(inner.jobs.lock().await.get(&other)?.status.filename.clone())
 }
 
 /// How often a seeding torrent is looked in on.
@@ -3809,6 +3984,12 @@ async fn run_video(
         (settings.video_quality, settings.sort_into_folders, settings.video_subtitles.clone())
     };
     let ffmpeg = idm_media::sidecar::find(idm_media::sidecar::Tool::Ffmpeg, Some(&tools));
+    let (address, part) = crate::video::part_of(&config.url);
+    if part.is_some() && ffmpeg.is_none() {
+        return Err(Some(Failure::from_tool(
+            "Taking part of a video needs ffmpeg: get it in Settings, Video tools.",
+        )));
+    }
     let mp3 = quality == idm_ipc::protocol::VideoQuality::Mp3;
     // Before the sound is fetched, not after.
     if mp3 && ffmpeg.is_none() {
@@ -3831,7 +4012,7 @@ async fn run_video(
     };
 
     let mut wanted = crate::video::Wanted {
-        url: config.url.clone(),
+        url: address.to_owned(),
         output_dir,
         // Only a name somebody chose. The one the download was queued under
         // is the end of the page's address when nobody did, and holding
@@ -3856,12 +4037,33 @@ async fn run_video(
         ffmpeg,
         deno: crate::video::find_deno(&tools),
         proxy: None,
+        part,
         limit_bps: 0,
     };
     // Alive until the fetch is over, which is as long as this function runs.
     let relay = connect_video(&mut wanted, config).await;
     // Through a proxy of the machine's own the bytes pass this program by.
     let uncounted = relay.is_none().then(|| inner.limiter.clone());
+    // ffmpeg does the fetching then, and is not heard from until it is done.
+    // What comes through here is what there is to show.
+    let _watching = relay.as_ref().filter(|_| part.is_some()).map(|relay| {
+        let (inner, brought) = (Arc::clone(inner), relay.brought());
+        let mut watching = tokio::task::JoinSet::new();
+        watching.spawn(async move {
+            let mut before = 0;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let now = brought.load(Ordering::Relaxed);
+                if let Some(record) = inner.jobs.lock().await.get_mut(&id) {
+                    record.moved_to(now);
+                    record.status.bytes_per_sec = now.saturating_sub(before) as f64;
+                    record.status.connections = 1;
+                }
+                before = now;
+            }
+        });
+        watching
+    });
     let mut counted = 0;
 
     let name_inner = Arc::clone(inner);
@@ -3935,7 +4137,11 @@ async fn connect_video(
     if direct {
         match crate::relay::Relay::start(limiter.clone()).await {
             Ok(relay) => {
-                wanted.proxy = Some(relay.address().to_owned());
+                // yt-dlp hands it on to ffmpeg, which knows only the one kind.
+                wanted.proxy = Some(match wanted.part {
+                    Some(_) => relay.http_address(),
+                    None => relay.address(),
+                });
                 return Some(relay);
             }
             Err(error) => tracing::warn!(%error, "yt-dlp will connect by itself"),
@@ -4061,18 +4267,7 @@ async fn pump_inner(inner: Arc<Inner>) {
             // `start` only spawns; the state changes a moment later, so a
             // burst of enqueues would each see nothing running and start
             // everything at once.
-            let outstanding = jobs
-                .values()
-                .filter(|job| {
-                    // `picking` is excluded because a job waiting on a
-                    // person is not using the connection it was handed, and
-                    // holding a slot open while somebody reads a file list
-                    // would stall everything behind it.
-                    !job.waiting
-                        && !job.picking
-                        && matches!(job.status.state, JobState::Queued | JobState::Running)
-                })
-                .count() as u32;
+            let outstanding = jobs.values().filter(|job| job.holds_a_slot()).count() as u32;
             if outstanding >= limit {
                 return;
             }
@@ -4082,10 +4277,7 @@ async fn pump_inner(inner: Arc<Inner>) {
             // for the same reason.
             let mut busy: HashMap<i64, u32> = HashMap::new();
             for job in jobs.values() {
-                let held = !job.waiting
-                    && !job.picking
-                    && matches!(job.status.state, JobState::Queued | JobState::Running);
-                if let (true, Some(queue)) = (held, job.queue) {
+                if let (true, Some(queue)) = (job.holds_a_slot(), job.queue) {
                     *busy.entry(queue).or_default() += 1;
                 }
             }
@@ -4173,6 +4365,16 @@ async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
             // the schemes were allowed in and this was not updated.
             let outcome = if let Some(source) = idm_torrent::Source::parse(&config.url) {
                 run_torrent(&inner, id, &config, source).await
+            } else if crate::video::part_of(&config.url).1.is_some() {
+                // Nothing else here can take a piece out of the middle of one.
+                set_stage(&inner, id, Stage::Supervised).await;
+                run_video(&inner, id, &config).await.map_err(|refusal| {
+                    refusal.unwrap_or_else(|| {
+                        Failure::from_tool(
+                            "Taking part of a video needs yt-dlp: get it in Settings, Video tools.",
+                        )
+                    })
+                })
             } else if idm_net::stream::looks_like_manifest(&config.url) {
                 run_stream(&inner, id, &config).await
             } else if idm_net::ftp::handles(&config.url) {
@@ -5047,12 +5249,21 @@ impl Engine {
                         url: link.url,
                         text: link.text,
                         from: link.from,
+                        name: None,
                     })
                     .collect(),
                 pages: grab.pages.len(),
                 note: grab.note,
                 videos: false,
+                feed: false,
             },
+            // Not a page. A feed then, if it is written like one.
+            Err(refusal @ crate::grab::GrabError::NotAPage(_)) => {
+                match read_feed(&url, http.proxy).await {
+                    Ok(feed) => Self::list_feed(&url, feed),
+                    Err(_) => Response::Rejected { reason: refusal.to_string() },
+                }
+            }
             Err(error) => Response::Rejected { reason: error.to_string() },
         }
     }
@@ -5086,6 +5297,50 @@ impl Engine {
         .map_err(|error| error.to_string())
     }
 
+    /// What there is in a feed to download, for the same picker again.
+    fn list_feed(url: &str, feed: crate::feed::Feed) -> Response {
+        if feed.items.is_empty() && feed.only_to_read > 0 {
+            return Response::Rejected {
+                reason: "there is nothing to download in that feed, only pages to read".into(),
+            };
+        }
+        let more = feed.items.len().saturating_sub(crate::grab::MOST_LINKS);
+        let note = match (more, feed.only_to_read) {
+            (0, 0) => None,
+            (0, pages) => Some(format!("{pages} more have nothing to download")),
+            _ => Some(format!("only the first {} are shown", crate::grab::MOST_LINKS)),
+        };
+        Response::Grabbed {
+            links: feed
+                .items
+                .into_iter()
+                .take(crate::grab::MOST_LINKS)
+                .map(|item| idm_ipc::GrabbedLinkView {
+                    category: crate::category::category_for(
+                        item.name.as_deref().unwrap_or(
+                            item.url
+                                .split(['?', '#'])
+                                .next()
+                                .unwrap_or_default()
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or_default(),
+                        ),
+                    )
+                    .map(str::to_owned),
+                    url: item.url,
+                    text: item.title,
+                    from: url.to_owned(),
+                    name: item.name,
+                })
+                .collect(),
+            pages: 1,
+            note,
+            videos: false,
+            feed: true,
+        }
+    }
+
     /// The videos of a playlist, for the same picker as a page's links.
     async fn list_videos(url: &str, proxy: &idm_net::client::ProxyMode) -> Response {
         match Self::videos_of(url, proxy, crate::grab::MOST_LINKS).await {
@@ -5099,22 +5354,31 @@ impl Engine {
                         url: video.url,
                         text: video.title,
                         from: url.to_owned(),
+                        name: video.name,
                     })
                     .collect(),
                 pages: 1,
                 videos: true,
+                feed: false,
             },
             Err(reason) => Response::Rejected { reason },
         }
     }
 
-    async fn follow(&self, url: String) -> Response {
+    async fn follow(&self, url: String, words: String) -> Response {
         let request = idm_ipc::DownloadRequest { url: url.clone(), ..Default::default() };
         if let Err(reason) = request.validate_with(true) {
             return Response::Rejected { reason };
         }
-        if !crate::video::is_a_list(&url) {
-            return Response::Rejected { reason: "that is not a playlist or a channel".into() };
+        let feed = !crate::video::is_a_list(&url);
+        if feed {
+            // Read once now, so that one that is not a feed is said to be so
+            // to whoever is standing here, and not in Settings an hour later.
+            let settings = self.inner.settings.lock().await.clone();
+            let proxy = crate::proxy::mode_for(&settings, &url).await;
+            if let Err(reason) = read_feed(&url, proxy).await {
+                return Response::Rejected { reason };
+            }
         }
         let url = crate::follows::list_of(&url);
         {
@@ -5128,7 +5392,9 @@ impl Engine {
                 };
             }
             let id = follows.iter().map(|follow| follow.id).max().unwrap_or(0) + 1;
-            follows.push(crate::follows::Follow::new(id, url));
+            let mut follow = crate::follows::Follow::new(id, url);
+            (follow.feed, follow.words) = (feed, words.trim().to_owned());
+            follows.push(follow);
             crate::follows::save(
                 &self.inner.settings_file.with_file_name("follows.json"),
                 &follows,
@@ -5163,6 +5429,8 @@ impl Engine {
                     looked: (follow.checked > 0).then(|| now.saturating_sub(follow.checked)),
                     error: follow.error.clone(),
                     started: follow.started,
+                    feed: follow.feed,
+                    words: follow.words.clone(),
                 })
                 .collect(),
         }
@@ -5920,7 +6188,7 @@ impl Handler for Engine {
             Request::CancelPostAction => self.cancel_post_action().await,
             Request::ArmedAction => self.armed_action().await,
             Request::DataAllowance => self.data_allowance().await,
-            Request::Follow { url } => self.follow(url).await,
+            Request::Follow { url, words } => self.follow(url, words).await,
             Request::Unfollow { id } => self.unfollow(id).await,
             Request::ListFollows => self.list_follows().await,
             Request::CheckFollows => {
@@ -7806,6 +8074,7 @@ mod tests {
             speed_limit_bytes_per_sec: 1_000_000,
             torrent_port: 6881,
             torrent_forward_port: false,
+            use_every_line: true,
             torrent_utp: false,
             torrent_trackers: vec!["udp://tracker.example.invalid:6969/announce".to_owned()],
             seed_after_download: true,
@@ -8585,7 +8854,7 @@ mod tests {
     #[tokio::test]
     async fn a_list_can_be_followed_once_and_only_by_the_person_here() {
         let (_dir, engine) = engine_with_queues();
-        let follow = |url: &str| Request::Follow { url: url.to_owned() };
+        let follow = |url: &str| Request::Follow { url: url.to_owned(), words: String::new() };
         let list = "https://www.youtube.com/playlist?list=PLx";
         for other in [browser(), remote()] {
             let reply = engine.handle(&other, follow(list)).await;
@@ -8602,6 +8871,40 @@ mod tests {
         assert!(matches!(reply, Response::Rejected { .. }), "{reply:?}");
         let reply = engine.handle(&desktop(), Request::Unfollow { id: follows[0].id }).await;
         assert!(matches!(&reply, Response::Follows { follows } if follows.is_empty()), "{reply:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_feed_is_shown_and_followed_like_a_playlist() {
+        let (_dir, engine) = engine_with_queues();
+        let body = r#"<rss><channel><title>Pod</title>
+            <item><title>One</title><enclosure url="https://a.invalid/default.mp3"/></item>
+            <item><title>Words</title><link>https://a.invalid/words</link></item></channel></rss>"#;
+        let answer = |kind: &str, body: &str| {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nConnection: close\r\n");
+            let whole = format!("{head}Content-Length: {}\r\n\r\n{body}", body.len());
+            &*Box::leak(whole.into_boxed_str())
+        };
+        let feed = format!("{}/feed", always(answer("application/rss+xml", body)).await);
+        let grab = Request::GrabLinks { url: feed.clone(), follow: idm_ipc::GrabDepth::ThisPage };
+        let Response::Grabbed { links, feed: true, note, .. } =
+            engine.handle(&desktop(), grab).await
+        else {
+            panic!("a feed should be read")
+        };
+        assert_eq!(links[0].name.as_deref(), Some("One.mp3"));
+        assert_eq!((links.len(), note.as_deref()), (1, Some("1 more have nothing to download")));
+
+        let follow = |url: &str| Request::Follow { url: url.to_owned(), words: " one ".into() };
+        let Response::Follows { follows } = engine.handle(&desktop(), follow(&feed)).await else {
+            panic!("and followed")
+        };
+        assert!(follows[0].feed && follows[0].words == "one", "{follows:?}");
+        let page = always(answer("text/html", "<html>a page</html>")).await;
+        let reply = engine.handle(&desktop(), follow(&page)).await;
+        assert!(
+            matches!(&reply, Response::Rejected { reason } if reason.contains("not a feed")),
+            "{reply:?}"
+        );
     }
 
     #[tokio::test]
@@ -9264,6 +9567,99 @@ mod tests {
             }
         });
         (base, asked)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_only_the_browser_can_get_is_left_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+        let offer = |base: &str, size: Option<u64>| DownloadRequest {
+            offered: true,
+            filename: Some("report.pdf".into()),
+            mime: Some("application/pdf".into()),
+            size_hint: size,
+            ..request(&format!("{base}/export"))
+        };
+        const PAGE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4\r\nConnection: close\r\n\r\nform";
+        const NOT_SO: &str =
+            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const OTHER: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 4\r\nConnection: close\r\n\r\n%PDF";
+        for (reply, size) in [(PAGE, None), (NOT_SO, None), (OTHER, Some(5 << 20))] {
+            let answer = engine.enqueue(&desktop(), offer(&always(reply).await, size)).await;
+            let Response::Rejected { reason } = answer else { panic!("{reply}: {answer:?}") };
+            assert!(reason.contains("left to the browser"), "{reason}");
+            let Response::Status { jobs } = engine.status(None).await else { panic!() };
+            assert!(jobs.is_empty(), "as if it had never been asked for");
+            assert!(store.jobs_to_restore().unwrap().is_empty());
+        }
+
+        // The same thing, and a server that is only busy, are both taken.
+        let answer = engine.enqueue(&desktop(), offer(&always(OTHER).await, None)).await;
+        let Response::Accepted { id } = answer else { panic!("{answer:?}") };
+        assert_eq!(ended(&engine, id).await.state, JobState::Completed);
+        const BUSY: &str =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let answer = engine.enqueue(&desktop(), offer(&always(BUSY).await, None)).await;
+        assert!(matches!(answer, Response::Accepted { .. }), "{answer:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_torrent_nobody_gives_for_does_not_keep_the_others_waiting() {
+        let (dir, engine) = engine();
+        set_limit(&engine, 1).await;
+        let (id, _) = a_running_torrent(&engine, dir.path()).await;
+        let behind = one_job(&engine, &silent("behind.bin")).await;
+        let waits = async || engine.inner.jobs.lock().await.get(&behind).unwrap().waiting;
+        assert!(waits().await, "it has only just begun");
+
+        let long_ago = std::time::Instant::now().checked_sub(LONELY_TORRENT * 2).unwrap();
+        {
+            let mut jobs = engine.inner.jobs.lock().await;
+            let torrent = jobs.get_mut(&id).unwrap();
+            torrent.last_progress = long_ago;
+            torrent.stage = Stage::Supervised;
+        }
+        pump(Arc::clone(&engine.inner)).await;
+        assert!(!waits().await, "there was room beside it");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_torrent_goes_on_after_its_file_is_gone_and_is_fetched_once() {
+        let (dir, engine) = engine();
+        let (id, _) = a_running_torrent(&engine, dir.path()).await;
+        let session = engine.inner.torrents.lock().await.clone().unwrap();
+        let hash = engine.inner.live_torrents.lock().await[&id].info_hash();
+        let file = dir.path().join("two.torrent");
+        let copy = dir.path().join("copy.torrent");
+        std::fs::copy(&file, &copy).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(session.inspect_held(&hash).await.unwrap().file_count, 2);
+
+        // The same one by another name: said to be here, and left alone.
+        let copied = copy.to_str().unwrap();
+        let mut second = request(copied);
+        second.filename = None;
+        let Response::Accepted { id: other } = engine.enqueue(&desktop(), second).await else {
+            panic!()
+        };
+        let job = ended(&engine, other).await;
+        assert_eq!(job.state, JobState::Failed);
+        assert!(job.error.as_deref().unwrap().contains("already here"), "{:?}", job.error);
+        assert!(engine.inner.live_torrents.lock().await.contains_key(&id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_to_a_torrent_is_asked_for_like_any_other_file() {
+        let (dir, engine) = engine();
+        *engine.inner.torrents.lock().await = Some(parked_session(dir.path()).await);
+        const PAGE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlogin";
+        let link = format!("{}/film.torrent", always(PAGE).await);
+        let Response::Accepted { id } = engine.enqueue(&desktop(), request(&link)).await else {
+            panic!()
+        };
+        let job = ended(&engine, id).await;
+        assert_eq!(job.error.as_deref(), Some("That link did not lead to a torrent"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -14,11 +14,16 @@
 //! to implement for http and https alike. Only what the protocol needs for
 //! that: connecting outwards, by name or by address.
 //!
+//! And as an HTTP proxy at the same address, which is the only kind ffmpeg
+//! knows. yt-dlp has ffmpeg do the fetching when only part of a video is
+//! wanted.
+//!
 //! It listens on this machine only, on a port of the system's choosing, for
 //! as long as one download runs, and asks for a password made up for it.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use idm_net::limiter::{RateLimiter, Reader};
@@ -35,7 +40,9 @@ const CONNECT: Duration = Duration::from_secs(20);
 
 /// Stops when dropped, along with everything going through it.
 pub struct Relay {
-    address: String,
+    /// The password and the port, which is what the two kinds share.
+    at: String,
+    brought: Arc<AtomicU64>,
     _serving: JoinSet<()>,
 }
 
@@ -44,9 +51,9 @@ impl Relay {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let password = format!("{:032x}", rand::random::<u128>());
-        // `h`: names are looked up at this end, as they are for every other
-        // download.
-        let address = format!("socks5h://idm:{password}@127.0.0.1:{port}");
+        let at = format!("idm:{password}@127.0.0.1:{port}");
+        let brought = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&brought);
         let mut serving = JoinSet::new();
         serving.spawn(async move {
             let password: Arc<str> = password.into();
@@ -57,8 +64,9 @@ impl Relay {
                     taken = listener.accept() => {
                         let Ok((client, _)) = taken else { continue };
                         let (password, limiter) = (Arc::clone(&password), limiter.clone());
+                        let brought = Arc::clone(&counter);
                         open.spawn(async move {
-                            if let Err(error) = serve(client, &password, limiter).await {
+                            if let Err(error) = serve(client, &password, limiter, &brought).await {
                                 tracing::debug!(%error, "a relayed connection ended");
                             }
                         });
@@ -67,12 +75,24 @@ impl Relay {
                 }
             }
         });
-        Ok(Self { address, _serving: serving })
+        Ok(Self { at, brought, _serving: serving })
     }
 
     /// Where to send connections, password included.
-    pub fn address(&self) -> &str {
-        &self.address
+    pub fn address(&self) -> String {
+        // `h`: names are looked up at this end, as they are for every other
+        // download.
+        format!("socks5h://{}", self.at)
+    }
+
+    /// The same, for what only knows the other kind.
+    pub fn http_address(&self) -> String {
+        format!("http://{}", self.at)
+    }
+
+    /// How much has come through so far, kept up to date.
+    pub fn brought(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.brought)
     }
 }
 
@@ -84,9 +104,117 @@ async fn serve(
     mut client: TcpStream,
     password: &str,
     limiter: Option<Arc<RateLimiter>>,
+    brought: &AtomicU64,
 ) -> std::io::Result<()> {
+    let mut first = [0];
+    client.peek(&mut first).await?;
+    let site = if first == [5] {
+        by_socks(&mut client, password).await?
+    } else {
+        by_http(&mut client, password).await?
+    };
+    let _ = site.set_nodelay(true);
+    let _ = client.set_nodelay(true);
+    carry(client, site, limiter, brought).await
+}
+
+/// Reaches a site for whoever is asking, or says why it cannot be.
+async fn reach(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    tokio::time::timeout(CONNECT, TcpStream::connect((host, port)))
+        .await
+        .unwrap_or_else(|_| Err(refuse("the site did not answer")))
+}
+
+/// Both ways of asking an HTTP proxy: `CONNECT`, for a line that is then left
+/// alone, and an ordinary request with the whole address in it.
+async fn by_http(client: &mut TcpStream, password: &str) -> std::io::Result<TcpStream> {
+    /// More than any browser sends.
+    const MOST: usize = 64 * 1024;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        // One at a time, so nothing of what follows is taken with it. It is
+        // read once, and comes from this machine.
+        head.extend(read::<1>(client).await?);
+        if head.len() > MOST {
+            return Err(refuse("a request without an end"));
+        }
+    }
+    let head = String::from_utf8(head).map_err(|_| refuse("a request that is not text"))?;
+    let mut lines = head.split("\r\n").filter(|line| !line.is_empty());
+    let asked = lines.next().unwrap_or_default();
+    let (ours, theirs): (Vec<&str>, Vec<&str>) =
+        lines.partition(|line| line.to_ascii_lowercase().starts_with("proxy-"));
+
+    let signed_in = ours.iter().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("proxy-authorization")
+                && value.trim()
+                    == format!(
+                        "Basic {}",
+                        idm_net::auth::base64(format!("idm:{password}").as_bytes())
+                    )
+        })
+    });
+    if !signed_in {
+        // ffmpeg does not offer a password until it is asked for one.
+        client
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                  Proxy-Authenticate: Basic realm=\"DivinePulse\"\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        return Err(refuse("it did not sign in"));
+    }
+
+    let mut words = asked.split(' ');
+    let (Some(method), Some(target), Some(version)) = (words.next(), words.next(), words.next())
+    else {
+        return Err(refuse("a request that is not one"));
+    };
+    let tunnel = method == "CONNECT";
+    let url = if tunnel { format!("https://{target}") } else { target.to_owned() };
+    let url = idm_net::Url::parse(&url).map_err(|_| refuse("not an address"))?;
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Err(refuse("not an address"));
+    };
+    let mut site = match reach(host.trim_matches(['[', ']']), port).await {
+        Ok(site) => site,
+        Err(error) => {
+            client
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            return Err(error);
+        }
+    };
+    if tunnel {
+        client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
+        return Ok(site);
+    }
+    // One request a connection. The next might be for another site, and
+    // nothing after this one is looked at.
+    let path = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_owned(),
+    };
+    let mut request = format!("{method} {path} {version}\r\n");
+    for line in theirs {
+        let name = line.split(':').next().unwrap_or_default();
+        if !name.eq_ignore_ascii_case("connection") {
+            request.push_str(line);
+            request.push_str("\r\n");
+        }
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    site.write_all(request.as_bytes()).await?;
+    Ok(site)
+}
+
+async fn by_socks(client: &mut TcpStream, password: &str) -> std::io::Result<TcpStream> {
     // Which ways of signing in it knows. Only the one with a password will do.
-    let [version, ways] = read(&mut client).await?;
+    let [version, ways] = read(client).await?;
     let mut offered = vec![0; usize::from(ways)];
     client.read_exact(&mut offered).await?;
     if version != 5 || !offered.contains(&2) {
@@ -95,9 +223,9 @@ async fn serve(
     }
     client.write_all(&[5, 2]).await?;
 
-    let [_, length] = read(&mut client).await?;
+    let [_, length] = read(client).await?;
     client.read_exact(&mut vec![0; usize::from(length)]).await?;
-    let [length] = read(&mut client).await?;
+    let [length] = read(client).await?;
     let mut given = vec![0; usize::from(length)];
     client.read_exact(&mut given).await?;
     if given != password.as_bytes() {
@@ -106,19 +234,19 @@ async fn serve(
     }
     client.write_all(&[1, 0]).await?;
 
-    let [_, command, _, kind] = read(&mut client).await?;
+    let [_, command, _, kind] = read(client).await?;
     let host = match kind {
-        1 => Ipv4Addr::from(read::<4>(&mut client).await?).to_string(),
-        4 => Ipv6Addr::from(read::<16>(&mut client).await?).to_string(),
+        1 => Ipv4Addr::from(read::<4>(client).await?).to_string(),
+        4 => Ipv6Addr::from(read::<16>(client).await?).to_string(),
         3 => {
-            let [length] = read(&mut client).await?;
+            let [length] = read(client).await?;
             let mut name = vec![0; usize::from(length)];
             client.read_exact(&mut name).await?;
             String::from_utf8(name).map_err(|_| refuse("a name that is not text"))?
         }
         _ => return Err(refuse("an address of no known kind")),
     };
-    let port = u16::from_be_bytes(read(&mut client).await?);
+    let port = u16::from_be_bytes(read(client).await?);
     // Every reply has an address in it, and nobody reads this one.
     let reply = |code: u8| [5, code, 0, 1, 0, 0, 0, 0, 0, 0];
     if command != 1 {
@@ -126,22 +254,25 @@ async fn serve(
         return Err(refuse("asked for something other than a connection"));
     }
 
-    let reached = tokio::time::timeout(CONNECT, TcpStream::connect((host.as_str(), port))).await;
-    let mut site = match reached {
-        Ok(Ok(site)) => site,
-        Ok(Err(error)) => {
+    match reach(&host, port).await {
+        Ok(site) => {
+            client.write_all(&reply(0)).await?;
+            Ok(site)
+        }
+        Err(error) => {
             client.write_all(&reply(if is_refusal(&error) { 5 } else { 4 })).await?;
-            return Err(error);
+            Err(error)
         }
-        Err(_) => {
-            client.write_all(&reply(4)).await?;
-            return Err(refuse("the site did not answer"));
-        }
-    };
-    let _ = site.set_nodelay(true);
-    let _ = client.set_nodelay(true);
-    client.write_all(&reply(0)).await?;
+    }
+}
 
+/// Both directions, until each has said it is done.
+async fn carry(
+    mut client: TcpStream,
+    mut site: TcpStream,
+    limiter: Option<Arc<RateLimiter>>,
+    brought: &AtomicU64,
+) -> std::io::Result<()> {
     let (mut from_site, mut to_site) = site.split();
     let (mut from_client, mut to_client) = client.split();
     let asking = async {
@@ -157,6 +288,7 @@ async fn serve(
                 return to_client.shutdown().await;
             }
             to_client.write_all(&buffer[..read]).await?;
+            brought.fetch_add(read as u64, Ordering::Relaxed);
             // Between reads, for the reason every other reader does it there:
             // it is the site that is slowed, not what it has already sent.
             allowance.took(read).await;
@@ -213,7 +345,7 @@ mod tests {
         let relay = Relay::start(Some(Arc::clone(&limiter))).await.unwrap();
 
         let started = Instant::now();
-        assert_eq!(through(relay.address(), &url).await.unwrap(), 600_000);
+        assert_eq!(through(&relay.address(), &url).await.unwrap(), 600_000);
         let took = started.elapsed().as_secs_f64();
         assert!((1.0..4.0).contains(&took), "600 KB at 400 KB/s took {took:.2}s");
         assert!(limiter.passed() >= 600_000);
@@ -224,7 +356,7 @@ mod tests {
         let url = site(80_000_000).await;
         let limiter = Arc::new(RateLimiter::new(0));
         let relay = Relay::start(Some(Arc::clone(&limiter))).await.unwrap();
-        let address = relay.address().to_owned();
+        let address = relay.address();
         let going = tokio::spawn(async move { through(&address, &url).await });
         while limiter.passed() == 0 {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -244,12 +376,46 @@ mod tests {
     async fn nobody_else_on_this_machine_can_use_it() {
         let url = site(10).await;
         let relay = Relay::start(None).await.unwrap();
-        let port = relay.address().rsplit(':').next().unwrap();
+        let address = relay.address();
+        let port = address.rsplit(':').next().unwrap();
         for address in
             [format!("socks5h://127.0.0.1:{port}"), format!("socks5h://idm:guess@127.0.0.1:{port}")]
         {
             assert!(through(&address, &url).await.is_err(), "{address}");
         }
-        assert_eq!(through(relay.address(), &url).await.unwrap(), 10);
+        assert_eq!(through(&relay.address(), &url).await.unwrap(), 10);
+        // The other kind answers in words, with nothing of the site's.
+        for address in
+            [format!("http://127.0.0.1:{port}"), format!("http://idm:guess@127.0.0.1:{port}")]
+        {
+            assert_eq!(through(&address, &url).await.unwrap(), 0, "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn it_is_an_http_proxy_as_well_and_counts_what_it_brings() {
+        let url = site(300_000).await;
+        let limiter = Arc::new(RateLimiter::new(0));
+        let relay = Relay::start(Some(Arc::clone(&limiter))).await.unwrap();
+        assert_eq!(through(&relay.http_address(), &url).await.unwrap(), 300_000);
+        assert!(relay.brought().load(Ordering::Relaxed) >= 300_000);
+        assert!(limiter.passed() >= 300_000, "held to the limits like anything else");
+
+        // And the way an https address is reached: a line that is left alone.
+        let mut line = TcpStream::connect(relay.at.rsplit('@').next().unwrap()).await.unwrap();
+        let password = relay.at.split('@').next().unwrap();
+        let to = url.trim_start_matches("http://").trim_end_matches('/');
+        let ask = format!(
+            "CONNECT {to} HTTP/1.1\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            idm_net::auth::base64(password.as_bytes())
+        );
+        line.write_all(ask.as_bytes()).await.unwrap();
+        let mut answer = [0; 12];
+        line.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 200");
+        line.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        let mut rest = Vec::new();
+        line.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.len() > 300_000, "{}", rest.len());
     }
 }

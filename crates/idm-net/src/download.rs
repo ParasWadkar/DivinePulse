@@ -22,7 +22,7 @@
 //! costs almost nothing and makes every drained range durable even if other
 //! fetchers wrote concurrently.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -161,10 +161,19 @@ pub struct DownloadConfig {
     /// See [`crate::topology`] for why the measuring is so cautious.
     pub learn_topology: bool,
 
+    /// Addresses of this machine on its other lines to the internet, for a
+    /// download to be fetched over all of them at once. The usual line is not
+    /// among them: it is always used.
+    pub lines: Vec<std::net::IpAddr>,
+
     /// Refuse a web page, instead of saving it, when the server would let
     /// it be fetched like any file. Set by a caller with something better to
     /// do with a page than keep a copy of it.
     pub refuse_pages: bool,
+
+    /// What somebody else got from this address, if the answer is to be the
+    /// same thing or nothing.
+    pub expected: Option<Expected>,
 
     /// Whether to fetch over HTTP/3, and who decides.
     pub http3: Http3,
@@ -227,7 +236,9 @@ impl DownloadConfig {
             profiles: None,
             notes: None,
             learn_topology: false,
+            lines: Vec::new(),
             refuse_pages: false,
+            expected: None,
             http3: Http3::default(),
             place: Arc::default(),
         }
@@ -287,6 +298,8 @@ pub struct DownloadReport {
     /// configured and then refused is the interesting case, and the only way
     /// to see it from the outside is that this did not go up.
     pub mirrors_used: usize,
+    /// How many other lines to the internet brought part of it.
+    pub lines_used: usize,
     pub stats: DownloadStats,
     pub resumed_bytes: u64,
 }
@@ -320,6 +333,8 @@ pub enum DownloadError {
     UnknownLength,
     #[error("that address is a web page, not a file")]
     WebPage,
+    #[error("the server sent something other than what the browser was getting")]
+    AnotherFile,
     #[error("{}", .0.explain())]
     Unusable(ProbeOutcome),
     /// The server is there, and not now.
@@ -381,6 +396,7 @@ impl DownloadError {
             | Self::NoRangeSupport
             | Self::UnknownLength
             | Self::WebPage
+            | Self::AnotherFile
             | Self::Unusable(_)
             // Each attempt fetches the whole file again, so "keep trying" is
             // a way to spend somebody's data allowance on the same gigabyte.
@@ -409,7 +425,7 @@ impl DownloadError {
             Self::Unusable(_) | Self::Busy { .. } | Self::Stalled { .. } => ErrorKind::Server,
 
             // The bytes are not the bytes that were asked for.
-            Self::RepresentationChanged => ErrorKind::Integrity,
+            Self::RepresentationChanged | Self::AnotherFile => ErrorKind::Integrity,
 
             // Somewhere to put it.
             Self::Io(_) | Self::Prealloc(_) | Self::Journal(_) => ErrorKind::Storage,
@@ -680,11 +696,50 @@ async fn race(
     }
 }
 
+/// What a browser was getting from an address, told by its headers.
+///
+/// It may have sent a form, or be signed in, and the address alone is then a
+/// question the server answers differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expected {
+    pub size: Option<u64>,
+    /// It was a web page that was being saved.
+    pub page: bool,
+}
+
+impl Expected {
+    /// Whether an answer can be the same thing. A size nobody gave, on
+    /// either side, is nothing to go by.
+    fn allows(self, page: bool, size: Option<u64>) -> bool {
+        let same_size = self.size.zip(size).is_none_or(|(theirs, ours)| theirs == ours);
+        same_size && (self.page || !page)
+    }
+}
+
 pub async fn probe(config: &DownloadConfig) -> Result<Target, DownloadError> {
     match ask(config, PROBE_BYTES).await? {
         Answer::Ranged(opening) => Ok(opening.target),
         Answer::Refused { error, .. } => Err(error),
     }
+}
+
+/// The whole of something small, or nothing if it goes past `most` bytes.
+///
+/// With everything a download from the same address would be sent with.
+pub async fn small_file(config: &DownloadConfig, most: usize) -> Result<Vec<u8>, DownloadError> {
+    let mut whole = ask_for_all_of_it(config).await?;
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(WHOLE_SILENCE, whole.response.chunk())
+        .await
+        .map_err(|_| DownloadError::Stalled { attempts: 1 })?
+        .map_err(DownloadError::Request)?
+    {
+        body.extend_from_slice(&chunk);
+        if body.len() > most {
+            return Err(DownloadError::AnotherFile);
+        }
+    }
+    Ok(body)
 }
 
 /// What the server calls the file, whether or not it can send it in parts.
@@ -984,9 +1039,13 @@ async fn download_whole<F: FnMut(Progress)>(
     }) {
         return Err(refusal);
     }
+    let page = is_a_page(&whole.response);
+    if config.expected.is_some_and(|it| !it.allows(page, whole.facts.content_length)) {
+        return Err(DownloadError::AnotherFile);
+    }
     // A page about a file, a page asking for a sign-in, a page with a video
     // on it. Saving the markup under the file's name would look like success.
-    if is_a_page(&whole.response) {
+    if page {
         return Err(DownloadError::WebPage);
     }
 
@@ -1071,6 +1130,7 @@ async fn download_whole<F: FnMut(Progress)>(
         write_mode: mode,
         lanes: 1,
         mirrors_used: 0,
+        lines_used: 0,
         stats: DownloadStats {
             requests: u64::from(attempts),
             retries: u64::from(attempts - 1),
@@ -1330,7 +1390,11 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     let (target, mut opening) = match answer {
         Answer::Ranged(opening) => {
             let Opening { target, response, holds } = *opening;
-            if config.refuse_pages && !begun && is_a_page(&response) {
+            let page = is_a_page(&response);
+            if !begun && config.expected.is_some_and(|it| !it.allows(page, Some(target.total))) {
+                return Err(DownloadError::AnotherFile);
+            }
+            if config.refuse_pages && !begun && page {
                 return Err(DownloadError::WebPage);
             }
             (target, (!begun).then_some((response, holds)))
@@ -1529,6 +1593,33 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     }
     let mut sources = Sources::new(built);
 
+    // The other lines join when they have been tried, and are not waited for:
+    // one that leads nowhere would otherwise hold up the one that works.
+    let mut lines: HashMap<usize, Line> = HashMap::new();
+    let (found, mut more_lines) = tokio::sync::mpsc::unbounded_channel();
+    let mut trying = tokio::task::JoinSet::new();
+    if !forced_single && !http.proxy.is_manual() && target.total >= WORTH_ANOTHER_LINE {
+        for from in config.lines.iter().copied() {
+            let (config, target, http) = (config.clone(), target.clone(), http.clone());
+            let (host, found) = (host.clone(), found.clone());
+            trying.spawn(async move {
+                let http = HttpConfig { from: Some(from), ..http };
+                let answer = crate::mirror::down_another_line(&config, &target, from).await;
+                match answer {
+                    Ok(there) => {
+                        if let Ok(lanes) =
+                            lanes_for(&http, host.as_deref(), port, lane_count, pin_edges).await
+                        {
+                            let _ = found.send((from, Source::new(&there, lanes)));
+                        }
+                    }
+                    Err(why) => tracing::info!(%from, "not using this line: {why}"),
+                }
+            });
+        }
+    }
+    drop(found);
+
     phase("lanes built");
     let (writer, acks) = Writer::spawn(&part_path, WriterConfig::new(1, target.total))?;
     // Nothing below uses a path again until the last step.
@@ -1591,6 +1682,10 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     let mut idle_rounds = 0u32;
 
     while !ledger.is_complete() {
+        while let Ok((from, source)) = more_lines.try_recv() {
+            tracing::info!(%from, "downloading over this line as well");
+            lines.insert(sources.add(source), Line::default());
+        }
         // A server that has stopped talking says nothing about it: no error,
         // no close, only quiet. Whatever its connection had left goes back to
         // be asked for again. There was no limit at all here, so one such
@@ -1606,6 +1701,13 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
             }
             for (_, id) in silent.lanes.iter().filter(|lane| shared && lane.0 == which) {
                 source.lanes.renew(*id);
+            }
+        }
+        for (which, _) in &silent.lanes {
+            if let Some(line) = lines.get_mut(which)
+                && line.failed()
+            {
+                sources.leave_out(*which);
             }
         }
         let answered = crew.answered();
@@ -1770,7 +1872,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                     outcome = fetching => Some(outcome),
                     () = cut.notified() => None,
                 };
-                (claim, outcome)
+                (which, claim, outcome)
             });
         }
 
@@ -1797,7 +1899,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
 
         tokio::select! {
             Some(joined) = tasks.join_next() => {
-                let (claim, outcome) = joined.expect("fetch task panicked");
+                let (which, claim, outcome) = joined.expect("fetch task panicked");
                 // Whatever this claim did not deliver goes back, unless
                 // another connection answers for it by now. Bytes that did
                 // arrive before a connection dropped are kept.
@@ -1818,6 +1920,25 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                         if finished_rates.len() > 16 {
                             finished_rates.pop_front();
                         }
+                    }
+                }
+                // What goes wrong down another line is no verdict on the
+                // file, nor on how many connections the server will take. That
+                // line is left out of it, and the usual one carries on.
+                if let Some(line) = lines.get_mut(&which) {
+                    line.brought += reached.saturating_sub(claim.start());
+                    let give_up = match &outcome {
+                        Some(Ok(FetchOutcome::Refused { .. })) => true,
+                        Some(Err(_)) => line.failed(),
+                        _ => false,
+                    };
+                    if give_up {
+                        tracing::info!("a line to the internet has stopped being of use");
+                        sources.leave_out(which);
+                    }
+                    if !matches!(outcome, Some(Ok(FetchOutcome::Fetched(_)))) {
+                        stats.retries += 1;
+                        continue;
                     }
                 }
                 match outcome {
@@ -2161,10 +2282,32 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
         settle_reason: controller.settled(),
         write_mode,
         lanes: sources.total_lanes(),
-        mirrors_used: sources.len().saturating_sub(1),
+        mirrors_used: mirrors.len(),
+        lines_used: lines.values().filter(|line| line.brought > 0).count(),
         stats,
         resumed_bytes,
     })
+}
+
+/// Smaller than this and it is here before a second line has said hello.
+const WORTH_ANOTHER_LINE: u64 = 32 << 20;
+
+/// How another line to the internet is getting on.
+#[derive(Debug, Default)]
+struct Line {
+    brought: u64,
+    failures: u32,
+}
+
+impl Line {
+    /// Notes that something went wrong with it, and says whether to stop.
+    ///
+    /// Any connection can drop. A phone carried out of the room drops all of
+    /// them, and goes on doing it.
+    fn failed(&mut self) -> bool {
+        self.failures += 1;
+        self.failures >= 3
+    }
 }
 
 /// Host and port of an address, for pinning lanes across its edges.

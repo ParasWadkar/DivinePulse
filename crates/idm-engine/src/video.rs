@@ -169,6 +169,8 @@ pub struct Wanted {
     pub deno: Option<PathBuf>,
     /// Where to send every connection, or `None` for straight out.
     pub proxy: Option<String>,
+    /// Which part of it, when not all of it is wanted.
+    pub part: Option<Part>,
     /// Bytes a second it is to hold itself to; zero for no limit. Only for
     /// when its connections go somewhere they cannot be limited from here.
     pub limit_bps: u64,
@@ -188,7 +190,60 @@ impl Wanted {
             ffmpeg: None,
             deno: None,
             proxy: None,
+            part: None,
             limit_bps: 0,
+        }
+    }
+}
+
+/// From where to where in a video, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    pub from: u32,
+    /// The end of the video, when nobody said.
+    pub to: Option<u32>,
+}
+
+/// What stands before the times in an address.
+///
+/// Kept there because the address is what is written down, carried on from
+/// after a restart and asked for again: whatever happens to a download, the
+/// part goes with it. A site never sees it, since what comes after a `#` is
+/// not sent. A name of its own, for `#t=90` is how a link says where to begin
+/// watching, and whoever pastes one wants the whole video.
+const PART: &str = "divinepulse-part=";
+
+/// Splits an address from the part of the video it asks for.
+pub fn part_of(url: &str) -> (&str, Option<Part>) {
+    let Some((address, times)) = url.rsplit_once(&format!("#{PART}")) else { return (url, None) };
+    let (from, to) = times.split_once(',').unwrap_or((times, ""));
+    let part = from.parse().ok().and_then(|from| match to {
+        "" => Some(Part { from, to: None }),
+        to => to.parse().ok().filter(|to| *to > from).map(|to| Part { from, to: Some(to) }),
+    });
+    (address, part)
+}
+
+impl Part {
+    /// As yt-dlp wants it.
+    fn section(self) -> String {
+        let to = self.to.map_or_else(|| "inf".to_owned(), |to| to.to_string());
+        format!("*{}-{to}", self.from)
+    }
+
+    /// For the name of the file. Without it the part would be taken for the
+    /// whole video wherever that is here already, and not fetched.
+    fn label(self) -> String {
+        let clock = |at: u32| {
+            let (hours, minutes, seconds) = (at / 3600, at / 60 % 60, at % 60);
+            match hours {
+                0 => format!("{minutes}.{seconds:02}"),
+                _ => format!("{hours}.{minutes:02}.{seconds:02}"),
+            }
+        };
+        match self.to {
+            Some(to) => format!("{} to {}", clock(self.from), clock(to)),
+            None => format!("from {}", clock(self.from)),
         }
     }
 }
@@ -207,7 +262,10 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
         // A percent sign in a title is a percent sign, and to yt-dlp the
         // start of a field.
         Some(name) => format!("{}.%(ext)s", strip_extension(name).replace('%', "%%")),
-        None => "%(title)s.%(ext)s".to_owned(),
+        None => match wanted.part {
+            Some(part) => format!("%(title)s ({}).%(ext)s", part.label()),
+            None => "%(title)s.%(ext)s".to_owned(),
+        },
     };
 
     let mut args = vec![
@@ -330,6 +388,11 @@ pub fn arguments(wanted: &Wanted) -> Vec<String> {
         args.push(format!("deno:{}", deno.display()));
     }
 
+    if let Some(part) = wanted.part {
+        args.push("--download-sections".to_owned());
+        args.push(part.section());
+    }
+
     if let Some(proxy) = &wanted.proxy {
         args.push("--proxy".to_owned());
         args.push(proxy.clone());
@@ -377,12 +440,17 @@ pub fn is_a_language(text: &str) -> bool {
 }
 
 /// One video of a list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listed {
     pub url: String,
     pub title: String,
     /// What the list is called; empty when the site does not say.
     pub list: String,
+    /// What to save it as, where that is not left to whatever it turns out
+    /// to be.
+    pub name: Option<String>,
+    /// What tells it from the others, where its address may change.
+    pub id: Option<String>,
 }
 
 /// How long a site has to say what is in a list.
@@ -432,6 +500,10 @@ fn read_item(line: &str) -> Option<Listed> {
         url: url.to_owned(),
         title: if title == UNKNOWN { String::new() } else { title.to_owned() },
         list: list.to_owned(),
+        // Until yt-dlp has read its page and says better.
+        name: (title != UNKNOWN && !title.is_empty())
+            .then(|| format!("{}.mp4", title.replace(['/', '\\'], "-"))),
+        id: None,
     })
 }
 
@@ -633,6 +705,17 @@ pub async fn fetch_with(
     // The size from disk, not from the progress line: with a merge the
     // finished file is not the sum of what was reported.
     let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(seen.downloaded);
+    // The wrapping of a video with nothing in it, which is what ffmpeg makes
+    // of a part past the end and of a site that will not start in the middle.
+    // Neither it nor yt-dlp calls that a failure.
+    if wanted.part.is_some() && bytes < 2048 {
+        let _ = std::fs::remove_file(&path);
+        return Err(VideoError::Failed(
+            "Nothing came of that part. The video may be shorter than that, or the site only \
+             sends it from the beginning."
+                .to_owned(),
+        ));
+    }
     Ok(Fetched { path, bytes })
 }
 
@@ -696,6 +779,37 @@ pub fn find_deno(sidecar_dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_is_carried_in_the_address() {
+        let video = "https://example.com/watch?v=1";
+        let part = |times: &str| part_of(&format!("{video}#{PART}{times}")).1;
+        assert_eq!(part_of(&format!("{video}#{PART}62,95")).0, video);
+        assert_eq!(part("62,95"), Some(Part { from: 62, to: Some(95) }));
+        assert_eq!(part("62"), Some(Part { from: 62, to: None }));
+        for nonsense in ["", "a,b", "95,62", "5,5", "-1,5", "1,2,3"] {
+            assert_eq!(part(nonsense), None, "{nonsense}");
+        }
+        // Where to begin watching, which is not a wish for less of it.
+        for link in ["https://youtu.be/abc#t=62", "https://youtu.be/abc?t=62", video] {
+            assert_eq!(part_of(link), (link, None));
+        }
+    }
+
+    #[test]
+    fn a_part_is_asked_for_and_does_not_take_the_name_of_the_whole() {
+        let mut wanted = Wanted::new("https://example.com/watch", "D:\\Videos");
+        assert!(!arguments(&wanted).contains(&"--download-sections".to_owned()));
+        wanted.part = Some(Part { from: 62, to: Some(3700) });
+        let args = arguments(&wanted);
+        let after =
+            |flag: &str| args.iter().position(|a| a == flag).map(|at| args[at + 1].as_str());
+        assert_eq!(after("--download-sections"), Some("*62-3700"));
+        assert_eq!(after("-o"), Some("%(title)s (1.02 to 1.01.40).%(ext)s"));
+        wanted.part = Some(Part { from: 5, to: None });
+        assert!(arguments(&wanted).contains(&"*5-inf".to_owned()));
+        assert!(arguments(&wanted).contains(&"%(title)s (from 0.05).%(ext)s".to_owned()));
+    }
 
     fn plain() -> Wanted {
         Wanted::new("https://x.invalid/v", "D:/out")

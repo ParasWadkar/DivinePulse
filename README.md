@@ -175,6 +175,13 @@ an extension you have not approved.
   that same window, and from then on whatever is added to it downloads by itself
   while DivinePulse is running. It looks every six hours. Settings → **Video
   tools** lists what you follow, and stops it.
+- **RSS and Atom feeds.** Paste a feed's address and press **Get links** to see
+  what there is in it to download: a podcast's episodes, a site's torrents, a
+  channel's videos. **Follow this feed** downloads what is new in it by itself,
+  looking every hour, and can be told which words a title has to have. Entries
+  that are only pages to read are left alone.
+- **Only a part of a video.** Under **Only a part of a video**, below the address
+  box, say from when to when. Needs `yt-dlp` and `ffmpeg`.
 - **Only the sound, or with subtitles.** Settings → **Video tools** can save
   videos as sound only, as an MP3 (which needs `ffmpeg`), or with subtitles in
   the language you choose beside them.

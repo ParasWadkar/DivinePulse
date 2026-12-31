@@ -106,7 +106,8 @@ impl Source {
 /// A scheme match that does not care about case, since `MAGNET:` is legal and
 /// does turn up in links copied out of mail.
 fn starts_with_scheme(address: &str, scheme: &str) -> bool {
-    address.len() >= scheme.len() && address[..scheme.len()].eq_ignore_ascii_case(scheme)
+    // Not by slicing: seven bytes into `D:\\映画.torrent` is the middle of a letter.
+    address.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))
 }
 
 fn has_torrent_extension(address: &str) -> bool {
@@ -150,6 +151,8 @@ fn info_hash(address: &str) -> Option<String> {
         if !key.eq_ignore_ascii_case("xt") {
             continue;
         }
+        // `urn%3Abtih%3A` is as good, and what a careful page writes.
+        let value = percent_decode(value);
         let Some(hash) =
             value.strip_prefix("urn:btih:").or_else(|| value.strip_prefix("urn:btmh:"))
         else {
@@ -233,6 +236,21 @@ fn percent_decode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_in_any_alphabet_is_read_without_falling_over() {
+        for path in ["D:\\映画\\film.torrent", "é.torrent", "日本語のファイル.torrent"] {
+            assert_eq!(Source::parse(path), Some(Source::File(path.into())), "{path}");
+        }
+        assert_eq!(Source::parse("映画映画映画"), None);
+    }
+
+    #[test]
+    fn a_magnet_with_its_colons_escaped_is_still_one() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let magnet = Source::parse(&format!("magnet:?xt=urn%3Abtih%3A{hash}&dn=Film")).unwrap();
+        assert_eq!(magnet.declared_hash().as_deref(), Some(hash));
+    }
 
     const HASH: &str = "c9e15763f722f23e98a29decdfae341b98d53056";
 

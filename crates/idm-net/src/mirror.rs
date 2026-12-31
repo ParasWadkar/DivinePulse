@@ -202,6 +202,36 @@ pub async fn vet(
     Ok(target)
 }
 
+/// The same address, asked down another line, if what it has there is the same.
+///
+/// It usually is, and then there is nothing to compare byte by byte. What can
+/// differ is whether it is given at all, for some links are only good for the
+/// address they were made for, and which copy a network of servers answers
+/// with from another part of the country.
+pub async fn down_another_line(
+    config: &DownloadConfig,
+    target: &Target,
+    from: std::net::IpAddr,
+) -> Result<Target, Refusal> {
+    let mut asking = config.clone();
+    asking.url = target.pinned_url.clone();
+    asking.http.from = Some(from);
+    asking.http3 = if target.http_version.starts_with("HTTP/3") {
+        crate::download::Http3::Insist
+    } else {
+        crate::download::Http3::Never
+    };
+    let found = probe(&asking).await.map_err(|error| Refusal::Unusable(error.to_string()))?;
+    if found.total != target.total {
+        return Err(Refusal::DifferentLength { primary: target.total, mirror: found.total });
+    }
+    let when = |target: &Target| target.facts.last_modified.clone();
+    if found.etag != target.etag || when(&found) != when(target) {
+        return Err(Refusal::Unusable("it has another version of the file".into()));
+    }
+    Ok(found)
+}
+
 /// Where two windows first disagree, if they do.
 ///
 /// The offset is reported rather than just the fact, because it is the
@@ -249,12 +279,28 @@ impl Source {
 #[derive(Debug)]
 pub struct Sources {
     sources: Vec<Source>,
+    /// The ones nothing more is asked of. Kept, so that the places of the
+    /// others stay what they were.
+    out: Vec<usize>,
     cursor: AtomicUsize,
 }
 
 impl Sources {
     pub fn new(sources: Vec<Source>) -> Self {
-        Self { sources, cursor: AtomicUsize::new(0) }
+        Self { sources, out: Vec::new(), cursor: AtomicUsize::new(0) }
+    }
+
+    /// Takes on one more, and says which it is.
+    pub fn add(&mut self, source: Source) -> usize {
+        self.sources.push(source);
+        self.sources.len() - 1
+    }
+
+    /// Asks nothing more of this one, unless it is the only one left.
+    pub fn leave_out(&mut self, which: usize) {
+        if !self.out.contains(&which) && self.out.len() + 1 < self.sources.len() {
+            self.out.push(which);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -279,8 +325,12 @@ impl Sources {
     /// direction as the first, with no way afterwards to tell which of them
     /// caused a given shift. One mechanism, in one place.
     pub fn next(&self) -> (usize, &Source) {
-        let index = self.cursor.fetch_add(1, Ordering::Relaxed) % self.sources.len();
-        (index, &self.sources[index])
+        loop {
+            let index = self.cursor.fetch_add(1, Ordering::Relaxed) % self.sources.len();
+            if !self.out.contains(&index) {
+                return (index, &self.sources[index]);
+            }
+        }
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Source> {

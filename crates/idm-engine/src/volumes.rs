@@ -136,7 +136,8 @@ impl Set {
     /// Two of them can finish in the same moment, and each then finds the
     /// whole set there.
     pub fn is_mine(&self) -> bool {
-        static TAKEN: Mutex<Vec<Vec<(PathBuf, Option<SystemTime>)>>> = Mutex::new(Vec::new());
+        type Dated = (PathBuf, Option<SystemTime>);
+        static TAKEN: Mutex<Vec<Vec<Dated>>> = Mutex::new(Vec::new());
         let these: Vec<_> = self
             .files
             .iter()

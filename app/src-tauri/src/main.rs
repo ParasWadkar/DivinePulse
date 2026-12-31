@@ -53,6 +53,12 @@ const TICK: Duration = Duration::from_millis(500);
 /// One command rather than several because the parts are drawn together: a
 /// job list from one instant and a settings block from another can disagree,
 /// and the flicker that causes is avoidable by not splitting them.
+/// The lines to the internet there are at the moment, by Windows' names.
+#[tauri::command]
+async fn internet_lines() -> idm_engine::lines::Lines {
+    idm_engine::lines::now()
+}
+
 #[tauri::command]
 async fn snapshot(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     state.snapshot().await
@@ -147,11 +153,12 @@ async fn grab_links(
         _ => idm_ipc::GrabDepth::ThisPage,
     };
     match state.request(Request::GrabLinks { url, follow }).await {
-        Response::Grabbed { links, pages, note, videos } => Ok(serde_json::json!({
+        Response::Grabbed { links, pages, note, videos, feed } => Ok(serde_json::json!({
             "links": links,
             "pages": pages,
             "note": note,
             "videos": videos,
+            "feed": feed,
         })),
         Response::Rejected { reason } => Err(reason),
         Response::Error { message } => Err(message),
@@ -471,8 +478,10 @@ async fn follows(state: State<'_, AppState>) -> Result<Vec<idm_ipc::FollowView>,
 async fn follow_list(
     state: State<'_, AppState>,
     url: String,
+    words: Option<String>,
 ) -> Result<Vec<idm_ipc::FollowView>, String> {
-    follows_reply(state.request(Request::Follow { url }).await)
+    let words = words.unwrap_or_default();
+    follows_reply(state.request(Request::Follow { url, words }).await)
 }
 
 #[tauri::command]
@@ -1183,6 +1192,7 @@ fn main() {
         .manage(window::Shape::load())
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            internet_lines,
             add_download,
             cancel_job,
             dismiss_job,

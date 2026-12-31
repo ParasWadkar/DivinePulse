@@ -2836,6 +2836,7 @@ dependencies = [
  "idm-store",
  "idm-torrent",
  "lol_html",
+ "quick-xml 0.41.0",
  "rand 0.9.5",
  "reqwest",
  "serde",

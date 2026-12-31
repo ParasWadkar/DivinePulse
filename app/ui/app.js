@@ -2128,6 +2128,24 @@ function drawTrackers(body, data) {
   body.replaceChildren(list, note);
 }
 
+/** Says under its switch which lines a download would come over right now. */
+async function showLines() {
+  let lines;
+  try {
+    lines = await invoke("internet_lines");
+  } catch {
+    return;
+  }
+  const names = lines.names ?? [];
+  $("lines-now").textContent = lines.covered
+    ? "A VPN is on, and it is never gone round, so only that is used."
+    : names.length > 1
+      ? `Connected now: ${names.slice(0, -1).join(", ")} and ${names.at(-1)}.`
+      : names.length
+        ? `Only ${names[0]} is connected now. Connect another and it is used too.`
+        : "Nothing is connected now.";
+}
+
 function showFolder() {
   const where = downloadDir || "Your Downloads folder (default)";
   $("folder-path").textContent = where;
@@ -2160,6 +2178,8 @@ function renderSettings(settings, force = false) {
   $("max-concurrent").value = String(settings.max_concurrent_downloads);
   $("torrent-port").value = String(settings.torrent_port ?? 51413);
   $("torrent-forward-port").checked = settings.torrent_forward_port ?? true;
+  $("use-every-line").checked = settings.use_every_line ?? false;
+  showLines();
   $("torrent-utp").checked = settings.torrent_utp ?? true;
   // One per line, which is how it was typed and how it is read back. The
   // engine stores a list, so the two have to agree about the separator.
@@ -3069,6 +3089,7 @@ async function saveSettings(overrides = {}) {
     speed_limit_bytes_per_sec: Number($("speed-limit").value),
     torrent_port: Number($("torrent-port").value) || 0,
     torrent_forward_port: $("torrent-forward-port").checked,
+    use_every_line: $("use-every-line").checked,
     torrent_utp: $("torrent-utp").checked,
     torrent_trackers: $("torrent-trackers")
       .value.split("\n")
@@ -3830,8 +3851,9 @@ $("grab").addEventListener("click", () => {
 });
 
 $("links-follow").addEventListener("click", async () => {
-  if (await refreshFollows("follow_list", { url: grabbed.url })) {
-    toast("Following. New videos will be downloaded; the ones here now only if you tick them.");
+  const words = grabbed.feed ? $("links-words").value.trim() : "";
+  if (await refreshFollows("follow_list", { url: grabbed.url, words })) {
+    toast("Following. What is new will be downloaded; what is here now only if you tick it.");
   }
 });
 
@@ -3854,13 +3876,17 @@ async function runGrab(url, follow, button) {
     grabbed.pages = result.pages ?? 0;
     grabbed.note = result.note ?? null;
     grabbed.videos = result.videos === true;
+    grabbed.feed = result.feed === true;
     // Only the ones still present stay ticked.
     const present = new Set(grabbed.links.map((link) => link.url));
     grabbed.chosen = new Set([...grabbed.chosen].filter((url) => present.has(url)));
     // A deeper grab reads nothing new when the page linked to no pages, and
     // offering it again would just read them again.
-    $("links-deeper").hidden = follow !== "this_page" || grabbed.videos;
-    $("links-follow").hidden = !grabbed.videos;
+    $("links-deeper").hidden = follow !== "this_page" || grabbed.videos || grabbed.feed;
+    $("links-follow").hidden = !grabbed.videos && !grabbed.feed;
+    $("links-follow").textContent = grabbed.feed ? "Follow this feed" : "Follow for new videos";
+    $("links-words-row").hidden = !grabbed.feed;
+    $("links-words").value = "";
     openLinks();
   } catch (error) {
     toast(String(error), true);
@@ -3926,14 +3952,13 @@ function openLinks() {
     add.disabled = true;
     try {
       const queue = $("queue-pick").value;
-      // A video from a list starts out under its title. A page's link is
-      // named by its address, as ever: its words are "click here".
-      const titles = new Map(grabbed.links.map((link) => [link.url, link.text]));
+      // A video from a list starts out under its title, and so does what is
+      // in a feed. A page's link is named by its address, as ever: its words
+      // are "click here".
+      const names = new Map(grabbed.links.map((link) => [link.url, link.name ?? null]));
       const queued = await invoke("add_links", {
         urls,
-        names: grabbed.videos
-          ? urls.map((url) => (titles.get(url) ? `${titles.get(url).replace(/[\\/]/g, "-")}.mp4` : null))
-          : null,
+        names: urls.map((url) => names.get(url) ?? null),
         queue: queue === "" ? null : Number(queue),
       });
       finish();
@@ -4012,7 +4037,11 @@ function renderLinks() {
   const pages = grabbed.pages === 1 ? "page" : "pages";
   const thing = grabbed.videos ? "video" : "link";
   const counted = `${grabbed.links.length} ${thing}${grabbed.links.length === 1 ? "" : "s"}`;
-  const where = grabbed.videos ? "in this list" : `on ${grabbed.pages} ${pages}`;
+  const where = grabbed.feed
+    ? "in this feed"
+    : grabbed.videos
+      ? "in this list"
+      : `on ${grabbed.pages} ${pages}`;
   $("links-message").textContent = grabbed.note
     ? `${counted} ${where} — ${grabbed.note}.`
     : `${counted} ${where}.`;
@@ -4469,8 +4498,36 @@ function advancedFields() {
   };
 }
 
+/** Seconds from what somebody types for a time, or null if it is not one. */
+function secondsFrom(text) {
+  const parts = text.trim().split(":");
+  if (parts.length > 3 || parts.some((part) => !/^\d{1,5}$/.test(part))) return null;
+  return parts.reduce((sum, part) => sum * 60 + Number(part), 0);
+}
+
+/**
+ * The address with the part of the video it is wanted for, as the engine
+ * reads it. The same address when no part was asked for, and an error said to
+ * the person when what they asked for is not one.
+ */
+function withPart(url) {
+  const [from, to] = [$("part-from").value.trim(), $("part-to").value.trim()];
+  if (!from && !to) return url;
+  const start = from ? secondsFrom(from) : 0;
+  const end = to ? secondsFrom(to) : null;
+  if (start === null || (to && end === null)) {
+    throw new Error("Write the times like 1:30, or 1:05:30 with hours.");
+  }
+  if (end !== null && end <= start) throw new Error("The part has to end after it begins.");
+  if (!/^https?:\/\//i.test(url)) throw new Error("Only a video on a web page can be cut.");
+  return `${url.replace(/#.*$/, "")}#divinepulse-part=${start}${end === null ? "" : `,${end}`}`;
+}
+
 /** Emptied with the address they belonged to, the tick included. */
 function clearAdvanced() {
+  $("part-from").value = "";
+  $("part-to").value = "";
+  $("part-wrap").open = false;
   for (const id of ["adv-referrer", "adv-cookies", "adv-user", "adv-pass"]) $(id).value = "";
   $("adv-remember").checked = false;
   $("advanced-wrap").open = false;
@@ -4524,7 +4581,7 @@ $("add").addEventListener("submit", async (event) => {
   try {
     const chosen = $("queue-pick").value;
     const queued = await invoke("add_download", {
-      url,
+      url: withPart(url),
       filename: null,
       mirrors,
       queue: chosen === "" ? null : Number(chosen),
@@ -4550,7 +4607,7 @@ $("add").addEventListener("submit", async (event) => {
     if (queued > 1) toast(`Queued ${queued} downloads`);
     refresh();
   } catch (error) {
-    toast(String(error), true);
+    toast(String(error?.message ?? error), true);
   }
 });
 
@@ -4723,6 +4780,7 @@ for (const id of [
   "max-concurrent",
   "torrent-port",
   "torrent-forward-port",
+  "use-every-line",
   "torrent-utp",
   "torrent-trackers",
   "seed-after",
@@ -5796,7 +5854,7 @@ function renderFollows(follows) {
   $("follows-list").replaceChildren(
     ...(follows.length
       ? follows.map(followRow)
-      : [empty("None yet. Paste a playlist or channel, press Get playlist, then Follow.")]),
+      : [empty("None yet. Paste a playlist, a channel or an RSS feed, press the button beside it, then Follow.")]),
   );
 }
 
@@ -5830,8 +5888,9 @@ function followRow(follow) {
       : follow.looked < 60
         ? "Looked at just now"
         : `Looked at ${describeMinutes(Math.floor(follow.looked / 60))} ago`;
-  const videos = `${follow.started} new video${follow.started === 1 ? "" : "s"} so far`;
-  how.textContent = follow.error ? `${looked}: ${follow.error}` : `${looked}, ${videos}.`;
+  const started = `${follow.started} new ${follow.feed ? "download" : "video"}${follow.started === 1 ? "" : "s"} so far`;
+  const only = follow.words ? ` Only with: ${follow.words}.` : "";
+  how.textContent = (follow.error ? `${looked}: ${follow.error}` : `${looked}, ${started}.`) + only;
   wrap.append(line, how);
   return wrap;
 }

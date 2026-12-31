@@ -115,6 +115,13 @@ pub struct DownloadRequest {
     /// file this machine already has waits to be asked for a second time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
+    /// The browser is fetching this already, and will go on if it is refused.
+    ///
+    /// So it can be asked for first and then answered: an address is not all
+    /// there is to a request, and what a form was sent for is something else
+    /// when the address alone is asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offered: bool,
 }
 
 /// Written out rather than derived, so the secrets stay secret.
@@ -512,6 +519,13 @@ pub struct Settings {
     /// only those is a manual rule, which is the other reason the port above
     /// holds still.
     pub torrent_forward_port: bool,
+    /// Whether a download is fetched over every line to the internet there is,
+    /// a cable and Wi-Fi and a phone, and not only the one Windows prefers.
+    ///
+    /// Off unless asked for: the other one may be a phone that is paid for by
+    /// the gigabyte.
+    #[serde(default)]
+    pub use_every_line: bool,
     /// Whether to accept and make uTP connections as well as TCP.
     ///
     /// uTP carries BitTorrent over UDP and yields to other traffic, so it is
@@ -752,6 +766,7 @@ impl Default for Settings {
             // somebody looking up how to forward a port will be told.
             torrent_port: 51413,
             torrent_forward_port: true,
+            use_every_line: false,
             torrent_utp: true,
             torrent_trackers: Vec::new(),
             // Not unasked. See the field.
@@ -1053,9 +1068,14 @@ pub enum Request {
     TorrentPort,
     /// How much of the data allowance is used, if there is one.
     DataAllowance,
-    /// Looks at a playlist or channel from now on, and downloads what is new.
+    /// Looks at a playlist, a channel or a feed from now on, and downloads
+    /// what is new.
     Follow {
         url: String,
+        /// Only titles with all of these words, and none that have a minus
+        /// before them. Nothing for all of them.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        words: String,
     },
     Unfollow {
         id: u64,
@@ -1616,6 +1636,9 @@ pub struct GrabbedLinkView {
     /// archives can be narrowed to the three without reading addresses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// What to save it as, where that is known better than from the address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// One rule in the bandwidth schedule, as a client sees it.
@@ -1662,6 +1685,11 @@ pub struct FollowView {
     pub error: Option<String>,
     /// How many downloads it has started.
     pub started: u64,
+    #[serde(default)]
+    pub feed: bool,
+    /// What a title needs to have for it to be downloaded.
+    #[serde(default)]
+    pub words: String,
 }
 
 /// What the schedule is doing right now.
@@ -1801,6 +1829,9 @@ pub enum Response {
         /// and not the links on a page.
         #[serde(default)]
         videos: bool,
+        /// What is in a feed: RSS or Atom.
+        #[serde(default)]
+        feed: bool,
     },
     Archive {
         entries: Vec<ArchiveEntryView>,

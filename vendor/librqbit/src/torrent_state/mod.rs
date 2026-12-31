@@ -150,9 +150,10 @@ impl TorrentMetadata {
     ) -> anyhow::Result<Self> {
         let file_infos = info
             .iter_file_details_ext()
-            .map(|fd| {
+            .zip(crate::file_info::local_names(&info))
+            .map(|(fd, relative_filename)| {
                 Ok::<_, anyhow::Error>(FileInfo {
-                    relative_filename: fd.details.filename.to_pathbuf(),
+                    relative_filename,
                     offset_in_torrent: fd.offset,
                     piece_range: fd.pieces,
                     len: fd.details.len,

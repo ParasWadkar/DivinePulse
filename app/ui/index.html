@@ -182,6 +182,39 @@
           </p>
         </details>
 
+        <details id="part-wrap" class="mirrors">
+          <summary>Only a part of a video</summary>
+          <div class="advanced-grid">
+            <label>
+              <span>From</span>
+              <input
+                id="part-from"
+                class="text-input"
+                type="text"
+                placeholder="1:30"
+                spellcheck="false"
+                autocomplete="off"
+              />
+            </label>
+            <label>
+              <span>To</span>
+              <input
+                id="part-to"
+                class="text-input"
+                type="text"
+                placeholder="the end"
+                spellcheck="false"
+                autocomplete="off"
+              />
+            </label>
+          </div>
+          <p class="mirrors-note">
+            Minutes and seconds, or hours too: 1:05:30. For the address of a
+            page with a video on it. Needs yt-dlp and ffmpeg, both in
+            Settings under Video tools.
+          </p>
+        </details>
+
         <!-- Closed, like the one above it. Nearly every download is an
              address and nothing else, and a password box standing open is an
              invitation to type one where none was wanted. Each of these
@@ -955,6 +988,17 @@
               <b>Saved passwords</b> below, where Windows keeps it.
             </p>
 
+            <label
+              class="row switch"
+              data-help="A cable and Wi-Fi, or Wi-Fi and a phone plugged in: large files come over both at the same time. A phone's data counts against its plan. Torrents, videos and FTP use only the usual one."
+            >
+              <input type="checkbox" id="use-every-line" />
+              <span>
+                Download over every internet connection at once
+                <small id="lines-now"></small>
+              </span>
+            </label>
+
             <h2>Starting up</h2>
             <label class="row switch" data-help="Comes up in the tray, not as a window.">
               <input type="checkbox" id="start-with-windows" />
@@ -1092,8 +1136,8 @@
 
               <div class="row">
                 <span>
-                  Playlists and channels you follow
-                  <small>New videos in them are downloaded by themselves. Looked at every six hours.</small>
+                  Playlists, channels and feeds you follow
+                  <small>What is new in them is downloaded by itself. Looked at every six hours, and feeds every hour.</small>
                 </span>
                 <button type="button" id="follows-check" class="ghost" hidden>Look now</button>
               </div>
@@ -1200,6 +1244,20 @@
           </label>
         </div>
         <div id="links-list" class="links-list"></div>
+        <label class="row" id="links-words-row" hidden>
+          <span>
+            Only titles with these words
+            <small>All of them. A minus leaves out: show 1080p -trailer</small>
+          </span>
+          <input
+            id="links-words"
+            class="text-input"
+            type="text"
+            placeholder="everything"
+            spellcheck="false"
+            autocomplete="off"
+          />
+        </label>
         <div class="modal-actions">
           <button id="links-close" class="ghost">Close</button>
           <!-- A second grab rather than a setting, so the cheap answer is

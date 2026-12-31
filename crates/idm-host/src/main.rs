@@ -216,7 +216,7 @@ impl Bridge {
                 user_agent,
                 size_hint,
                 mime,
-                offered: _,
+                offered,
             } => {
                 // Passed through unvalidated on purpose: the engine validates,
                 // and having one place that decides is better than two places
@@ -250,6 +250,7 @@ impl Bridge {
                     password: None,
                     // The answer to a question put in the app.
                     again: false,
+                    offered,
                 };
                 match self.ask_waking(Request::Enqueue(request)).await {
                     Ok(Response::Accepted { id }) => ToExtension::Accepted { id: id.0 },

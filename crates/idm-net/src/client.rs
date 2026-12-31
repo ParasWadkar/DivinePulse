@@ -147,6 +147,9 @@ pub struct HttpConfig {
     /// at which a Digest nonce could be obtained and answered. A proxy that
     /// insists on Digest is reported rather than silently retried.
     pub proxy_auth: Option<crate::auth::HttpCredential>,
+    /// The address on this machine to connect from, which decides the line it
+    /// goes down where there are several. Nobody in particular otherwise.
+    pub from: Option<IpAddr>,
     /// Where every host is said to be, instead of asking DNS. For tests: there
     /// is no other way to have a server with an address that does not work.
     pub addresses: Option<Arc<[SocketAddr]>>,
@@ -179,6 +182,7 @@ impl Default for HttpConfig {
             proxy: ProxyMode::default(),
             auth: None,
             proxy_auth: None,
+            from: None,
             addresses: None,
             http2_unasked: false,
         }
@@ -272,7 +276,8 @@ fn base_builder(config: &HttpConfig, role: Role) -> Result<ClientBuilder, Client
         .pool_idle_timeout(config.pool_idle_timeout)
         .pool_max_idle_per_host(config.streams_per_lane)
         .connect_timeout(config.connect_timeout)
-        .timeout(config.request_timeout);
+        .timeout(config.request_timeout)
+        .local_address(config.from);
 
     // QUIC tuning, applied always rather than only when HTTP/3 is wanted.
     //
@@ -416,6 +421,13 @@ impl LanePool {
             None => resolve_all(host, port).await?,
         };
         let mut addresses = edges::best_first(found);
+        // From an IPv4 address there is no way to an IPv6 one.
+        if let Some(from) = config.from {
+            addresses.retain(|address| address.is_ipv4() == from.is_ipv4());
+            if addresses.is_empty() {
+                return Err(ClientError::NoAddresses { host: host.to_owned() });
+            }
+        }
         let working = addresses.iter().filter(|a| !edges::was_unreachable(a.ip())).count();
         if working > 0 {
             addresses.truncate(working);
@@ -466,7 +478,10 @@ impl LanePool {
             if !self.lanes[at].reach.is_getting_nowhere(patience) {
                 continue;
             }
-            edges::could_not_reach(dead);
+            // Not reached down this line says nothing of the others.
+            if self.config.from.is_none() {
+                edges::could_not_reach(dead);
+            }
             // One a lane has got through to, and the least used of those. Or
             // the next on the list, when nobody has got through to anything.
             let used = |ip: IpAddr| self.lanes.iter().filter(|l| l.pinned == Some(ip)).count();

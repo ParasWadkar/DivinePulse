@@ -83,6 +83,7 @@ mod vectored_traits;
 pub mod watch;
 
 pub use error::{Error, Result};
+pub use file_info::local_names;
 
 pub use api::Api;
 pub use api_error::{ApiError, WithStatus, WithStatusError};

@@ -303,6 +303,31 @@ function hasJustStarted(item) {
   return Number.isNaN(began) || Date.now() - began < JUST_STARTED_MS;
 }
 
+/** Addresses a form was sent to, and when. */
+const sentTo = new Map();
+
+/**
+ * Remembers what was sent rather than asked for.
+ *
+ * The answer to a form is not at the form's address, and a download says
+ * nothing about how it was asked for. The engine finds out for itself where
+ * the server answers the two differently; this is for the ones that do not,
+ * and only there for somebody who has let requests be watched.
+ */
+function onRequest(details) {
+  if (details.method === "GET") {
+    sentTo.delete(details.url);
+    return;
+  }
+  sentTo.set(details.url, Date.now());
+  if (sentTo.size > 50) sentTo.delete(sentTo.keys().next().value);
+}
+
+function wasSentAForm(item) {
+  const when = sentTo.get(item.finalUrl || item.url);
+  return when !== undefined && Date.now() - when < JUST_STARTED_MS;
+}
+
 /** Whether this download is worth handing to the engine. */
 async function shouldTakeOver(item, settings) {
   if (!settings.enabled) return false;
@@ -310,6 +335,7 @@ async function shouldTakeOver(item, settings) {
   // Only ordinary web downloads: blob: and data: have no URL to re-fetch.
   if (!/^https?:/i.test(item.url ?? "")) return false;
   if (item.byExtensionId) return false; // started by another extension
+  if (wasSentAForm(item)) return false;
   if (settings.skipExtensions.includes(extensionOf(item.filename))) return false;
 
   // A stream manifest is a few hundred bytes and stands for a video of
@@ -688,6 +714,10 @@ async function watchForStreams() {
       { urls: ["http://*/*", "https://*/*"] },
       ["responseHeaders"],
     );
+    api.webRequest.onBeforeRequest?.addListener(onRequest, {
+      urls: ["http://*/*", "https://*/*"],
+      types: ["main_frame", "sub_frame"],
+    });
   } catch {
     // Not granted, or the browser does not offer it. Tried again next wake.
   }

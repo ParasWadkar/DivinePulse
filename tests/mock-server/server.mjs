@@ -104,6 +104,9 @@ function sizeFromQuery(url, fallback = 8 * MIB) {
 /** Per-route, per-client counters so a route can misbehave only after N hits. */
 const hitCounts = new Map();
 
+/** How much `/lines` has sent to each address asking. */
+const sentTo = new Map();
+
 // ---------------------------------------------------------------------------
 // A real zip, built here
 // ---------------------------------------------------------------------------
@@ -502,6 +505,42 @@ const routes = {
     handler: (req, res, url) => serveHonestly(req, res, sizeFromQuery(url)),
   },
 
+  "/lines": {
+    description:
+      "Slow, and says who has asked for it: `?who` answers with how many bytes went to each " +
+      "address. `?only=` refuses everybody but that address once it has begun, as a link made " +
+      "for one visitor does, and `?later` lets the first question through.",
+    handler: async (req, res, url) => {
+      const who = req.socket.remoteAddress.replace("::ffff:", "");
+      if (url.searchParams.has("who")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify(Object.fromEntries(sentTo)));
+      }
+      const only = url.searchParams.get("only");
+      const first = !sentTo.has(who);
+      const total = sizeFromQuery(url);
+      const range = parseRange(req.headers.range, total) ?? { start: 0, end: total };
+      if (only && who !== only && !(first && url.searchParams.has("later"))) {
+        res.writeHead(403);
+        return res.end();
+      }
+      sentTo.set(who, sentTo.get(who) ?? 0);
+      res.writeHead(206, {
+        "Accept-Ranges": "bytes",
+        ETag: `"honest-${total}"`,
+        "Content-Range": `bytes ${range.start}-${range.end - 1}/${total}`,
+        "Content-Length": String(range.end - range.start),
+      });
+      for (let at = range.start; at < range.end && !res.destroyed; at += 256 * 1024) {
+        const end = Math.min(at + 256 * 1024, range.end);
+        res.write(bodyFor(at, end));
+        sentTo.set(who, sentTo.get(who) + (end - at));
+        await new Promise((done) => setTimeout(done, 40));
+      }
+      res.end();
+    },
+  },
+
   // --- mirrors ---------------------------------------------------------
   //
   // For vetting a second address before it is allowed to contribute bytes.
@@ -635,6 +674,25 @@ const routes = {
       }
       res.writeHead(200, headers);
       return res.end(body);
+    },
+  },
+
+  "/form-answer": {
+    description:
+      "Sends a file to whoever sends it a form, and the form to whoever only asks. A download " +
+      "manager that asks again for what a browser was getting saves the page.",
+    handler: (req, res, url) => {
+      if (req.method !== "POST") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        return res.end('<!doctype html><form method="post"><button>Export</button></form>');
+      }
+      const total = sizeFromQuery(url);
+      res.writeHead(200, {
+        "Content-Type": "application/zip",
+        "Content-Length": String(total),
+        "Content-Disposition": 'attachment; filename="export.zip"',
+      });
+      return res.end(bodyFor(0, total));
     },
   },
 

@@ -237,6 +237,14 @@ fn vet_selection(listing: &Listing, chosen: &[usize]) -> Result<Vec<usize>> {
     Ok(picked)
 }
 
+/// What librqbit objected to, with whatever that was down to.
+///
+/// Its errors come in layers, and the outer one alone is "error opening
+/// film.bin", without the "there is not enough space on the disk" under it.
+fn refused(error: impl std::fmt::Display) -> TorrentError {
+    TorrentError::Refused(format!("{error:#}"))
+}
+
 /// What a torrent waits for before it asks anybody for data: the app's own
 /// speed limit, whatever that is made of. See `vendor/librqbit/CHANGES.md`.
 pub use librqbit::limits::DownloadGate as Gate;
@@ -394,10 +402,42 @@ impl Torrents {
             ..Default::default()
         };
 
-        Ok(Self {
-            session: open(download_dir, how.port, options).await?,
-            reached: Default::default(),
-        })
+        let session = open(download_dir, how.port, options).await?;
+        // What it put back from last time waits to be asked for. Going by its
+        // own records it would carry on with a torrent whose row says Paused,
+        // and with one the app was closed on that nobody has started again.
+        let held: Vec<_> = session
+            .with_torrents(|torrents| torrents.map(|(_, torrent)| Arc::clone(torrent)).collect());
+        for torrent in held {
+            if !torrent.is_paused()
+                && let Err(error) = session.pause(&torrent).await
+            {
+                tracing::debug!(%error, "could not hold a torrent back");
+            }
+        }
+        Ok(Self { session, reached: Default::default() })
+    }
+
+    /// A torrent held from an earlier run, without asking anybody about it.
+    ///
+    /// A magnet otherwise has to find somebody who knows what it is all over
+    /// again, and a `.torrent` has mostly been deleted from the Downloads
+    /// folder by then: the download was half done and could not go on.
+    pub async fn inspect_held(&self, info_hash: &str) -> Option<Listing> {
+        let bytes = self.session.with_torrents(|torrents| {
+            for (_, held) in torrents {
+                if held.info_hash().as_string().eq_ignore_ascii_case(info_hash) {
+                    return held.metadata.load().as_ref().map(|known| known.torrent_bytes.clone());
+                }
+            }
+            None
+        })?;
+        self.inspect_bytes(bytes).await.ok()
+    }
+
+    /// Reads a `.torrent` that has been fetched already.
+    pub async fn inspect_bytes(&self, bytes: bytes::Bytes) -> Result<Listing> {
+        self.list(AddTorrent::from_bytes(bytes), "torrent".to_owned()).await
     }
 
     /// The port this is listening on, if any.
@@ -530,7 +570,7 @@ impl Torrents {
         let _ = state_dir;
         let session = Session::new_with_opts(download_dir, options)
             .await
-            .map_err(|error| TorrentError::Session(error.to_string()))?;
+            .map_err(|error| TorrentError::Session(format!("{error:#}")))?;
         Ok(Self { session, reached: Default::default() })
     }
 
@@ -547,12 +587,12 @@ impl Torrents {
     /// carries the resolved bytes and the peers it met: starting from those
     /// does not look anything up a second time.
     pub async fn inspect(&self, source: &Source) -> Result<Listing> {
+        self.list(self.describe(source)?, source.provisional_name()).await
+    }
+
+    async fn list(&self, add: AddTorrent<'_>, or_called: String) -> Result<Listing> {
         let options = AddTorrentOptions { list_only: true, ..Default::default() };
-        let response = self
-            .session
-            .add_torrent(self.describe(source)?, Some(options))
-            .await
-            .map_err(|error| TorrentError::Refused(error.to_string()))?;
+        let response = self.session.add_torrent(add, Some(options)).await.map_err(refused)?;
 
         let AddTorrentResponse::ListOnly(listed) = response else {
             // Defensive, and nothing more. librqbit answers `list_only`
@@ -567,13 +607,16 @@ impl Torrents {
 
         // Numbered before anything is hidden, because the number is what
         // librqbit selects by. See `ListedFile`.
+        //
+        // By the names they get here, which are not always the torrent's.
         let files: Vec<ListedFile> = listed
             .info
             .iter_file_details()
+            .zip(librqbit::local_names(&listed.info))
             .enumerate()
-            .map(|(index, file)| ListedFile {
+            .map(|(index, (file, path))| ListedFile {
                 index,
-                path: file.filename.to_pathbuf().to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
                 length: file.len,
                 padding: file.attrs().padding,
             })
@@ -592,12 +635,12 @@ impl Torrents {
                 },
             );
 
+        let one_file = listed.info.info().files.is_none();
         Ok(Listing {
-            name: listed
-                .info
-                .name()
-                .map(|name| name.into_owned())
-                .unwrap_or_else(|| source.provisional_name()),
+            name: match files.first() {
+                Some(only) if one_file => only.path.clone(),
+                _ => listed.info.name().map(|name| name.into_owned()).unwrap_or(or_called),
+            },
             total: listed.info.lengths().total_length(),
             file_count: files.len(),
             principal_file: principal,
@@ -695,16 +738,25 @@ impl Torrents {
             ..Default::default()
         };
 
-        let response = self
+        // Held already is the ordinary case after a restart: librqbit put it
+        // back from its own records before anybody asked for it, and every
+        // option above is then ignored. Not so one that is over. A torrent
+        // that failed stays failed for as long as it is held, and one that
+        // finished stays finished though its files have been deleted since.
+        if let AddTorrent::TorrentFileBytes(bytes) = &add
+            && let Ok(named) = librqbit::torrent_from_bytes(bytes)
+            && let Some(held) = self.session.get(named.info_hash.into())
+            && (held.stats().finished || matches!(held.stats().state, TorrentStatsState::Error))
+        {
+            self.session.delete(held.id().into(), false).await.map_err(refused)?;
+        }
+
+        // The gate is set on either.
+        let handle = self
             .session
             .add_torrent(add, Some(options))
             .await
-            .map_err(|error| TorrentError::Refused(error.to_string()))?;
-
-        // Already held is the ordinary case after a restart: librqbit put
-        // it back from its own records before anybody asked for it, and
-        // every option above was ignored. The gate is set on either.
-        let handle = response
+            .map_err(refused)?
             .into_handle()
             .ok_or_else(|| TorrentError::Refused("the torrent was listed, not started".into()))?;
 
@@ -757,7 +809,7 @@ async fn open(
         }
         outcome => outcome,
     };
-    session.map_err(|error| TorrentError::Session(error.to_string()))
+    session.map_err(|error| TorrentError::Session(format!("{error:#}")))
 }
 
 /// The most this hands out, as librqbit wants it: zero is no limit.
@@ -789,6 +841,11 @@ impl Torrent {
         self.handle.name()
     }
 
+    /// Which torrent this is, as [`Listing::info_hash`] has it.
+    pub fn info_hash(&self) -> String {
+        self.handle.info_hash().as_string()
+    }
+
     /// Where the files are going. Known from the start, unlike the name.
     pub fn output_folder(&self) -> PathBuf {
         self.handle.output_folder().to_owned()
@@ -817,7 +874,7 @@ impl Torrent {
         self.session
             .update_only_files(&self.handle, &files.iter().copied().collect())
             .await
-            .map_err(|error| TorrentError::Refused(error.to_string()))
+            .map_err(refused)
     }
 
     /// Who is connected right now, biggest suppliers first.
@@ -877,49 +934,68 @@ impl Torrent {
     }
 
     pub async fn pause(&self) -> Result<()> {
-        self.session
-            .pause(&self.handle)
-            .await
-            .map_err(|error| TorrentError::Refused(error.to_string()))
+        self.session.pause(&self.handle).await.map_err(refused)
     }
 
     pub async fn resume(&self) -> Result<()> {
-        self.session
-            .unpause(&self.handle)
-            .await
-            .map_err(|error| TorrentError::Refused(error.to_string()))
+        // librqbit calls starting one that is running an error.
+        if !self.handle.is_paused() {
+            return Ok(());
+        }
+        self.session.unpause(&self.handle).await.map_err(refused)
     }
 
     /// Removes the torrent from the session, optionally with its files.
     pub async fn remove(&self, delete_files: bool) -> Result<()> {
-        self.session
-            .delete(self.handle.id().into(), delete_files)
-            .await
-            .map_err(|error| TorrentError::Refused(error.to_string()))
+        self.session.delete(self.handle.id().into(), delete_files).await.map_err(refused)
     }
 
     /// Resolves once every piece is on disk and verified.
     pub async fn wait_until_done(&self) -> Result<()> {
-        self.handle
-            .wait_until_completed()
-            .await
-            .map_err(|error| TorrentError::Refused(error.to_string()))
+        self.handle.wait_until_completed().await.map_err(refused)
     }
 
-    /// Stops taking part in the swarm, keeping the files.
+    /// Stops taking part in the swarm, and lets go of the files.
+    ///
+    /// Out of the session and not only paused in it, where it would keep the
+    /// files open, be put back at every start, and answer for itself as
+    /// finished if the same torrent were ever wanted again.
     ///
     /// Called at completion. This is a download manager: a finished download
     /// is finished, and seeding indefinitely is not something to start doing
     /// on someone's connection without being asked. Uploading *during* the
     /// download is another matter and stays on -- see `limits`.
     pub async fn stop_seeding(&self) {
-        // Already stopped is what was wanted, and librqbit calls pausing a
-        // paused torrent an error.
-        if self.handle.is_paused() {
+        // Gone already is what was wanted.
+        if self.session.get(self.handle.id().into()).is_none() {
             return;
         }
-        if let Err(error) = self.pause().await {
+        self.sweep_up_unwanted();
+        if let Err(error) = self.remove(false).await {
             tracing::warn!(%error, "could not stop seeding a finished torrent");
+        }
+    }
+
+    /// Removes the empty files left for what was not chosen.
+    ///
+    /// librqbit makes every file there is when it starts, wanted or not. Only
+    /// one with nothing in it goes: anything else may have been there before.
+    fn sweep_up_unwanted(&self) {
+        let Some(wanted) = self.handle.only_files() else { return };
+        let Some(known) = self.handle.metadata.load_full() else { return };
+        for (index, file) in known.file_infos.iter().enumerate() {
+            if wanted.contains(&index) || file.attrs.padding || file.len == 0 {
+                continue;
+            }
+            let path = self.handle.output_folder().join(&file.relative_filename);
+            if std::fs::metadata(&path).is_ok_and(|about| about.is_file() && about.len() == 0) {
+                let _ = std::fs::remove_file(&path);
+                // Goes only if that was all there was in it.
+                if let Some(folder) = path.parent().filter(|at| *at != self.handle.output_folder())
+                {
+                    let _ = std::fs::remove_dir(folder);
+                }
+            }
         }
     }
 }
@@ -942,6 +1018,8 @@ fn translate(stats: librqbit::TorrentStats) -> Progress {
         Phase::Finished
     } else {
         match &stats.state {
+            // Stopped before it had looked at what is on the disk.
+            TorrentStatsState::Initializing { paused: true } => Phase::Paused,
             TorrentStatsState::Initializing { .. } => Phase::Preparing,
             TorrentStatsState::Live => Phase::Running,
             TorrentStatsState::Paused => Phase::Paused,
@@ -1097,6 +1175,36 @@ mod tests {
         assert_eq!(listing.file_count, 3);
         assert_eq!(listing.principal_file.as_deref(), Some("Some.Release.2024.mkv"));
         assert_eq!(listing.total, 402_500);
+    }
+
+    #[tokio::test]
+    async fn a_name_windows_cannot_hold_is_changed_and_stays_in_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Torrents::offline(dir.path(), dir.path().join("out")).await.unwrap();
+        let file = |path: &str| {
+            let bits: String = path.split('/').map(|bit| format!("{}:{bit}", bit.len())).collect();
+            format!("d6:lengthi1e4:pathl{bits}ee")
+        };
+        let names = ["C:up.exe", "Who?.mkv", "Read.me", "read.ME", "Extras/Part 1: Dawn.mkv"];
+        let files: String = names.iter().map(|name| file(name)).collect();
+        let torrent = format!(
+            "d4:infod5:filesl{files}e4:name4:Pack12:piece lengthi16384e6:pieces20:{}ee",
+            "x".repeat(20)
+        );
+        let at = dir.path().join("odd.torrent");
+        std::fs::write(&at, torrent).unwrap();
+        let listing = session.inspect(&Source::File(at)).await.unwrap();
+        let ours: Vec<&str> = listing.files.iter().map(|file| file.path.as_str()).collect();
+        let wanted = ["C_up.exe", "Who_.mkv", "Read.me", "read (2).ME", r"Extras\Part 1_ Dawn.mkv"];
+        assert_eq!(ours, wanted);
+
+        let into = dir.path().join("Pack");
+        let started = session.start_listed(&listing, &into, None, no_limit()).await.unwrap();
+        for name in wanted {
+            assert!(into.join(name).is_file(), "{name}");
+        }
+        started.remove(false).await.unwrap();
+        session.stop().await;
     }
 
     #[tokio::test]
@@ -1289,6 +1397,52 @@ mod tests {
         seed.wait_until_completed().await.unwrap();
         let port = session.listen_addr().unwrap().port();
         (session, (std::net::Ipv4Addr::LOCALHOST, port).into())
+    }
+
+    /// What it comes to in the end, given ten seconds.
+    async fn comes_to(torrent: &Torrent) -> Phase {
+        for _ in 0..400 {
+            let phase = torrent.progress().phase;
+            if matches!(phase, Phase::Finished | Phase::Failed(_)) {
+                return phase;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        torrent.progress().phase
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_torrent_can_be_fetched_again_and_a_failed_one_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, body, torrent) = something_to_share(dir.path(), 6 << 20).await;
+        let (_sharer, door) = sharer(&shared, &torrent, None).await;
+        let got = dir.path().join("got");
+        std::fs::create_dir(&got).unwrap();
+        let file = got.join("film.bin");
+        let taker = Torrents::offline(dir.path(), got.clone()).await.unwrap();
+        let start = async || {
+            let bytes = AddTorrent::from_bytes(torrent.clone());
+            taker.add_bytes(bytes, &got, Some(vec![door]), None, Some(no_limit())).await.unwrap()
+        };
+
+        // Something else has hold of the file, and then not.
+        std::fs::write(&file, b"").unwrap();
+        let other = std::fs::OpenOptions::new().read(true).write(true).open(&file).unwrap();
+        other.lock().unwrap();
+        let first = start().await;
+        let Phase::Failed(why) = comes_to(&first).await else { panic!("it could not write") };
+        assert!(why.contains("os error"), "{why}");
+        drop(other);
+        let second = start().await;
+        assert_eq!(comes_to(&second).await, Phase::Finished);
+        assert!(std::fs::read(&file).unwrap() == body);
+
+        // Kept, stopped, deleted by whoever it belongs to, wanted again.
+        second.stop_seeding().await;
+        std::fs::remove_file(&file).unwrap();
+        let third = start().await;
+        assert_eq!(comes_to(&third).await, Phase::Finished);
+        assert!(std::fs::read(&file).is_ok_and(|again| again == body), "there is nothing there");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1766,7 +1920,8 @@ mod tests {
         settled(&torrent).await;
         torrent.stop_seeding().await;
         torrent.stop_seeding().await;
-        assert!(torrent.handle.is_paused());
+        assert!(dir.path().join("Done/film.mkv").is_file());
+        assert_eq!(session.forget_unclaimed(&Default::default()).await.unwrap(), 0, "it is gone");
         session.stop().await;
     }
 
