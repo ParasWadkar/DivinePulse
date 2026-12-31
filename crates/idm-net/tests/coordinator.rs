@@ -393,7 +393,10 @@ async fn the_connections_a_server_allows_are_all_kept() {
     let (report, took) = from_a_troubled_server("most=4", None).await;
     assert!(took < Duration::from_secs(9), "{took:?}");
     assert!(report.stats.refusals > 0, "or this tested nothing");
-    assert!(report.stats.refusals < 40, "and it does not keep asking: {:?}", report.stats);
+    // Usually eight to sixteen, and now and then forty when the answers come
+    // in an unlucky order. An engine that never learns the number asks more
+    // than three thousand times.
+    assert!(report.stats.refusals < 200, "and it does not keep asking: {:?}", report.stats);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

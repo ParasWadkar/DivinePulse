@@ -5498,6 +5498,28 @@ mod tests {
         (dir, engine)
     }
 
+    /// An address that takes the call and never says a word, for a download
+    /// that has to keep its slot for the length of a test.
+    ///
+    /// A dead address will not do: it is given up on within a second, and
+    /// the download steps aside for the next one. A test that counted slots
+    /// against one passed only while it was quicker than that.
+    fn silent(name: &str) -> String {
+        static ADDRESS: std::sync::OnceLock<std::net::SocketAddr> = std::sync::OnceLock::new();
+        let address = ADDRESS.get_or_init(|| {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let mut calls = Vec::new();
+                while let Ok((call, _)) = listener.accept() {
+                    calls.push(call);
+                }
+            });
+            address
+        });
+        format!("http://{address}/{name}")
+    }
+
     /// Sets the concurrency limit through the same path the UI uses.
     async fn set_limit(engine: &Arc<Engine>, limit: u32) {
         let mut settings = match engine.handle(&desktop(), Request::GetSettings).await {
@@ -5987,9 +6009,9 @@ mod tests {
     async fn a_dragged_download_starts_before_an_older_one() {
         let (_dir, engine) = engine();
         set_limit(&engine, 1).await;
-        let running = one_job(&engine, "https://example.invalid/a.bin").await;
-        let older = one_job(&engine, "https://example.invalid/b.bin").await;
-        let newer = one_job(&engine, "https://example.invalid/c.bin").await;
+        let running = one_job(&engine, &silent("a.bin")).await;
+        let older = one_job(&engine, &silent("b.bin")).await;
+        let newer = one_job(&engine, &silent("c.bin")).await;
 
         engine
             .handle(&desktop(), Request::ReorderJobs { order: vec![newer, running, older] })
@@ -7283,8 +7305,7 @@ mod tests {
         let overnight = make_queue(&engine, "overnight", 2).await;
 
         for n in 0..5 {
-            let request =
-                queued_request(&format!("http://127.0.0.1:9/big-{n}.bin"), overnight).await;
+            let request = queued_request(&silent(&format!("big-{n}.bin")), overnight).await;
             engine.enqueue(&desktop(), request).await;
         }
 
@@ -7302,10 +7323,10 @@ mod tests {
         let overnight = make_queue(&engine, "overnight", 1).await;
 
         for n in 0..3 {
-            let request = queued_request(&format!("http://127.0.0.1:9/q-{n}.bin"), overnight).await;
+            let request = queued_request(&silent(&format!("q-{n}.bin")), overnight).await;
             engine.enqueue(&desktop(), request).await;
         }
-        engine.enqueue(&desktop(), request("http://127.0.0.1:9/free.bin")).await;
+        engine.enqueue(&desktop(), request(&silent("free.bin"))).await;
 
         assert_eq!(engine.outstanding().await, 2, "one from the queue, plus the unqueued one");
     }
@@ -7318,7 +7339,7 @@ mod tests {
         engine.handle(&desktop(), Request::EnableQueue { id: overnight, enabled: false }).await;
 
         for n in 0..3 {
-            let request = queued_request(&format!("http://127.0.0.1:9/q-{n}.bin"), overnight).await;
+            let request = queued_request(&silent(&format!("q-{n}.bin")), overnight).await;
             engine.enqueue(&desktop(), request).await;
         }
 
@@ -7335,7 +7356,7 @@ mod tests {
         set_limit(&engine, 8).await;
         let overnight = make_queue(&engine, "overnight", 1).await;
         for n in 0..3 {
-            let request = queued_request(&format!("http://127.0.0.1:9/q-{n}.bin"), overnight).await;
+            let request = queued_request(&silent(&format!("q-{n}.bin")), overnight).await;
             engine.enqueue(&desktop(), request).await;
         }
         assert_eq!(engine.outstanding().await, 1);
@@ -7351,7 +7372,7 @@ mod tests {
         let (_dir, engine) = engine_with_queues();
         set_limit(&engine, 8).await;
         let overnight = make_queue(&engine, "overnight", 2).await;
-        let request = queued_request("http://127.0.0.1:9/slow.bin", overnight).await;
+        let request = queued_request(&silent("slow.bin"), overnight).await;
         let Response::Accepted { id } = engine.enqueue(&desktop(), request).await else {
             panic!("the download was not taken");
         };
@@ -7418,9 +7439,9 @@ mod tests {
         set_limit(&engine, 8).await;
         let overnight = make_queue(&engine, "overnight", 1).await;
 
-        let first = queued_request("http://127.0.0.1:9/a.bin", overnight).await;
+        let first = queued_request(&silent("a.bin"), overnight).await;
         engine.enqueue(&desktop(), first).await;
-        let second = queued_request("http://127.0.0.1:9/b.bin", overnight).await;
+        let second = queued_request(&silent("b.bin"), overnight).await;
         let Response::Accepted { id } = engine.enqueue(&desktop(), second).await else {
             panic!("the second should be accepted");
         };
@@ -7445,7 +7466,7 @@ mod tests {
         set_limit(&engine, 8).await;
         let overnight = make_queue(&engine, "overnight", 1).await;
         for n in 0..3 {
-            let request = queued_request(&format!("http://127.0.0.1:9/q-{n}.bin"), overnight).await;
+            let request = queued_request(&silent(&format!("q-{n}.bin")), overnight).await;
             engine.enqueue(&desktop(), request).await;
         }
 
@@ -7996,7 +8017,7 @@ mod tests {
         // continues the first rather than starting a second, which is right
         // for a user and wrong for counting slots.
         for n in 0..5 {
-            engine.enqueue(&desktop(), request(&format!("http://127.0.0.1:9/big-{n}.bin"))).await;
+            engine.enqueue(&desktop(), request(&silent(&format!("big-{n}.bin")))).await;
         }
 
         assert_eq!(engine.outstanding().await, 2, "only two may hold a slot");
@@ -8031,7 +8052,7 @@ mod tests {
         let (_dir, engine) = engine();
         set_limit(&engine, 0).await;
 
-        engine.enqueue(&desktop(), request("http://127.0.0.1:9/big.bin")).await;
+        engine.enqueue(&desktop(), request(&silent("big.bin"))).await;
         assert_eq!(engine.outstanding().await, 1);
     }
 
@@ -8042,7 +8063,7 @@ mod tests {
         let (_dir, engine) = engine();
         set_limit(&engine, 1).await;
         for n in 0..3 {
-            engine.enqueue(&desktop(), request(&format!("http://127.0.0.1:9/big-{n}.bin"))).await;
+            engine.enqueue(&desktop(), request(&silent(&format!("big-{n}.bin")))).await;
         }
 
         let Response::Status { jobs } = engine.status(None).await else {
