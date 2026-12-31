@@ -174,6 +174,35 @@ impl JobRecord {
         stop_asking(self);
     }
 
+    /// Takes down why the last attempt stopped, once this one has more to
+    /// show for itself.
+    ///
+    /// Not when the attempt starts: until something arrives, "could not reach
+    /// the server" is still the best answer to why nothing is moving. After
+    /// that it is an error under a download that is plainly going.
+    fn moved_to(&mut self, downloaded: u64) {
+        if downloaded > self.status.downloaded {
+            self.status.error = None;
+            self.status.error_kind = None;
+        }
+        self.status.downloaded = downloaded;
+    }
+
+    /// As [`Self::moved_to`], for a transfer that carries on from where it
+    /// stopped, so that more bytes mean the connection is back.
+    ///
+    /// Without that a download that drops once an hour on a long transfer
+    /// would creep up to the longest backoff and stay there. A stream or a
+    /// video begins again instead, and gets as far as it did last time every
+    /// time; that must not count as having recovered.
+    fn carried_on_to(&mut self, downloaded: u64) {
+        if downloaded > self.status.downloaded {
+            self.attempts = 0;
+            self.last_progress = std::time::Instant::now();
+        }
+        self.moved_to(downloaded);
+    }
+
     /// Puts it back in line for a slot, as if it had never stopped.
     fn go_on(&mut self) {
         // Asking for it by hand clears the backoff: the user plainly believes
@@ -2761,14 +2790,7 @@ fn record_progress(inner: &Inner, id: JobId, progress: &Progress) {
     if let Ok(mut jobs) = inner.jobs.try_lock()
         && let Some(record) = jobs.get_mut(&id)
     {
-        // Bytes arriving means the connection is back, whatever the recent
-        // history. Without this a download that drops once an hour on a long
-        // transfer would creep up to the longest backoff and stay there.
-        if progress.durable > record.status.downloaded {
-            record.attempts = 0;
-            record.last_progress = std::time::Instant::now();
-        }
-        record.status.downloaded = progress.durable;
+        record.carried_on_to(progress.durable);
         // Zero is "the server never said", and a bar drawn against a total
         // nobody measured would be a lie.
         record.status.total = (progress.total > 0).then_some(progress.total);
@@ -2858,11 +2880,7 @@ fn record_transfer(inner: &Inner, id: JobId, done: u64, total: Option<u64>) {
     {
         // As `record_progress`: without it the watchdog would cut off every
         // FTP and SFTP transfer that ran for longer than half a minute.
-        if done > record.status.downloaded {
-            record.attempts = 0;
-            record.last_progress = std::time::Instant::now();
-        }
-        record.status.downloaded = done;
+        record.carried_on_to(done);
         if total.is_some() {
             record.status.total = total;
         }
@@ -3498,11 +3516,7 @@ fn record_torrent(inner: &Inner, id: JobId, progress: &idm_torrent::Progress) {
         // is quick to read to the end. What was known before it began stands
         // until there is an answer.
         if progress.phase != idm_torrent::Phase::Preparing {
-            if progress.downloaded > record.status.downloaded {
-                record.attempts = 0;
-                record.last_progress = std::time::Instant::now();
-            }
-            record.status.downloaded = progress.downloaded;
+            record.carried_on_to(progress.downloaded);
         }
         if progress.total.is_some() {
             record.status.total = progress.total;
@@ -3734,7 +3748,7 @@ async fn run_video(
             if let Ok(mut jobs) = progress_inner.jobs.try_lock()
                 && let Some(record) = jobs.get_mut(&id)
             {
-                record.status.downloaded = progress.downloaded;
+                record.moved_to(progress.downloaded);
                 record.status.bytes_per_sec = progress.speed.unwrap_or(0) as f64;
                 // Only when it is known. A live stream has no size, and a
                 // bar drawn against a total nobody measured is a lie that
@@ -3844,7 +3858,7 @@ async fn run_stream(
         if let Ok(mut jobs) = progress_inner.jobs.try_lock()
             && let Some(record) = jobs.get_mut(&id)
         {
-            record.status.downloaded = progress.bytes;
+            record.moved_to(progress.bytes);
             // How many segments are still being fetched, capped by how many
             // are fetched at once. The status has no field for segments, and
             // inventing a total from the bytes so far would put a progress
@@ -6085,6 +6099,57 @@ mod tests {
         assert!(looks_stalled(&engine.inner.jobs.lock().await[&id]), "nothing has arrived");
         record_transfer(&engine.inner, id, 4096, Some(1 << 20));
         assert!(!looks_stalled(&engine.inner.jobs.lock().await[&id]), "and now something has");
+    }
+
+    #[tokio::test]
+    async fn a_download_that_is_moving_again_does_not_say_why_it_stopped() {
+        // Half done, sixteen connections, 681 KB/s, and "Could not reach the
+        // server" underneath in red: the retry had worked, and nothing took
+        // the reason for it down.
+        let (_dir, engine) = engine();
+        let id = JobId(1);
+        let mut job = gone_quiet("https://files.example.invalid/disk.zip", ZERO);
+        job.status.downloaded = 600 << 20;
+        engine.inner.jobs.lock().await.insert(id, job);
+        schedule_retry(&engine.inner, id, Failure::stalled()).await;
+
+        let said = async || {
+            let jobs = engine.inner.jobs.lock().await;
+            (jobs[&id].status.error.is_some(), jobs[&id].status.error_kind.is_some())
+        };
+        let at = |durable| Progress {
+            durable,
+            total: 1 << 30,
+            rate_bps: 0.0,
+            connections: 16,
+            elapsed: ZERO,
+            settled: None,
+        };
+
+        // Under way again with nothing to show for it yet: still the reason.
+        set_state(&engine.inner, id, JobState::Running).await;
+        record_progress(&engine.inner, id, &at(600 << 20));
+        assert_eq!(said().await, (true, true));
+
+        record_progress(&engine.inner, id, &at(601 << 20));
+        assert_eq!(said().await, (false, false));
+    }
+
+    #[test]
+    fn a_stream_that_begins_again_is_not_taken_to_have_recovered() {
+        // It gets as far as the segment that fails every time. Were that to
+        // clear the count, a broken one would be asked for every three
+        // seconds for ever and keep the machine awake to do it.
+        let mut job = gone_quiet("https://files.example.invalid/live.m3u8", ZERO);
+        job.attempts = 5;
+        job.status.downloaded = 9_000;
+        job.status.error = Some("Connection interrupted".into());
+
+        job.moved_to(1_000);
+        assert!(job.status.error.is_some(), "it has only gone back to the beginning");
+        job.moved_to(2_000);
+        assert!(job.status.error.is_none());
+        assert_eq!(job.attempts, 5);
     }
 
     #[tokio::test]
