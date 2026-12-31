@@ -275,12 +275,14 @@ Being straight about this so nothing surprises you:
   since the same address fetched plainly is a different file -- usually a
   login page saved under the right name. A name in a list is reduced to
   its last part, so a list cannot choose where a download lands.
-- **Unpacking an archive that needs a password, or one split into parts.**
+- **Unpacking an archive that needs a password.**
   Otherwise, switch it on in Settings and a finished `.zip`, `.rar` or `.7z` is
   unpacked into a folder of the same name beside it -- numbered if one is
   already there, since two archives of the same name are not the same archive.
   `.rar` and `.7z` are read by a part of Windows 11 (23H2 or later); on an older
-  Windows you are told they were not unpacked. The archive is kept. An entry
+  Windows you are told they were not unpacked. An archive in several parts
+  (`.part1.rar`, `.r00`, `.7z.001`, `.zip.001`) is unpacked when the last of
+  them arrives, if they are in the same folder. The archive is kept. An entry
   whose name points outside that folder, or names a Windows device, or is a
   symbolic link, is skipped rather than written, and the download says how many
   were; an archive that claims to expand to more than a few gigabytes is refused

@@ -200,11 +200,14 @@ fn send(archive: &Path, out: &mut impl Write) -> Result<(), String> {
 
     let library = Library::load()?;
     let gone = |error: io::Error| error.to_string();
+    // The rest of them found here, not handed over: a hundred long paths are
+    // more than fits on a command line.
+    let files = crate::volumes::of(archive).map_or_else(|| vec![archive.into()], |set| set.files);
 
     // Once over the names alone, so that a bomb is refused before any of it
     // is written.
     let (mut entries, mut promised) = (0u64, 0u64);
-    let mut first = Archive::open(&library, archive)?;
+    let mut first = Archive::open(&library, &files)?;
     while let Some(entry) = first.next()? {
         if entry.locked {
             return Err("it needs a password".into());
@@ -218,7 +221,7 @@ fn send(archive: &Path, out: &mut impl Write) -> Result<(), String> {
     out.write_all(&promised.to_le_bytes()).map_err(gone)?;
 
     let mut buffer = vec![0u8; CHUNK];
-    let mut second = Archive::open(&library, archive)?;
+    let mut second = Archive::open(&library, &files)?;
     while let Some(entry) = second.next()? {
         match entry.kind {
             Kind::Other => {
@@ -252,7 +255,7 @@ fn send(archive: &Path, out: &mut impl Write) -> Result<(), String> {
 mod library {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::PathBuf;
 
     use windows::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -266,7 +269,7 @@ mod library {
     pub struct Library {
         new: unsafe extern "C" fn() -> Handle,
         formats: [unsafe extern "C" fn(Handle) -> c_int; 3],
-        open: unsafe extern "C" fn(Handle, *const u16, usize) -> c_int,
+        open: unsafe extern "C" fn(Handle, *const *const u16, usize) -> c_int,
         next: unsafe extern "C" fn(Handle, *mut Handle) -> c_int,
         read: unsafe extern "C" fn(Handle, *mut c_void, usize) -> isize,
         error: unsafe extern "C" fn(Handle) -> *const c_char,
@@ -304,7 +307,7 @@ mod library {
                         std::mem::transmute(find(s!("archive_read_support_format_rar5"))?),
                         std::mem::transmute(find(s!("archive_read_support_format_7zip"))?),
                     ],
-                    open: std::mem::transmute(find(s!("archive_read_open_filename_w"))?),
+                    open: std::mem::transmute(find(s!("archive_read_open_filenames_w"))?),
                     next: std::mem::transmute(find(s!("archive_read_next_header"))?),
                     read: std::mem::transmute(find(s!("archive_read_data"))?),
                     error: std::mem::transmute(find(s!("archive_error_string"))?),
@@ -345,10 +348,19 @@ mod library {
     }
 
     impl<'a> Archive<'a> {
-        pub fn open(library: &'a Library, path: &Path) -> Result<Self, String> {
-            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-            // SAFETY: the handle is the library's own, and the path ends in
-            // a zero and outlives the call.
+        pub fn open(library: &'a Library, files: &[PathBuf]) -> Result<Self, String> {
+            // Given none it would read what is typed at it, for ever.
+            if files.is_empty() {
+                return Err("there is nothing to open".into());
+            }
+            let wide: Vec<Vec<u16>> = files
+                .iter()
+                .map(|path| path.as_os_str().encode_wide().chain([0]).collect())
+                .collect();
+            let names: Vec<*const u16> =
+                wide.iter().map(|path| path.as_ptr()).chain([std::ptr::null()]).collect();
+            // SAFETY: the handle is the library's own, every path ends in a
+            // zero and the list of them in a null, and all outlive the call.
             unsafe {
                 let handle = (library.new)();
                 if handle.is_null() {
@@ -358,7 +370,7 @@ mod library {
                 for format in library.formats {
                     format(handle);
                 }
-                if (library.open)(handle, wide.as_ptr(), 1 << 20) < 0 {
+                if (library.open)(handle, names.as_ptr(), 1 << 20) < 0 {
                     return Err(archive.why());
                 }
                 Ok(archive)

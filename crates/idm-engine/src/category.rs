@@ -19,6 +19,11 @@
 /// files in the download folder itself puts them where they would have gone
 /// anyway, which is where someone will look for them.
 pub fn category_for(filename: &str) -> Option<&'static str> {
+    // `film.r00` and `film.7z.002`, which have to land beside the rest of the
+    // archive they are part of, or it is never put together.
+    if crate::volumes::is_a_part(filename) {
+        return Some("Archives");
+    }
     let extension =
         filename.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase())?;
 
@@ -83,6 +88,9 @@ mod tests {
         assert_eq!(category_for("setup.exe"), Some("Programs"));
         assert_eq!(category_for("backup.tar.gz"), Some("Archives"));
         assert_eq!(category_for("photo.JPEG"), Some("Images"));
+        assert_eq!(category_for("backup.r00"), Some("Archives"));
+        assert_eq!(category_for("backup.7z.002"), Some("Archives"));
+        assert_eq!(category_for("report.002"), None);
     }
 
     #[test]

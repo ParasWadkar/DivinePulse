@@ -273,7 +273,11 @@ const CATEGORIES = [
 
 function categoryOf(filename) {
   const extension = filename.includes(".") ? filename.split(".").pop().toLowerCase() : "";
-  const found = CATEGORIES.find(([, list]) => list.split(" ").includes(extension));
+  // `film.r00` and `film.7z.002`: the engine puts these with the archives too.
+  const isPart = /^[r-z]\d\d$/.test(extension) || /\.(7z|zip|rar)\.\d{3}$/i.test(filename);
+  const found = CATEGORIES.find(([name, list]) =>
+    isPart ? name === "Archives" : list.split(" ").includes(extension),
+  );
   // A torrent is often named after a folder, and "A.Show.S01.1080p" does not
   // end in an extension however much it looks like one.
   if (!extension || (!found && /^\d+p$|[^a-z0-9]/.test(extension))) {

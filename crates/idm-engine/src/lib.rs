@@ -34,6 +34,7 @@ pub mod serve;
 pub mod sidecars;
 pub mod unpack;
 pub mod video;
+pub mod volumes;
 pub mod web;
 
 pub use serve::Engine;

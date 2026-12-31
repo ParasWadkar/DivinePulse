@@ -49,11 +49,19 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::volumes::{self, Joined, Set};
+
 /// How many entries will be taken out of one archive.
 pub const MOST_ENTRIES: usize = 20_000;
 
-/// How many bytes will be written in total.
+/// How many bytes will be written in total, from an archive of any size.
 pub const MOST_UNPACKED_BYTES: u64 = 4 << 30;
+
+/// And how many times its own size, for one so large that this is more.
+///
+/// An archive of ten gigabytes is not a trap when twelve come out of it, and
+/// the ones that come in several parts are mostly that large.
+const MOST_TIMES_ITS_SIZE: u64 = 4;
 
 /// How much larger than the archive the contents may be, in total.
 ///
@@ -79,6 +87,8 @@ pub enum Unpacked {
     },
     /// It was not unpacked, and why. Never fails the download.
     Not { why: String },
+    /// One of several, and it is not the one that completes them.
+    OneOfSeveral,
 }
 
 impl Unpacked {
@@ -91,6 +101,10 @@ impl Unpacked {
                 files + skipped
             )),
             Self::Not { why } => Some(format!("Not unpacked: {why}.")),
+            // Still true once they have been.
+            Self::OneOfSeveral => Some(
+                "One part of an archive, unpacked with the others once they are all here.".into(),
+            ),
         }
     }
 }
@@ -103,6 +117,7 @@ impl Unpacked {
 /// zip that nobody means to explode into a folder.
 pub fn can_be_unpacked(file: &Path) -> bool {
     has_extension(file, &["zip", "rar", "7z"])
+        || file.file_name().and_then(|name| name.to_str()).is_some_and(volumes::is_a_part)
 }
 
 fn has_extension(file: &Path, any: &[&str]) -> bool {
@@ -187,21 +202,31 @@ fn is_reserved(part: &str) -> bool {
     false
 }
 
+/// An archive, in one file or in several.
+struct Source {
+    files: Vec<PathBuf>,
+    /// What the folder is called.
+    stem: String,
+    size: u64,
+}
+
+impl Source {
+    fn folder(&self) -> Option<PathBuf> {
+        folder_for(self.files.first()?.parent()?, &self.stem)
+    }
+}
+
 /// The folder an archive is unpacked into: its own name, beside it.
 ///
 /// Numbered rather than merged if something is already there. Unpacking
 /// twice into one folder would silently overwrite whatever the first one
 /// left, and the two archives need not be the same archive.
-pub fn folder_for(archive: &Path) -> Option<PathBuf> {
-    let parent = archive.parent()?;
-    let stem = archive.file_stem()?;
+fn folder_for(parent: &Path, stem: &str) -> Option<PathBuf> {
     let first = parent.join(stem);
     if !first.exists() {
         return Some(first);
     }
-    (2..100)
-        .map(|n| parent.join(format!("{} ({n})", stem.to_string_lossy())))
-        .find(|candidate| !candidate.exists())
+    (2..100).map(|n| parent.join(format!("{stem} ({n})"))).find(|candidate| !candidate.exists())
 }
 
 /// Unpacks an archive into a new folder beside it.
@@ -217,14 +242,37 @@ pub async fn unpack(archive: &Path) -> Unpacked {
 }
 
 fn unpack_now(archive: &Path) -> Unpacked {
-    if !has_extension(archive, &["zip"]) {
-        return unpack_by_reader(archive);
+    if let Some(set) = volumes::of(archive) {
+        return unpack_set(&set);
     }
-    let file = match std::fs::File::open(archive) {
+    let source = Source {
+        files: vec![archive.to_path_buf()],
+        stem: archive.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        size: std::fs::metadata(archive).map(|about| about.len()).unwrap_or(0),
+    };
+    if has_extension(archive, &["zip"]) { unpack_zip(&source) } else { unpack_by_reader(&source) }
+}
+
+/// Unpacks an archive that came in several files, if they are all here.
+///
+/// Asked as each one finishes, so all but the last time they are not.
+fn unpack_set(set: &Set) -> Unpacked {
+    if !set.complete || !set.is_mine() {
+        return Unpacked::OneOfSeveral;
+    }
+    let source = Source { files: set.files.clone(), stem: set.stem.clone(), size: set.len() };
+    let outcome = if set.is_zip { unpack_zip(&source) } else { unpack_by_reader(&source) };
+    match outcome {
+        Unpacked::Not { .. } if set.may_be_short() => Unpacked::OneOfSeveral,
+        outcome => outcome,
+    }
+}
+
+fn unpack_zip(source: &Source) -> Unpacked {
+    let file = match Joined::open(&source.files) {
         Ok(file) => file,
         Err(error) => return Unpacked::Not { why: error.to_string() },
     };
-    let packed = file.metadata().map(|data| data.len()).unwrap_or(0);
 
     let mut zip = match zip::ZipArchive::new(std::io::BufReader::new(file)) {
         Ok(zip) => zip,
@@ -246,15 +294,10 @@ fn unpack_now(archive: &Path) -> Unpacked {
             promised = promised.saturating_add(entry.size());
         }
     }
-    if let Some(why) = too_much(zip.len(), promised, packed) {
-        return Unpacked::Not { why };
-    }
-
-    let (folder, root) = match make_folder(archive) {
-        Ok(made) => made,
+    let mut into = match Filling::begin(source, zip.len(), promised) {
+        Ok(into) => into,
         Err(why) => return Unpacked::Not { why },
     };
-    let mut into = Filling::new(folder, root);
     for index in 0..zip.len() {
         let Ok(mut entry) = zip.by_index(index) else {
             into.skipped += 1;
@@ -274,16 +317,22 @@ fn unpack_now(archive: &Path) -> Unpacked {
     into.done()
 }
 
+/// How much may come out of an archive of this size.
+fn most_from(packed: u64) -> u64 {
+    MOST_UNPACKED_BYTES.max(packed.saturating_mul(MOST_TIMES_ITS_SIZE))
+}
+
 /// Why an archive is not to be unpacked at all, going by what it promises.
 fn too_much(entries: usize, promised: u64, packed: u64) -> Option<String> {
     if entries > MOST_ENTRIES {
         return Some(format!("it holds more than {MOST_ENTRIES} entries"));
     }
-    if promised > MOST_UNPACKED_BYTES {
+    let most = most_from(packed);
+    if promised > most {
         return Some(format!(
             "it would unpack to {:.1} GB, and this stops at {} GB",
             promised as f64 / f64::from(1 << 30),
-            MOST_UNPACKED_BYTES >> 30
+            most >> 30
         ));
     }
     if packed > 0 && promised / packed > MOST_EXPANSION {
@@ -297,8 +346,8 @@ fn too_much(entries: usize, promised: u64, packed: u64) -> Option<String> {
 /// Resolved once, and every destination is checked against that rather than
 /// against the path as written: a folder reached through a junction is a
 /// different string and the same place.
-fn make_folder(archive: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let folder = folder_for(archive).ok_or("there was nowhere to put it")?;
+fn make_folder(source: &Source) -> Result<(PathBuf, PathBuf), String> {
+    let folder = source.folder().ok_or("there was nowhere to put it")?;
     std::fs::create_dir_all(&folder)
         .map_err(|error| format!("could not make {}: {error}", folder.display()))?;
     let root = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
@@ -331,22 +380,42 @@ struct Filling {
     /// Allocated once rather than per entry: a fresh 64 KiB vector for each
     /// of twenty thousand entries is a gigabyte of zero-filling to no end.
     buffer: Vec<u8>,
+    most: u64,
     written: u64,
     files: usize,
     skipped: usize,
 }
 
 impl Filling {
-    fn new(folder: PathBuf, root: PathBuf) -> Self {
-        Self {
+    /// Makes the folder, unless there is a reason not to begin.
+    fn begin(source: &Source, entries: usize, promised: u64) -> Result<Self, String> {
+        if let Some(why) = too_much(entries, promised, source.size) {
+            return Err(why);
+        }
+        // Better none of it than what fits, with every file after that
+        // called unsafe and the disk full.
+        let free = source
+            .files
+            .first()
+            .and_then(|file| file.parent())
+            .and_then(|folder| idm_core::win::volume::free_space(folder).ok());
+        if free.is_some_and(|free| promised > free) {
+            return Err(format!(
+                "it needs {:.1} GB, and there is not that much free on the disk",
+                promised as f64 / f64::from(1 << 30)
+            ));
+        }
+        let (folder, root) = make_folder(source)?;
+        Ok(Self {
             folder,
             root,
             settled: HashMap::new(),
             buffer: vec![0u8; 64 << 10],
+            most: most_from(source.size),
             written: 0,
             files: 0,
             skipped: 0,
-        }
+        })
     }
 
     /// Takes one entry out, or refuses it and counts it.
@@ -387,7 +456,8 @@ impl Filling {
             return None;
         }
 
-        match write_entry(body, &destination, &mut self.buffer, self.written) {
+        let room = self.most.saturating_sub(self.written);
+        match write_entry(body, &destination, &mut self.buffer, room) {
             Ok(bytes) => self.written += bytes,
             Err(_) => {
                 // Half of it, or not what the archive says it should be.
@@ -404,16 +474,6 @@ impl Filling {
     }
 }
 
-/// Whether a name says this is one volume of an archive split over several.
-fn is_one_of_several(archive: &Path) -> bool {
-    let stem = archive.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
-    stem.rsplit_once('.').is_some_and(|(_, part)| {
-        let part = part.to_ascii_lowercase();
-        part.strip_prefix("part")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    }) || archive.with_extension("r00").exists()
-}
-
 /// The program asked to read an archive: this one, unless a test says.
 pub static READER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -421,39 +481,31 @@ pub static READER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 ///
 /// Another process does the reading and nothing else: see `archive_reader`.
 /// Every entry it hands over is judged here, by the same rules as a zip's.
-fn unpack_by_reader(archive: &Path) -> Unpacked {
+fn unpack_by_reader(source: &Source) -> Unpacked {
     use crate::archive_reader::{Incoming, Next};
 
     let refuse = |why: String| Unpacked::Not { why };
-    if is_one_of_several(archive) {
-        return refuse("it is one part of several, which have to be opened together".into());
-    }
     let program = match READER.get().cloned().map_or_else(std::env::current_exe, Ok) {
         Ok(program) => program,
         Err(error) => return refuse(error.to_string()),
     };
-    let mut child = match crate::archive_reader::command(&program, archive).spawn() {
+    let Some(first) = source.files.first() else { return Unpacked::OneOfSeveral };
+    let mut child = match crate::archive_reader::command(&program, first).spawn() {
         Ok(child) => child,
         Err(error) => return refuse(format!("it could not be opened: {error}")),
     };
     let stdout = child.stdout.take().expect("stdout was piped");
-    let outcome = take_all(archive, std::io::BufReader::with_capacity(256 << 10, stdout));
+    let outcome = take_all(source, std::io::BufReader::with_capacity(256 << 10, stdout));
     // Finished with, however it went. One that has already ended does not
     // mind being told to.
     let _ = child.kill();
     let _ = child.wait();
     return outcome.unwrap_or_else(refuse);
 
-    fn take_all(archive: &Path, from: impl Read) -> Result<Unpacked, String> {
+    fn take_all(source: &Source, from: impl Read) -> Result<Unpacked, String> {
         let mut incoming = Incoming::open(from)?;
-        let packed = std::fs::metadata(archive).map(|data| data.len()).unwrap_or(0);
         let entries = usize::try_from(incoming.entries).unwrap_or(usize::MAX);
-        if let Some(why) = too_much(entries, incoming.promised, packed) {
-            return Err(why);
-        }
-
-        let (folder, root) = make_folder(archive)?;
-        let mut into = Filling::new(folder, root);
+        let mut into = Filling::begin(source, entries, incoming.promised)?;
         let why = loop {
             match incoming.advance() {
                 Next::File(name) => {
@@ -476,7 +528,7 @@ fn unpack_by_reader(archive: &Path) -> Unpacked {
     }
 }
 
-/// Writes one entry, stopping if the running total would pass the cap.
+/// Writes one entry, stopping if there would be more than `room` of it.
 ///
 /// Copied by hand rather than with `std::io::copy` so the total is checked
 /// while the bytes arrive: an entry that *states* a small size and then
@@ -486,7 +538,7 @@ fn write_entry(
     entry: &mut impl Read,
     destination: &Path,
     buffer: &mut [u8],
-    already: u64,
+    room: u64,
 ) -> Result<u64, std::io::Error> {
     use std::io::Write;
 
@@ -498,7 +550,7 @@ fn write_entry(
             break;
         }
         written += read as u64;
-        if already + written > MOST_UNPACKED_BYTES {
+        if written > room {
             return Err(std::io::Error::other("over the unpacking limit"));
         }
         out.write_all(&buffer[..read])?;
@@ -581,8 +633,7 @@ mod tests {
     #[test]
     fn the_folder_is_named_after_the_archive() {
         let dir = tempfile::tempdir().unwrap();
-        let archive = dir.path().join("pack.zip");
-        assert_eq!(folder_for(&archive), Some(dir.path().join("pack")));
+        assert_eq!(folder_for(dir.path(), "pack"), Some(dir.path().join("pack")));
     }
 
     #[test]
@@ -591,14 +642,24 @@ mod tests {
         // second one quietly overwriting the first is the worst outcome.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("pack")).unwrap();
-        let archive = dir.path().join("pack.zip");
-        assert_eq!(folder_for(&archive), Some(dir.path().join("pack (2)")));
+        assert_eq!(folder_for(dir.path(), "pack"), Some(dir.path().join("pack (2)")));
+    }
+
+    #[test]
+    fn a_large_archive_may_hold_more_than_a_small_one() {
+        const GB: u64 = 1 << 30;
+        assert!(too_much(1, 9 * GB, 8 * GB).is_none());
+        assert!(too_much(1, 3 * GB, GB).is_none());
+        assert!(too_much(1, 5 * GB, GB / 2).unwrap().contains("stops at 4 GB"));
+        assert!(too_much(1, 33 * GB, 8 * GB).unwrap().contains("stops at 32 GB"));
     }
 
     #[test]
     fn only_a_zip_is_offered() {
         assert!(can_be_unpacked(Path::new("x.zip")));
         assert!(can_be_unpacked(Path::new("X.ZIP")));
+        assert!(can_be_unpacked(Path::new("x.r07")));
+        assert!(can_be_unpacked(Path::new("x.7z.002")));
         assert!(!can_be_unpacked(Path::new("x.docx")));
         assert!(!can_be_unpacked(Path::new("x.bin")));
         assert!(!can_be_unpacked(Path::new("x")));

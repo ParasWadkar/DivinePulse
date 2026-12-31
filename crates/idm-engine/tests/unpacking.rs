@@ -192,6 +192,16 @@ async fn a_7z_is_unpacked() {
 /// A .rar of the current kind, with its files stored as they are. Nothing
 /// free writes these, so this is the format written out by hand.
 fn rar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let whole: Vec<Piece> =
+        entries.iter().map(|(name, body)| (*name, *body, 0..body.len())).collect();
+    rar_part(None, true, &whole)
+}
+
+/// A file, and which of its bytes are in this part.
+type Piece<'a> = (&'a str, &'a [u8], std::ops::Range<usize>);
+
+/// One .rar, or one part of one.
+fn rar_part(number_of_it: Option<u64>, last: bool, pieces: &[Piece]) -> Vec<u8> {
     fn crc32(bytes: &[u8]) -> u32 {
         !bytes.iter().fold(!0u32, |crc, byte| {
             (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
@@ -215,21 +225,29 @@ fn rar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
     }
 
     let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
-    block(&mut out, &[1, 0, 0]);
-    for (name, body) in entries {
-        let mut fields = vec![2, 2];
-        number(&mut fields, body.len() as u64);
+    match number_of_it {
+        None => block(&mut out, &[1, 0, 0]),
+        Some(0) => block(&mut out, &[1, 0, 1]),
+        Some(n) => block(&mut out, &[1, 0, 3, n as u8]),
+    }
+    for (name, body, range) in pieces {
+        let begun = u8::from(range.start > 0) * 8;
+        let goes_on = u8::from(range.end < body.len()) * 16;
+        let mut fields = vec![2, 2 | begun | goes_on];
+        number(&mut fields, range.len() as u64);
         fields.push(4);
         number(&mut fields, body.len() as u64);
         fields.push(0x20);
-        fields.extend_from_slice(&crc32(body).to_le_bytes());
+        // Of what is here, except at the end, where it is of all of it.
+        let summed = if goes_on > 0 { &body[range.clone()] } else { *body };
+        fields.extend_from_slice(&crc32(summed).to_le_bytes());
         fields.extend_from_slice(&[0, 0]);
         number(&mut fields, name.len() as u64);
         fields.extend_from_slice(name.as_bytes());
         block(&mut out, &fields);
-        out.extend_from_slice(body);
+        out.extend_from_slice(&body[range.clone()]);
     }
-    block(&mut out, &[5, 0, 0]);
+    block(&mut out, &[5, 0, u8::from(!last)]);
     out
 }
 
@@ -264,12 +282,104 @@ async fn a_rar_is_unpacked_and_what_climbs_out_of_it_is_not() {
     assert!(!dir.path().join("climbed.txt").exists());
 }
 
+/// Puts the parts there one at a time, the first of them last, and expects
+/// nothing until that one.
+async fn once_they_are_all_here(dir: &Path, parts: &[(&str, Vec<u8>)]) -> std::path::PathBuf {
+    let mut last = None;
+    for (name, body) in parts.iter().rev() {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        assert!(unpack::can_be_unpacked(&path));
+        if let Some(before) = last.replace(unpack_by_reader(&path).await) {
+            assert_eq!(before, Unpacked::OneOfSeveral, "before {name}");
+        }
+    }
+    match last.unwrap() {
+        Unpacked::Into { folder, skipped: 0, .. } => folder,
+        other => panic!("expected it to unpack: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_archive_in_several_parts_is_unpacked_when_the_last_one_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let long: Vec<u8> = (0..5000u32).map(|n| (n % 251) as u8).collect();
+    let parts = |names: [&'static str; 3]| {
+        let bodies = [
+            rar_part(Some(0), false, &[("a.txt", b"first", 0..5), ("long.bin", &long, 0..2000)]),
+            rar_part(Some(1), false, &[("long.bin", &long, 2000..4000)]),
+            rar_part(Some(2), true, &[("long.bin", &long, 4000..5000), ("z.txt", b"end", 0..3)]),
+        ];
+        names.into_iter().zip(bodies).collect::<Vec<_>>()
+    };
+    let new = parts(["Pack.part1.rar", "Pack.part2.rar", "Pack.part3.rar"]);
+    let old = parts(["old.rar", "old.r00", "old.r01"]);
+    for (parts, called) in [(&new, "Pack"), (&old, "old")] {
+        let folder = once_they_are_all_here(dir.path(), parts).await;
+        assert_eq!(folder, dir.path().join(called));
+        assert_eq!(std::fs::read(folder.join("long.bin")).unwrap(), long);
+        assert_eq!(std::fs::read(folder.join("z.txt")).unwrap(), b"end");
+    }
+
+    // Finishing in order, where nothing but the end of the file says there is
+    // more to come, and the last two in the same moment.
+    let inner = dir.path().join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    let put = |at: usize| {
+        let path = inner.join(old[at].0);
+        std::fs::write(&path, &old[at].1).unwrap();
+        path
+    };
+    assert_eq!(unpack_by_reader(&put(0)).await, Unpacked::OneOfSeveral);
+    let (second, third) = (put(1), put(2));
+    let (one, other) = tokio::join!(unpack_by_reader(&second), unpack_by_reader(&third));
+    let unpacked = |it: &Unpacked| matches!(it, Unpacked::Into { files: 3, .. });
+    assert!(unpacked(&one) != unpacked(&other), "{one:?} {other:?}");
+    assert!(!inner.join("old (2)").exists());
+}
+
+#[tokio::test]
+async fn an_archive_that_was_cut_up_is_joined_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let noise: Vec<u8> =
+        (0..30_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let from = dir.path().join("from");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::write(from.join("big.bin"), &noise).unwrap();
+    seven_zip(&from, &dir.path().join("whole.7z"), &[]);
+    let seven = std::fs::read(dir.path().join("whole.7z")).unwrap();
+    let zip = zip_of(&[("big.bin", &noise)]);
+
+    for (whole, names) in [
+        (seven, ["pack.7z.001", "pack.7z.002", "pack.7z.003"]),
+        (zip, ["other.zip.001", "other.zip.002", "other.zip.003"]),
+    ] {
+        let each = whole.len() / 3 + 1;
+        let parts: Vec<(&str, Vec<u8>)> =
+            names.into_iter().zip(whole.chunks(each).map(<[u8]>::to_vec)).collect();
+        // Without the last, which nothing in them says is missing.
+        let inner = tempfile::tempdir().unwrap();
+        for (name, body) in &parts[..2] {
+            let path = inner.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(unpack_by_reader(&path).await, Unpacked::OneOfSeveral, "{name}");
+        }
+        let folder = once_they_are_all_here(dir.path(), &parts).await;
+        assert_eq!(folder, dir.path().join(names[0].split('.').next().unwrap()));
+        assert_eq!(std::fs::read(folder.join("big.bin")).unwrap(), noise);
+    }
+}
+
 #[tokio::test]
 async fn what_cannot_be_unpacked_says_why_and_leaves_nothing_behind() {
     let dir = tempfile::tempdir().unwrap();
     for (name, body, reason) in [
         ("broken.7z", b"not an archive at all".to_vec(), "could not be read"),
-        ("film.part1.rar", rar_of(&[("a", b"a")]), "one part of several"),
+        (
+            "film.part1.rar",
+            rar_part(Some(0), false, &[("a", b"a", 0..1)]),
+            "One part of an archive",
+        ),
     ] {
         let archive = dir.path().join(name);
         std::fs::write(&archive, body).unwrap();
