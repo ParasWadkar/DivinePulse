@@ -57,6 +57,10 @@ async fn snapshot(state: State<'_, AppState>) -> Result<serde_json::Value, Strin
     state.snapshot().await
 }
 
+/// Queues what was typed, pasted or dropped.
+///
+/// `again` is somebody saying they want another copy of a file they have,
+/// which would otherwise be asked about before anything is fetched.
 #[tauri::command]
 async fn add_download(
     state: State<'_, AppState>,
@@ -65,6 +69,7 @@ async fn add_download(
     mirrors: Option<Vec<String>>,
     queue: Option<i64>,
     advanced: Option<state::Advanced>,
+    again: Option<bool>,
 ) -> Result<usize, String> {
     let addresses = batch::expand(url.trim())?;
     let mirrors: Vec<String> = mirrors
@@ -97,7 +102,10 @@ async fn add_download(
         } else {
             state::Advanced::default()
         };
-        match state.add_download(address.clone(), name, mirrors, queue, advanced).await {
+        match state
+            .add_download(address.clone(), name, mirrors, queue, advanced, again == Some(true))
+            .await
+        {
             Ok(_) => queued += 1,
             Err(error) => failed = failed.or(Some(error)),
         }
@@ -309,7 +317,7 @@ async fn add_links(
     let mut names = names.unwrap_or_default().into_iter();
     for url in urls {
         let name = names.next().flatten();
-        match state.add_download(url, name, Vec::new(), queue, Default::default()).await {
+        match state.add_download(url, name, Vec::new(), queue, Default::default(), false).await {
             Ok(_) => queued += 1,
             Err(error) => failed = failed.or(Some(error)),
         }

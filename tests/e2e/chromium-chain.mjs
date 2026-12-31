@@ -218,6 +218,15 @@ async function main() {
 
     check("it is decided before the browser asks where to save it", (await watch("pauses")) === 0);
 
+    // The same link again. DivinePulse takes it, and asks before fetching.
+    await click(`/honest?size=${SIZE}`);
+    const list = () => spawnSync(IDM, ["--jobs"], { encoding: "utf8" }).stdout ?? "";
+    const asked = await until(() => /"already": \{/.test(list()));
+    check("the same one again waits to be asked for", Boolean(asked), asked ? "" : list().trim());
+    await sleep(1500);
+    const copies = [...filesIn(downloads), ...filesIn(browserDownloads)];
+    check("and nobody fetches a second copy", copies.length === 1, copies.join(", "));
+
     // Under the size the popup is set to: the browser keeps it, and it must
     // not be left paused by having been considered.
     await click("/honest?size=300000");

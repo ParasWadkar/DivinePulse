@@ -424,6 +424,7 @@ function stateLabel(job) {
   // deliberately so: one is waiting on a person, the other happens after the
   // outcome. Both are what the row should say it is doing, and neither
   // belongs in the enum the store and the aria2 facade also read.
+  if (job.already) return "Already downloaded";
   if (job.torrent?.choosing) return "Waiting to be told which files";
   if (job.torrent?.seeding) return "Seeding";
   // A third: every byte is already here and nothing has said so yet. What
@@ -645,6 +646,7 @@ function cardShape(job) {
     job.note,
     job.queue,
     job.speed_limit,
+    job.already,
     job.torrent?.choosing,
     job.torrent?.seeding,
     job.torrent?.file_count,
@@ -770,6 +772,7 @@ function fillCard(card, job) {
   const choosing = job.torrent?.choosing === true;
   const going = job.state === "running" || job.state === "queued";
   const now = () => jobNow(job.id) ?? job;
+  if (job.already) return fillRepeat(card, job);
 
   const main = document.createElement("div");
   main.className = "job-main";
@@ -908,22 +911,7 @@ function fillCard(card, job) {
   // down as cancelled; this records only that the failure was read, because
   // nothing happened to the download.
   if (failed) {
-    foot.append(
-      jobButton(
-        "dismiss",
-        "Dismiss",
-        "Take this off the list. It stays in History, bytes and all.",
-        () => {
-          dismissed.add(job.id);
-          renderJobs(latest?.jobs ?? []);
-          invoke("dismiss_job", { id: job.id }).catch((error) => {
-            dismissed.delete(job.id);
-            renderJobs(latest?.jobs ?? []);
-            toast(String(error), true);
-          });
-        },
-      ),
-    );
+    foot.append(dismissButton(job, "Take this off the list. It stays in History, bytes and all."));
   }
 
   main.append(name, progress, foot);
@@ -1015,6 +1003,95 @@ function fillCard(card, job) {
       facts.replaceChildren(...fresh);
     }
   };
+}
+
+/** Takes a row off the list at once, and puts it back if the engine objects. */
+function dismissButton(job, title) {
+  return jobButton("dismiss", "Dismiss", title, () => {
+    dismissed.add(job.id);
+    renderJobs(latest?.jobs ?? []);
+    invoke("dismiss_job", { id: job.id }).catch((error) => {
+      dismissed.delete(job.id);
+      renderJobs(latest?.jobs ?? []);
+      toast(String(error), true);
+    });
+  });
+}
+
+/** What is known about the copy that is already here, in a sentence or two. */
+function alreadySaid(have) {
+  const day = startOfDay(have.when_ms);
+  const today = startOfDay(Date.now());
+  const date = new Date(have.when_ms);
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  const when =
+    day === today
+      ? "today"
+      : day === startOfDay(today - 1)
+        ? "yesterday"
+        : `on ${date.toLocaleDateString([], {
+            day: "numeric",
+            month: "long",
+            ...(sameYear ? {} : { year: "numeric" }),
+          })}`;
+  const folder = have.path.replace(/[\\/][^\\/]*$/, "");
+  if (!have.downloaded) return `You already have this file. It was saved in ${folder} ${when}.`;
+  return have.there
+    ? `You already downloaded this ${when}. It is in ${folder}.`
+    : `You already downloaded this ${when}. The file has been moved or deleted since.`;
+}
+
+/**
+ * A download that is here already, waiting to hear whether it is wanted
+ * again.
+ *
+ * Nothing about it is moving and nothing has been fetched, so there is no
+ * bar, no cap and no link to replace: only what is known, and the two
+ * answers. Neither is Cancel, which would write down a download that never
+ * was.
+ */
+function fillRepeat(card, job) {
+  const main = document.createElement("div");
+  main.className = "job-main";
+
+  const name = document.createElement("div");
+  name.className = "job-name";
+  name.textContent = job.already.path.replace(/^.*[\\/]/, "");
+  name.title = job.url;
+
+  const note = document.createElement("div");
+  note.className = "job-note";
+  note.textContent = alreadySaid(job.already);
+
+  const foot = document.createElement("div");
+  foot.className = "job-foot";
+  const facts = document.createElement("span");
+  facts.className = "job-facts";
+  const size = job.total ? ` \u00B7 ${bytes(job.total)}` : "";
+  facts.append(fact("check", stateLabel(job) + size));
+  const spacer = document.createElement("span");
+  spacer.className = "spacer";
+  foot.append(facts, spacer);
+  if (job.already.there) {
+    foot.append(
+      jobButton("reveal", "Show in folder", "Open the folder with the copy you have", () =>
+        invoke("reveal", { path: job.already.path }).catch((error) => toast(String(error), true)),
+      ),
+    );
+  }
+  foot.append(dismissButton(job, "Take this off the list. The copy you have stays."));
+  main.append(name, note, foot);
+
+  const controls = document.createElement("div");
+  controls.className = "job-controls";
+  const again = iconButton("speed", "Download again");
+  again.dataset.key = "toggle";
+  again.title = "Fetch it again. The copy you have stays.";
+  again.onclick = () => act("resume_job", { id: job.id });
+  controls.append(again);
+
+  card.replaceChildren(fileTile(job.filename), main, controls);
+  return () => {};
 }
 
 async function askForNewLink(job) {
@@ -1137,9 +1214,12 @@ function renderJobs(jobs) {
   // A row waved away comes back if the same download fails again, and an id
   // the engine has stopped mentioning should not sit in here for the life of
   // the window. Both fall out of one pass: anything in the set that is not
-  // failed in this snapshot has no business being in it.
+  // failed in this snapshot, or asking whether it is wanted, has no business
+  // being in it.
   if (dismissed.size) {
-    const failing = new Set(jobs.filter((job) => job.state === "failed").map((job) => job.id));
+    const failing = new Set(
+      jobs.filter((job) => job.state === "failed" || job.already).map((job) => job.id),
+    );
     for (const id of dismissed) {
       if (!failing.has(id)) dismissed.delete(id);
     }
@@ -2287,7 +2367,7 @@ function renderUpdate(found) {
     // still be had the ordinary way, for somebody to look at and run.
     text.append(" has been published.");
     doing("Download it", async () => {
-      await invoke("add_download", { url: found.download_url, filename: null });
+      await invoke("add_download", { url: found.download_url, filename: null, again: true });
       updateClosed = about;
       closeUpdate();
       toast("The installer is downloading. Run it once it finishes.");
@@ -3062,11 +3142,12 @@ async function relinkFromHistory(job) {
  * Fetches it again from scratch.
  *
  * A finished download has nothing to resume, so this is a new job from the
- * old address rather than a retry of the old one.
+ * old address rather than a retry of the old one. And it says that another
+ * copy is what is wanted, or the engine would ask.
  */
 async function downloadAgain(job) {
   try {
-    await invoke("add_download", { url: job.url, filename: null });
+    await invoke("add_download", { url: job.url, filename: null, again: true });
     toast("Added \u2014 check the Downloads tab");
   } catch (error) {
     toast(String(error), true);
@@ -5862,6 +5943,30 @@ collectOpenedFiles();
     sayIfUpdated(version);
   }
 })();
+
+// -------------------------------------------------- not a page in a browser
+
+/** Whether somebody could be typing here, and so could want to paste. */
+function isTypedIn(target) {
+  const field = target.closest?.("input, textarea");
+  return Boolean(field) && !["checkbox", "radio", "range", "button"].includes(field.type);
+}
+
+// The window is drawn by a browser, which offers its own menu on a right
+// click: Back, Refresh, Save as, Print. None of them means anything here, and
+// Refresh throws away whatever is half typed. A field keeps its menu, which
+// is a different one: Cut, Copy and Paste.
+document.addEventListener("contextmenu", (event) => {
+  if (!isTypedIn(event.target)) event.preventDefault();
+});
+
+// The same things by their keys, which work whether or not there is a menu.
+document.addEventListener("keydown", (event) => {
+  const key = event.key.toLowerCase();
+  const command = event.ctrlKey && !event.altKey && ["r", "s", "p"].includes(key);
+  const back = event.altKey && !event.ctrlKey && ["arrowleft", "arrowright"].includes(key);
+  if (key === "f5" || command || back) event.preventDefault();
+});
 
 refresh();
 // Read at startup, not only when the panel is opened: the picker in the add

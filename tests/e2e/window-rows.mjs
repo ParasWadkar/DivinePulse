@@ -123,6 +123,8 @@ const jobs = [
   job(10, "completed", { torrent: torrent({ seeding: true, seed_stops_in_secs: 60 }) }),
   job(11, "paused", { torrent: torrent(), speed_limit: 1 << 20, queue: 1 }),
   job(12, "queued", { url: "magnet:?xt=urn:btih:0" }),
+  job(14, "paused", { already: { when_ms: 1, path: "C:\\Downloads\\14.bin", there: true, downloaded: true } }),
+  job(15, "paused", { already: { when_ms: 1, path: "C:\\Old\\15.bin", there: false, downloaded: true } }),
 ];
 const landed = job(13, "completed", { note: "Unpacked, except for 1 of 3." });
 
@@ -141,8 +143,10 @@ const SNAPSHOT = {
 
 const heard = {};
 const store = new Map();
+const pageListens = {};
 const globals = {
   document: Object.assign(element("document"), {
+    addEventListener: (kind, listener) => (pageListens[kind] ??= []).push(listener),
     getElementById: find,
     createElement: element,
     createElementNS: (_, tag) => element(tag),
@@ -220,6 +224,23 @@ const words = (node, seen = new Set()) => {
   return [node.textContent, ...(node.children ?? []).map((child) => words(child, seen))].join(" ");
 };
 const drawn = () => [...byId.values()].map((node) => words(node)).join(" ");
+
+// What the browser underneath would do with a right click or a shortcut of
+// its own, unless the window says not to.
+const stopped = (kind, event) => {
+  let prevented = false;
+  for (const listener of pageListens[kind] ?? []) {
+    listener({ preventDefault: () => (prevented = true), key: "", target: element(), ...event });
+  }
+  return prevented;
+};
+const over = (field) => ({ target: { closest: () => field } });
+check("a right click brings up no browser menu", stopped("contextmenu", over(null)));
+check("nor on a tick box", stopped("contextmenu", over({ type: "checkbox" })));
+check("but a field keeps Cut, Copy and Paste", !stopped("contextmenu", over({ type: "text" })));
+check("Ctrl+R does not reload the window", stopped("keydown", { key: "r", ctrlKey: true }));
+check("nor does F5", stopped("keydown", { key: "F5" }));
+check("and Ctrl+V still pastes", !stopped("keydown", { key: "v", ctrlKey: true }));
 
 if (typeof show === "function") {
   for (const one of jobs) {

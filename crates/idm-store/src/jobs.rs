@@ -474,6 +474,40 @@ impl Store {
         Ok(rows)
     }
 
+    /// Finished downloads from this address or of this torrent, and any whose
+    /// name `named` recognises. The most recent first.
+    ///
+    /// The name is decided by the caller, who knows which differences between
+    /// two of them mean nothing.
+    pub fn finished_downloads(
+        &self,
+        url: &str,
+        torrent_hash: Option<&str>,
+        named: impl Fn(&str) -> bool,
+    ) -> Result<Vec<StoredJob>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM jobs
+              WHERE state = 'completed'
+              ORDER BY finished_at_ms DESC, id DESC"
+        ))?;
+        let mut rows = statement.query([])?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            // Looked at where it lies: the history may be thousands long, and
+            // one or two of them are worth copying out.
+            let theirs = |column| row.get_ref(column).ok().and_then(|value| value.as_str().ok());
+            let hash = theirs(23);
+            if theirs(1) == Some(url)
+                || (hash.is_some() && hash == torrent_hash)
+                || theirs(2).is_some_and(&named)
+            {
+                found.push(read(row)?);
+            }
+        }
+        Ok(found)
+    }
+
     /// Puts jobs the engine was working on when it stopped back in the queue.
     ///
     /// Called once at startup. Nothing is working on them now, and leaving

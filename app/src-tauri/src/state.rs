@@ -161,9 +161,11 @@ impl AppState {
         mirrors: Vec<String>,
         queue: Option<i64>,
         advanced: Advanced,
+        again: bool,
     ) -> Result<u64, String> {
         let request = DownloadRequest {
             url,
+            again,
             filename,
             mirrors,
             queue,

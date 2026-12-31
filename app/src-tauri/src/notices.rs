@@ -49,6 +49,7 @@ impl Watcher {
         let mut taken = Vec::new();
         let mut finished = Vec::new();
         let mut stopped = Vec::new();
+        let mut repeats = Vec::new();
 
         for job in jobs {
             let was = self.last.insert(job.id, job.state);
@@ -58,6 +59,8 @@ impl Watcher {
             match job.state {
                 JobState::Completed => finished.push(job),
                 JobState::Failed => stopped.push(job),
+                // Nothing is being fetched, and from the tray nothing says so.
+                JobState::Paused if was.is_none() && job.already.is_some() => repeats.push(job),
                 JobState::Paused => {}
                 // Only the first sight of it, whatever it is doing by then: a
                 // server that hangs up at once has it reconnecting already.
@@ -74,6 +77,9 @@ impl Watcher {
         let mut notices = Vec::new();
         notices.extend(about(&taken, "Downloading with DivinePulse", "downloads added", |job| {
             job.filename.clone()
+        }));
+        notices.extend(about(&repeats, "Already downloaded", "files you already have", |job| {
+            format!("{}\nOpen DivinePulse to download it again.", job.filename)
         }));
         notices.extend(about(&finished, "Download finished", "downloads finished", |job| {
             // An archive that was not unpacked, a video in two pieces.
@@ -253,6 +259,22 @@ mod tests {
         let mut watcher = Watcher::default();
         assert!(watcher.look(&[job(1, "running")], true).is_empty());
         assert!(watcher.look(&[job(1, "running")], false).is_empty());
+    }
+
+    #[test]
+    fn one_that_is_here_already_is_said_to_be() {
+        let mut watcher = Watcher::default();
+        let mut repeat = job(1, "paused");
+        repeat.already = Some(idm_ipc::AlreadyHave {
+            when_ms: 0,
+            path: "D:/1.zip".into(),
+            there: true,
+            downloaded: true,
+        });
+        let notices = watcher.look(&[repeat, job(2, "paused")], false);
+        assert_eq!(titles(&notices), ["Already downloaded"], "and a paused one says nothing");
+        // Answered, it is not news that it has started.
+        assert!(watcher.look(&[job(1, "running"), job(2, "paused")], false).is_empty());
     }
 
     #[test]

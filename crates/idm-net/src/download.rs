@@ -680,6 +680,18 @@ pub async fn server_filename(config: &DownloadConfig) -> Option<String> {
     }
 }
 
+/// How big the server says the file is, where it says.
+pub async fn server_size(config: &DownloadConfig) -> Option<u64> {
+    match ask(config, PROBE_BYTES).await.ok()? {
+        Answer::Ranged(opening) => Some(opening.target.total),
+        // Compressed for the journey, its length is not the file's.
+        Answer::Refused { whole, .. } => whole
+            .filter(|whole| whole.facts.content_encoding.is_none())
+            .and_then(|whole| whole.facts.content_length),
+    }
+    .filter(|size| *size > 0)
+}
+
 /// What came of asking for the start of the file.
 enum Answer {
     /// The file can be fetched in parts, from anywhere in it.

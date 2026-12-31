@@ -575,7 +575,9 @@ impl Engine {
         (filename.to_owned(), path)
     }
 
-    async fn enqueue(&self, client: &ClientInfo, request: DownloadRequest) -> Response {
+    async fn enqueue(&self, client: &ClientInfo, mut request: DownloadRequest) -> Response {
+        // The answer to a question put to a person, so not a page's to give.
+        request.again &= client.is_trusted();
         let settings = self.inner.settings.lock().await.clone();
 
         // The kill switch, enforced here rather than in the extension. An
@@ -646,8 +648,9 @@ impl Engine {
         // same file again -- the obvious thing to do when one stopped --
         // produced "file (1)" next to a half-finished "file", and the work
         // already done was abandoned rather than used.
-        if let Some(existing) = self.unfinished_job_for(&request.url).await {
-            return self.resume_or_report(existing).await;
+        let existing = self.unfinished_job_for(&request.url).await;
+        if let Some((id, true)) = existing {
+            return self.resume_or_report(id, request.again).await;
         }
 
         // Checked against the queues that exist, not taken on trust. An id
@@ -702,8 +705,22 @@ impl Engine {
         };
         let output_dir = match category {
             Some(category) => base_dir.join(category),
-            None => base_dir,
+            None => base_dir.clone(),
         };
+
+        let (already, size) = if asks_before_another(client) && !request.again {
+            let folders = vec![output_dir.clone(), base_dir, self.inner.output_dir.clone()];
+            self.already_have(&request, &filename, torrent.as_ref(), folders).await
+        } else {
+            (None, request.size_hint)
+        };
+        // One given up on is picked up again only now: having the file is the
+        // better reason not to have been fetching it.
+        if already.is_none()
+            && let Some((id, _)) = existing
+        {
+            return self.resume_or_report(id, request.again).await;
+        }
 
         // Settled before anything is written, and held until the job ends.
         //
@@ -753,7 +770,7 @@ impl Engine {
                 url: request.url.clone(),
                 filename: filename.clone(),
                 output_dir: output_dir.display().to_string(),
-                total: request.size_hint,
+                total: size,
                 referrer: request.referrer.clone(),
                 user_agent: request.user_agent.clone(),
                 mime: request.mime.clone(),
@@ -788,9 +805,10 @@ impl Engine {
             url: request.url.clone(),
             filename,
             output_dir: output_dir.display().to_string(),
-            state: JobState::Queued,
+            // Until somebody says they want another.
+            state: if already.is_some() { JobState::Paused } else { JobState::Queued },
             downloaded: 0,
-            total: None,
+            total: already.as_ref().and(size),
             bytes_per_sec: 0.0,
             connections: 0,
             error: None,
@@ -807,6 +825,7 @@ impl Engine {
             // Filled in by `status`, from the queue table as it stands when
             // the window asks.
             queue_name: None,
+            already: already.clone(),
         };
 
         self.join_the_list(
@@ -816,7 +835,7 @@ impl Engine {
                 abort: None,
                 claimed: claimed_path,
                 config: Box::new(config),
-                waiting: true,
+                waiting: already.is_none(),
                 queue,
                 attempts: 0,
                 last_progress: std::time::Instant::now(),
@@ -829,8 +848,65 @@ impl Engine {
             },
         )
         .await;
+        if let Some(have) = &already {
+            // Marked as well as paused, so that a restart asks again rather
+            // than showing a download that stopped for no stated reason.
+            let outcome = idm_store::Outcome {
+                kind: crate::already::CODE,
+                summary: "Already downloaded",
+                detail: &have.path,
+            };
+            write_state(&self.inner, id, JobState::Paused, Some(outcome)).await;
+        }
         pump(Arc::clone(&self.inner)).await;
         Response::Accepted { id }
+    }
+
+    /// The copy this machine already has of what is being asked for, and the
+    /// size of what is being asked for as far as that had to be found out.
+    ///
+    /// The server is asked for the size only when nobody has said and there
+    /// is something here to compare it with, so an ordinary download is not
+    /// held up by this.
+    async fn already_have(
+        &self,
+        request: &DownloadRequest,
+        filename: &str,
+        torrent: Option<&idm_torrent::Source>,
+        folders: Vec<PathBuf>,
+    ) -> (Option<idm_ipc::AlreadyHave>, Option<u64>) {
+        let one_file = torrent.is_none()
+            && !idm_net::stream::looks_like_manifest(&request.url)
+            && (has_extension(filename) || !pages_are_videos(&request.url));
+        let wanted = crate::already::Wanted {
+            url: request.url.clone(),
+            name: filename.to_owned(),
+            hash: torrent.and_then(|source| source.declared_hash()),
+            one_file,
+        };
+        let store = self.inner.store.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            crate::already::candidates(store.as_deref(), &folders, &wanted)
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut size = request.size_hint;
+        if found.is_empty() {
+            return (None, size);
+        }
+        if !one_file {
+            return (crate::already::choose(found, None), size);
+        }
+        if size.is_none() {
+            size = size_from_server(request, self.proxy_for(&request.url).await).await;
+        }
+        (crate::already::choose(found, size), size)
+    }
+
+    async fn proxy_for(&self, url: &str) -> idm_net::client::ProxyMode {
+        let settings = self.inner.settings.lock().await.clone();
+        crate::proxy::mode_for(&settings, url).await
     }
 
     /// Adds a job to the list, after everything already in it.
@@ -944,6 +1020,7 @@ impl Engine {
                     // A fresh attempt vets the extra addresses again, so
                     // whatever it decided last time is not evidence now.
                     job.status.note = None;
+                    job.status.already = None;
                     job.waiting = true;
                     job.dismissed = false;
                     true
@@ -1098,6 +1175,7 @@ impl Engine {
             // Filled in by `status`, from the queue table as it stands when
             // the window asks.
             queue_name: None,
+            already: None,
         };
 
         self.inner.claimed.lock().await.insert(destination.clone());
@@ -1188,6 +1266,12 @@ impl Engine {
                 .clone()
                 .map(|store| store as Arc<dyn idm_core::sched::ProfileStore>);
 
+            // Still waiting to hear whether it is wanted. Looked up afresh:
+            // the copy it is about may have been thrown away since.
+            let already = (row.error_kind.as_deref() == Some(crate::already::CODE))
+                .then(|| self.still_have(&row))
+                .flatten();
+
             let blocked = row.needs_browser_auth;
             let failed = row.state == idm_store::JobState::Failed;
             let held = row.state == idm_store::JobState::Paused;
@@ -1229,6 +1313,7 @@ impl Engine {
                 // A restored torrent says nothing about its swarm until it
                 // is running again and `record_torrent` hears from it.
                 torrent: None,
+                already,
             };
 
             // The destination it was already using, so a new download
@@ -1283,6 +1368,20 @@ impl Engine {
         restored
     }
 
+    /// What a stored download that was waiting on the question is about now.
+    fn still_have(&self, row: &idm_store::StoredJob) -> Option<idm_ipc::AlreadyHave> {
+        let torrent = idm_torrent::Source::parse(&row.url);
+        let wanted = crate::already::Wanted {
+            url: row.url.clone(),
+            name: row.filename.clone(),
+            hash: torrent.as_ref().and_then(|source| source.declared_hash()),
+            one_file: torrent.is_none(),
+        };
+        let folders = [PathBuf::from(&row.output_dir), self.inner.output_dir.clone()];
+        let found = crate::already::candidates(self.inner.store.as_deref(), &folders, &wanted);
+        crate::already::choose(found, row.total)
+    }
+
     async fn status(&self, id: Option<JobId>) -> Response {
         // Read before the job lock, not under it, and kept in the order the
         // two locks are taken everywhere else in this file.
@@ -1328,7 +1427,10 @@ impl Engine {
     /// never match. A finished download is not a match -- asking again for
     /// something already on disk is a request for another copy, not a
     /// resume.
-    async fn unfinished_job_for(&self, url: &str) -> Option<JobId> {
+    ///
+    /// With it, whether it is still on the list, as one cancelled or waved
+    /// away is not.
+    async fn unfinished_job_for(&self, url: &str) -> Option<(JobId, bool)> {
         self.inner
             .jobs
             .lock()
@@ -1336,21 +1438,26 @@ impl Engine {
             .iter()
             .filter(|(_, job)| job.status.state != JobState::Completed)
             .filter(|(_, job)| job.config.url == url || job.status.url == url)
-            .map(|(id, _)| *id)
-            .max_by_key(|id| id.0)
+            .map(|(id, job)| (*id, !job.dismissed && job.status.state != JobState::Cancelled))
+            .max_by_key(|(id, _)| id.0)
     }
 
     /// Continues an existing job, or reports it if it needs no help.
     ///
     /// Either way the answer is the same id, so a caller that asked twice is
     /// pointed at the one download rather than told off.
-    async fn resume_or_report(&self, id: JobId) -> Response {
-        let already_going = {
+    ///
+    /// One waiting to hear whether it is wanted goes on waiting, unless this
+    /// is somebody saying so. A browser that asks twice has not answered.
+    async fn resume_or_report(&self, id: JobId, again: bool) -> Response {
+        let leave_it = {
             let jobs = self.inner.jobs.lock().await;
-            jobs.get(&id)
-                .is_some_and(|job| matches!(job.status.state, JobState::Running | JobState::Queued))
+            jobs.get(&id).is_some_and(|job| {
+                matches!(job.status.state, JobState::Running | JobState::Queued)
+                    || (job.status.already.is_some() && !again)
+            })
         };
-        if already_going {
+        if leave_it {
             return Response::Accepted { id };
         }
         match self.resume(id).await {
@@ -1373,6 +1480,9 @@ impl Engine {
                 Some(job) if job.status.state == JobState::Completed => {
                     return Response::Rejected { reason: "that download has finished".into() };
                 }
+                // Not started, so there is nothing to stop, and the question
+                // it is waiting on is still to be answered.
+                Some(job) if job.status.already.is_some() => return Response::Accepted { id },
                 Some(job) => {
                     if let Some(abort) = job.abort.take() {
                         abort.abort();
@@ -1467,6 +1577,7 @@ impl Engine {
                     job.status.retry_in_secs = None;
                     // Said about the address that has just been replaced.
                     job.status.note = None;
+                    job.status.already = None;
                     job.waiting = true;
                     job.attempts = 0;
                     job.dismissed = false;
@@ -1487,7 +1598,30 @@ impl Engine {
     }
 
     /// Takes a failed download off the list, for good.
+    ///
+    /// Or one that turned out to be here already, which leaves no trace:
+    /// nothing was downloaded, so there is nothing for History to say.
     async fn dismiss(&self, id: JobId) -> Response {
+        let unwanted = {
+            let mut jobs = self.inner.jobs.lock().await;
+            match jobs.get(&id) {
+                Some(job) if job.status.already.is_some() => jobs.remove(&id),
+                _ => None,
+            }
+        };
+        if let Some(job) = unwanted {
+            if let Some(path) = job.claimed {
+                self.inner.claimed.lock().await.remove(&path);
+            }
+            if let Some((store, row)) = row_of(&self.inner, id).await
+                && let Err(error) = store.remove_job(row)
+            {
+                tracing::warn!(%error, "could not forget a download nobody wanted");
+            }
+            forget_row(&self.inner, id).await;
+            return Response::Accepted { id };
+        }
+
         match self.inner.jobs.lock().await.get_mut(&id) {
             None => return Response::Rejected { reason: format!("no such job: {id}") },
             Some(job) if job.status.state != JobState::Failed => {
@@ -1523,6 +1657,7 @@ impl Engine {
                     // state is the whole story.
                     record.status.error = None;
                     record.status.error_kind = None;
+                    record.status.already = None;
                     record.waiting = false;
                     stop_asking(record);
                     (record.claimed.clone(), record.video_at.take())
@@ -2182,6 +2317,33 @@ async fn name_from_server(
     // The probe falls back to the URL's name and then to download.bin; only a
     // name with an extension is better than what we already had.
     has_extension(&filename).then_some(filename)
+}
+
+/// How big the server says a file is, for telling it from one already here.
+async fn size_from_server(
+    request: &DownloadRequest,
+    proxy: idm_net::client::ProxyMode,
+) -> Option<u64> {
+    let mut config = DownloadConfig::new(request.url.clone(), PathBuf::new());
+    config.referrer = request.referrer.clone();
+    config.cookies = request.cookies.clone();
+    config.http.proxy = proxy;
+    // As long as `name_from_server` gives one, and for the same reason.
+    tokio::time::timeout(std::time::Duration::from_secs(8), idm_net::download::server_size(&config))
+        .await
+        .ok()?
+}
+
+/// Whether there is a person at the other end of this client who can be asked
+/// if they want a second copy.
+///
+/// A script or a program speaking aria2's language has nobody to ask, and
+/// would wait for a download that is never going to start.
+fn asks_before_another(client: &ClientInfo) -> bool {
+    matches!(
+        client.name.as_str(),
+        idm_ipc::DESKTOP_CLIENT | idm_ipc::BROWSER_CLIENT | idm_ipc::REMOTE_CLIENT
+    )
 }
 
 /// Gives up the destination a finished job was holding.
@@ -4977,6 +5139,8 @@ async fn maybe_arm(inner: &Arc<Inner>) -> Option<(ArmedAction, bool)> {
     let all_succeeded = jobs
         .values()
         .filter(|job| job.stage != Stage::Idle || job.status.state != JobState::Failed)
+        // Nor is one that is here already.
+        .filter(|job| job.status.already.is_none())
         .all(|job| job.status.state == JobState::Completed);
     drop(jobs);
 
@@ -5378,6 +5542,7 @@ mod tests {
             position: 0,
             torrent: None,
             queue_name: None,
+            already: None,
         };
         JobRecord {
             status,
@@ -8000,6 +8165,130 @@ mod tests {
         assert_eq!(rows.len(), 1, "one download, one line in History");
         assert_eq!(rows[0].state, idm_store::JobState::Completed);
         assert_eq!(rows[0].url, fresh);
+    }
+
+    /// Fetches a five-byte file through `engine`, all the way to the disk.
+    async fn fetched_once(engine: &Arc<Engine>, name: &str) -> String {
+        let url = format!("{}/{name}", always(HERE).await);
+        let wanted = DownloadRequest { url: url.clone(), ..Default::default() };
+        let Response::Accepted { id } = engine.enqueue(&desktop(), wanted).await else { panic!() };
+        assert_eq!(ended(engine, id).await.state, JobState::Completed);
+        url
+    }
+
+    async fn only_job(engine: &Arc<Engine>, id: JobId) -> JobStatus {
+        let Response::Status { mut jobs } = engine.status(Some(id)).await else { panic!() };
+        jobs.pop().expect("the job should be there")
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_here_already_waits_to_be_asked_for_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+        fetched_once(&engine, "a.zip").await;
+
+        // A fresh link to it, from another place, with no size given. The
+        // server is asked.
+        let fresh = format!("{}/a.zip", always(HERE).await);
+        let wanted = DownloadRequest { url: fresh, ..Default::default() };
+        let Response::Accepted { id } = engine.enqueue(&desktop(), wanted.clone()).await else {
+            panic!()
+        };
+        let asked = only_job(&engine, id).await;
+        assert_eq!(asked.state, JobState::Paused);
+        let have = asked.already.expect("it should say what is here");
+        assert!(have.there && have.downloaded && have.path.ends_with("a.zip"), "{have:?}");
+        assert_eq!(asked.total, Some(5));
+
+        // Neither a pause nor being handed over a second time answers it.
+        engine.pause(id).await;
+        let twice = engine.enqueue(&desktop(), wanted).await;
+        assert!(matches!(twice, Response::Accepted { id: same } if same == id), "{twice:?}");
+        assert!(only_job(&engine, id).await.already.is_some());
+
+        // And it is still being asked after a restart.
+        let second = engine_with_store(dir.path(), Arc::clone(&store));
+        set_resume_on_start(&second, true).await;
+        second.restore_interrupted().await;
+        let after = on_the_list(&second).await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].state, JobState::Paused);
+        assert!(after[0].already.is_some());
+
+        // Yes, then.
+        second.resume(after[0].id).await;
+        let done = ended(&second, after[0].id).await;
+        assert_eq!(done.state, JobState::Completed);
+        assert!(done.already.is_none());
+        assert_eq!(done.filename, "a (1).zip", "beside the first, not over it");
+    }
+
+    #[tokio::test]
+    async fn one_that_is_not_wanted_again_leaves_no_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+        let url = fetched_once(&engine, "a.zip").await;
+        let wanted = DownloadRequest { url, ..Default::default() };
+        let Response::Accepted { id } = engine.enqueue(&desktop(), wanted).await else { panic!() };
+        let have = only_job(&engine, id).await.already.expect("it was just fetched");
+
+        let reply = engine.handle(&desktop(), Request::Dismiss { id }).await;
+        assert!(matches!(reply, Response::Accepted { .. }), "{reply:?}");
+        assert_eq!(on_the_list(&engine).await.len(), 1, "only the finished one");
+        assert_eq!(store.history(10).unwrap().len(), 1);
+        assert!(engine.inner.claimed.lock().await.is_empty(), "its name is free again");
+        assert!(Path::new(&have.path).exists(), "and the copy that was here still is");
+    }
+
+    #[tokio::test]
+    async fn a_page_cannot_answer_for_the_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+        let engine = engine_with_store(dir.path(), store);
+        // Never in the history: a browser fetched this one by itself.
+        let downloads = dir.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("big.iso"), vec![0u8; 2 << 20]).unwrap();
+        pair(&engine, &browser()).await;
+        let wanted = DownloadRequest {
+            size_hint: Some(2 << 20),
+            again: true,
+            ..request("http://127.0.0.1:9/big.iso")
+        };
+        let Response::Accepted { id } = engine.enqueue(&browser(), wanted.clone()).await else {
+            panic!()
+        };
+        let have = only_job(&engine, id).await.already.expect("it is right there");
+        assert!(!have.downloaded);
+
+        // The person can, and it is the same download that starts.
+        let reply = engine.enqueue(&desktop(), wanted).await;
+        assert!(matches!(reply, Response::Accepted { id: same } if same == id), "{reply:?}");
+        assert!(only_job(&engine, id).await.already.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_new_version_and_a_script_are_not_held_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::in_memory().unwrap());
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+        let url = fetched_once(&engine, "a.zip").await;
+        let same = DownloadRequest { url, ..Default::default() };
+
+        let reply = engine.enqueue(&ClientInfo::rpc(), same.clone()).await;
+        let Response::Accepted { id } = reply else { panic!("{reply:?}") };
+        assert!(only_job(&engine, id).await.already.is_none(), "nobody is there to be asked");
+        ended(&engine, id).await;
+
+        // What was fetched before was a shorter file, and is gone.
+        for row in store.history(10).unwrap() {
+            store.update_progress(row.id, 4, Some(4)).unwrap();
+            std::fs::remove_file(Path::new(&row.output_dir).join(&row.filename)).unwrap();
+        }
+        let Response::Accepted { id } = engine.enqueue(&desktop(), same).await else { panic!() };
+        assert!(only_job(&engine, id).await.already.is_none(), "the size says it has changed");
     }
 
     #[tokio::test]

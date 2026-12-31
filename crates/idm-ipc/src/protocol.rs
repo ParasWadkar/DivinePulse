@@ -109,6 +109,12 @@ pub struct DownloadRequest {
     /// it never ran and nobody noticed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<i64>,
+    /// Another copy is wanted, whatever is here already.
+    ///
+    /// Set only by the app, where somebody has just said so. Without it a
+    /// file this machine already has waits to be asked for a second time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
 }
 
 /// Written out rather than derived, so the secrets stay secret.
@@ -1317,6 +1323,26 @@ pub struct JobStatus {
     /// rather than a pile of zeroes on every HTTP download.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torrent: Option<TorrentView>,
+    /// This machine has the file, and nothing is fetched until somebody says
+    /// they want it again.
+    ///
+    /// The job is `Paused` for as long as this is set. Resuming it is the
+    /// answer yes, and dismissing it the answer no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already: Option<AlreadyHave>,
+}
+
+/// The copy of a file that was there before it was asked for again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlreadyHave {
+    /// When it was downloaded, in milliseconds since 1970.
+    pub when_ms: u64,
+    pub path: String,
+    /// Whether it is still where it was saved.
+    pub there: bool,
+    /// Whether this program fetched it, rather than finding it in the
+    /// download folder.
+    pub downloaded: bool,
 }
 
 /// A torrent's own side of a job: what it is giving away, and to whom.

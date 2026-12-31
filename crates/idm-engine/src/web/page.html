@@ -147,6 +147,13 @@
             card.append(bar);
           }
 
+          if (job.already) {
+            const have = document.createElement("div");
+            have.className = "line";
+            have.textContent = "Already downloaded. Resume to download it again.";
+            card.append(have);
+          }
+
           if (job.error) {
             const why = document.createElement("div");
             why.className = "line bad";

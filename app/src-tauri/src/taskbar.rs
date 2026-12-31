@@ -51,7 +51,9 @@ fn shown(jobs: &[Value], noticed: &HashSet<u64>) -> Shown {
     }) {
         return Shown::Failed;
     }
-    let mut held = in_state("paused").chain(in_state("reconnecting")).peekable();
+    // One that is here already is waiting for a word, not part way through.
+    let paused = in_state("paused").filter(|job| job["already"].is_null());
+    let mut held = paused.chain(in_state("reconnecting")).peekable();
     if held.peek().is_some() {
         return Shown::Held(share(&mut held).unwrap_or(0));
     }

@@ -53,6 +53,7 @@ expect({ state: "queued", downloaded: 0, total: 10 }, "Queued");
 expect({ state: "paused", downloaded: 5, total: 10 }, "Paused");
 expect({ state: "completed", downloaded: 10, total: 10 }, "Finished", "never “Complete”");
 expect({ state: "failed", downloaded: 1, total: 10 }, "Failed");
+expect({ state: "paused", downloaded: 0, already: {} }, "Already downloaded", "nobody paused it");
 expect({ state: "cancelled", downloaded: 1, total: 10 }, "Cancelled");
 expect({ state: "reconnecting", retry_in_secs: 7 }, "Reconnecting in 7s");
 expect({ state: "reconnecting" }, "Reconnecting", "no countdown to report");

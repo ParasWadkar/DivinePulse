@@ -234,6 +234,8 @@ impl Bridge {
                     // watch what it sent.
                     username: None,
                     password: None,
+                    // The answer to a question put in the app.
+                    again: false,
                 };
                 match self.ask_waking(Request::Enqueue(request)).await {
                     Ok(Response::Accepted { id }) => ToExtension::Accepted { id: id.0 },

@@ -123,6 +123,11 @@ an extension you have not approved.
 - **A link you copied.** With Settings → **Offer to download links I copy** on,
   copying the address of a file, a torrent or a video brings up an offer to
   download it. It is off until you switch it on, and nothing you copy is kept.
+- **A file you already have.** If a download is the same as one you finished
+  before, or as a file already in your download folder, nothing is fetched. It
+  waits in the list saying when and where you got it, with **Download again**
+  and **Dismiss**. A new link to the same file is recognised by its name and
+  size.
 - **A link that has expired.** Big downloads often use links that stop working
   after an hour or two. Click **New link** on the stopped download, paste a
   fresh address for the same file, and it carries on from where it was
