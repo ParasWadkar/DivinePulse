@@ -615,6 +615,7 @@ mod tests {
             queue: None,
             queue_name: None,
             already: None,
+            can_rename: false,
             speed_limit: 0,
             position: 0,
             torrent: None,

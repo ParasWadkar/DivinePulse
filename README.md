@@ -73,6 +73,15 @@ an extension you have not approved.
   all** and **Resume all** above the list and in the menu on the icon by the
   clock. Closing the app or losing your connection is also safe: it picks up
   where it left off, and verifies what it already has before adding to it.
+- **Several at once.** Tick the boxes on their icons, or use Ctrl and Shift with
+  the mouse as in Explorer, or Ctrl+A for all of them. A bar appears to pause,
+  resume, cancel or move the ones you picked.
+- **Another name.** The pencil beside a file's name changes it, also while it is
+  downloading, and nothing is fetched twice. Torrents and videos are named by
+  what they come from and have no pencil.
+- **Taking a file somewhere.** Drag a finished download out of the list, or out
+  of History, into a folder, an email or a chat. That makes a copy; the
+  original stays where it was downloaded to.
 - **Leaving it running.** The PC does not go to sleep by itself while something
   is downloading, though the screen still turns off. Once everything is done, or
   has stopped getting anywhere, it sleeps as usual.
@@ -120,7 +129,9 @@ an extension you have not approved.
   them back during the day and let them run at full speed overnight. While a
   rule applies it decides the speed instead of the limit in Settings, and
   where two rules overlap the stricter one wins. A window whose end is
-  earlier than its start runs past midnight.
+  earlier than its start runs past midnight. A PC that is asleep when waiting
+  downloads may start is woken for them, unless you switch that off there or
+  Windows is set not to allow it, which on battery it usually is.
 - **A connection you pay for by the gigabyte.** Settings → **Stop when this
   much is downloaded** takes an amount and a time, such as 5 GB in any week.
   When it is used up everything waits, and goes on by itself when the time is
@@ -172,6 +183,8 @@ an extension you have not approved.
   this site** to have a button on the video itself. Where the video has an
   address of its own, that is what is fetched. Where it has not, as on YouTube,
   the page is sent, and the same applies as when you paste its address.
+  A preview that plays under the mouse, on YouTube's front page for one, has the
+  button too, and it is that video that is sent.
 - **Driving it from something else.** Two ways, both off until you switch
   them on in Settings.
 

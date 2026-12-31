@@ -51,6 +51,7 @@ use crate::crew::Crew;
 use crate::facts::OwnedFacts;
 use crate::fetch::{FetchConfig, FetchOutcome, FetchStop, SegmentRequest, fetch_claim, receive};
 use crate::mirror::{Source, Sources};
+use crate::place::{Place, working_file};
 
 /// How much is asked for when the only question is about the file: whether the
 /// server sends it in parts, how long it is, what it is called.
@@ -167,6 +168,10 @@ pub struct DownloadConfig {
 
     /// Whether to fetch over HTTP/3, and who decides.
     pub http3: Http3,
+
+    /// Where the file is, for whoever may want it called something else
+    /// before it is finished. One download's own: see [`Place`].
+    pub place: Arc<Place>,
 }
 
 impl DownloadConfig {
@@ -224,6 +229,7 @@ impl DownloadConfig {
             learn_topology: false,
             refuse_pages: false,
             http3: Http3::default(),
+            place: Arc::default(),
         }
     }
 }
@@ -957,9 +963,8 @@ async fn download_whole<F: FnMut(Progress)>(
     }
 
     std::fs::create_dir_all(&config.output_dir)?;
-    let final_path = config.output_dir.join(&whole.filename);
-    let part_path = with_extension(&final_path, "idmpart");
-    let journal_path = with_extension(&final_path, "idmjrn");
+    let final_path = config.place.begin(config.output_dir.join(&whole.filename));
+    let journal_path = working_file(&final_path, "idmjrn");
 
     // Bytes already on disk from a server that did do ranges are worth more
     // than this answer. One node of a CDN having a bad day must not be the
@@ -979,11 +984,22 @@ async fn download_whole<F: FnMut(Progress)>(
     let (written, data) = loop {
         // Emptied, never appended to: whatever is there is from an attempt
         // that cannot be continued.
-        let data = File::create(&part_path)?;
-        if let Some(total) = whole.facts.content_length.filter(|total| *total > 0) {
-            // For the check that it fits, before an hour is spent finding out.
-            mode = prealloc::preallocate(&data, &part_path, &PreallocOptions::new(total))?.mode;
-        }
+        let data = config
+            .place
+            .with(|path| -> Result<File, DownloadError> {
+                let part_path = working_file(path, "idmpart");
+                let data = File::create(&part_path)?;
+                if let Some(total) = whole.facts.content_length.filter(|total| *total > 0) {
+                    // For the check that it fits, before an hour is spent
+                    // finding out.
+                    let options = PreallocOptions::new(total);
+                    mode = prealloc::preallocate(&data, &part_path, &options)?.mode;
+                }
+                Ok(data)
+            })
+            .transpose()?
+            .ok_or(DownloadError::Stalled { attempts })?;
+        config.place.opened();
         let sink = data.try_clone()?;
         match pour(config, &mut whole, sink, started, &mut on_progress).await {
             Ok(written) => break (written, data),
@@ -1008,12 +1024,14 @@ async fn download_whole<F: FnMut(Progress)>(
         let _ = prealloc::clear_sparse(&data);
     }
     drop(data);
-    prealloc::finalize(
-        &part_path,
-        &final_path,
-        &whole.facts.final_url,
-        config.referrer.as_deref().unwrap_or_default(),
-    )?;
+    let final_path = config.place.finish(&final_path, |path| {
+        prealloc::finalize(
+            &working_file(path, "idmpart"),
+            path,
+            &whole.facts.final_url,
+            config.referrer.as_deref().unwrap_or_default(),
+        )
+    })?;
 
     Ok(DownloadReport {
         path: final_path,
@@ -1174,7 +1192,7 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     let begun = config
         .filename
         .as_ref()
-        .is_some_and(|name| with_extension(&config.output_dir.join(name), "idmjrn").exists());
+        .is_some_and(|name| working_file(&config.output_dir.join(name), "idmjrn").exists());
     let first = if begun { PROBE_BYTES } else { OPENING_BYTES };
     let (answer, h3_raced) = probe_over_best_transport(config, remembered_h3, first).await?;
     phase("probed");
@@ -1208,9 +1226,9 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     }
 
     std::fs::create_dir_all(&config.output_dir)?;
-    let final_path = config.output_dir.join(&target.filename);
-    let part_path = with_extension(&final_path, "idmpart");
-    let journal_path = with_extension(&final_path, "idmjrn");
+    let final_path = config.place.begin(config.output_dir.join(&target.filename));
+    let part_path = working_file(&final_path, "idmpart");
+    let journal_path = working_file(&final_path, "idmjrn");
 
     let data =
         File::options().create(true).truncate(false).read(true).write(true).open(&part_path)?;
@@ -1382,6 +1400,8 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
 
     phase("lanes built");
     let (writer, acks) = Writer::spawn(&part_path, WriterConfig::new(1, target.total))?;
+    // Nothing below uses a path again until the last step.
+    config.place.opened();
     phase("writer up");
     let handle = writer.handle();
     let budget = AsyncBudget::for_connections(config.conn.per_host_max);
@@ -1924,14 +1944,16 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     drop(data);
     phase("synced");
 
-    prealloc::finalize(
-        &part_path,
-        &final_path,
-        &target.pinned_url,
-        config.referrer.as_deref().unwrap_or_default(),
-    )?;
+    let final_path = config.place.finish(&final_path, |path| {
+        prealloc::finalize(
+            &working_file(path, "idmpart"),
+            path,
+            &target.pinned_url,
+            config.referrer.as_deref().unwrap_or_default(),
+        )
+    })?;
     phase("renamed");
-    let _ = std::fs::remove_file(&journal_path);
+    let _ = std::fs::remove_file(working_file(&final_path, "idmjrn"));
 
     // Record what this run learned, now that it has finished successfully.
     //
@@ -2171,13 +2193,6 @@ fn open_resumable(journal_path: &Path, data: &File, target: &Target) -> Option<J
     Some(journal)
 }
 
-fn with_extension(path: &Path, extra: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".");
-    name.push(extra);
-    PathBuf::from(name)
-}
-
 /// Flush, drain, flush, commit. See the module docs for why the order matters.
 fn checkpoint(
     acks: &std::sync::mpsc::Receiver<WriteAck>,
@@ -2323,11 +2338,11 @@ mod tests {
     #[test]
     fn part_and_journal_names_sit_beside_the_output() {
         let final_path = Path::new(r"D:\downloads\file.zip");
-        assert_eq!(with_extension(final_path, "idmpart").file_name().unwrap(), "file.zip.idmpart");
-        assert_eq!(with_extension(final_path, "idmjrn").file_name().unwrap(), "file.zip.idmjrn");
+        assert_eq!(working_file(final_path, "idmpart").file_name().unwrap(), "file.zip.idmpart");
+        assert_eq!(working_file(final_path, "idmjrn").file_name().unwrap(), "file.zip.idmjrn");
         // Both on the destination volume, so finalising is a rename rather
         // than a cross-volume copy.
-        assert_eq!(with_extension(final_path, "idmpart").parent(), final_path.parent());
+        assert_eq!(working_file(final_path, "idmpart").parent(), final_path.parent());
     }
 
     #[test]

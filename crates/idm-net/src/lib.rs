@@ -18,6 +18,7 @@ pub mod fetch;
 pub mod ftp;
 pub mod limiter;
 pub mod mirror;
+pub mod place;
 pub mod range;
 pub mod sftp;
 pub mod stream;

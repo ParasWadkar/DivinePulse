@@ -42,6 +42,27 @@ let browserSignature = "";
 const SAMPLES = 120;
 const history = [];
 
+/**
+ * The fastest downloading has gone since it began, and which stretch of it
+ * that belongs to.
+ *
+ * The engine's, because it is there when this window is hidden. The samples
+ * above are only the last minute, and the top of those went down as a fast
+ * start scrolled off the end of the graph. This window's own readings count
+ * too, so that the figure is never below the speed shown beside it.
+ */
+const top = { run: 0, speed: 0 };
+
+function noteSpeed(now) {
+  const engine = latest?.top_speed;
+  if (engine && engine.run !== top.run) {
+    top.run = engine.run;
+    top.speed = 0;
+  }
+  top.speed = Math.max(top.speed, engine?.bytes_per_sec ?? 0, now);
+  $("stat-peak").textContent = rate(top.speed);
+}
+
 // ---------------------------------------------------------------------------
 // Formatting
 // ---------------------------------------------------------------------------
@@ -160,6 +181,10 @@ const ICONS = {
     ["circle", { cx: "12", cy: "5.4", r: "1.5", fill: "currentColor", stroke: "none" }],
     ["circle", { cx: "12", cy: "12", r: "1.5", fill: "currentColor", stroke: "none" }],
     ["circle", { cx: "12", cy: "18.6", r: "1.5", fill: "currentColor", stroke: "none" }],
+  ],
+  pencil: [
+    ["path", { d: "M4 20l1-4.5L16 4.5a2 2 0 0 1 2.8 0l.7.7a2 2 0 0 1 0 2.8L8.5 19z" }],
+    ["path", { d: "m14 6.5 3.5 3.5" }],
   ],
   chevron: [["path", { d: "m9.5 5 7 7-7 7" }]],
   clock: [
@@ -348,6 +373,7 @@ function render(snapshot) {
   // here it would read 0 B/s almost always, and a meter pinned at zero
   // reads as broken rather than as idle.
   showSpeed(total);
+  noteSpeed(total);
   $("speed-conns").textContent = String(connections);
   $("stat-active").textContent = String(all.filter((job) => !settled(job)).length);
   $("stat-done").textContent = String(all.filter((job) => job.state === "completed").length);
@@ -655,14 +681,155 @@ function cardShape(job) {
     pickerSignature,
     look.speed,
     Boolean(shellIcons.get(categoryOf(job.filename).extension)),
+    job.can_rename,
   ]);
+}
+
+/**
+ * The rows somebody has ticked, by id, and the last one they ticked.
+ *
+ * Only ever rows that can be seen. One hidden by a search is let go of: a
+ * button that stops a download nobody can see it is about is a trap.
+ */
+const picked = new Set();
+let lastPicked = null;
+
+/** The ids on screen that can be ticked, top to bottom. */
+const pickable = () =>
+  [...$("jobs").children].map(idOf).filter((id) => jobNow(id) && !jobNow(id).already);
+
+/** Ticks a row or unticks it. With `through`, everything from the last one. */
+function pick(id, on, { through = false } = {}) {
+  const rows = pickable();
+  const [from, to] = [rows.indexOf(lastPicked), rows.indexOf(id)];
+  const run = through && from >= 0 && to >= 0 ? rows.slice(Math.min(from, to), Math.max(from, to) + 1) : [id];
+  for (const one of run) {
+    if (on) picked.add(one);
+    else picked.delete(one);
+  }
+  lastPicked = id;
+  renderPicked();
+}
+
+function pickNone() {
+  picked.clear();
+  lastPicked = null;
+  renderPicked();
+}
+
+/** The downloads that are ticked, in the order they are listed. */
+const pickedJobs = () => pickable().filter((id) => picked.has(id)).map(jobNow);
+
+const canPause = (job) => ["running", "queued", "reconnecting"].includes(job.state);
+const canResume = (job) => ["paused", "failed"].includes(job.state);
+
+/** Shows what is ticked, on the rows and above them. */
+function renderPicked() {
+  const jobs = pickedJobs();
+  picked.clear();
+  for (const job of jobs) picked.add(job.id);
+
+  for (const [id, card] of cards) {
+    card.el.classList.toggle("is-picked", picked.has(id));
+    if (card.tick) card.tick.checked = picked.has(id);
+  }
+  // Every box shows while one is ticked, so the next is not a hunt.
+  $("jobs").classList.toggle("is-picking", picked.size > 0);
+  const bar = $("picked");
+  if (bar.hidden !== (picked.size === 0)) {
+    // The rows stay where they are while the bar comes and goes above them:
+    // the next one to be ticked is already under the mouse.
+    const list = $("jobs");
+    const was = list.getBoundingClientRect().top;
+    bar.hidden = picked.size === 0;
+    list.closest("main").scrollBy({ top: list.getBoundingClientRect().top - was, behavior: "instant" });
+  }
+  if (!jobs.length) return;
+
+  $("picked-count").textContent = `${jobs.length} selected`;
+  $("picked-pause").hidden = !jobs.some(canPause);
+  $("picked-resume").hidden = !jobs.some(canResume);
+  // Not while it is open, or it would close under the pointer.
+  const queue = $("picked-queue");
+  queue.hidden = queues.length === 0;
+  if (document.activeElement !== queue) {
+    fillQueueOptions(queue, null);
+    const ask = document.createElement("option");
+    ask.value = "ask";
+    ask.textContent = "Move to queue…";
+    ask.hidden = true;
+    queue.append(ask);
+    queue.value = "ask";
+  }
+}
+
+/** Stops the ticked downloads for good, after saying what that throws away. */
+async function cancelPicked() {
+  const jobs = pickedJobs();
+  const isOne = (job) => Boolean(job.torrent) || isTorrent(job.url);
+  const lost = jobs.filter((job) => !isOne(job)).reduce((sum, job) => sum + job.downloaded, 0);
+  const what = jobs.length === 1 ? jobs[0].filename : `these ${jobs.length} downloads`;
+  const kept = jobs.some(isOne) ? " What torrents have downloaded stays in its folder." : "";
+  const sure = await confirmDialog(
+    lost
+      ? `Stop ${what} and delete the ${bytes(lost)} downloaded so far?${kept} Pausing keeps it.`
+      : `Stop ${what}?${kept}`,
+    { confirm: lost ? "Stop and delete" : "Stop" },
+  );
+  if (!sure) return;
+  const ids = jobs.map((job) => job.id);
+  try {
+    // All at once first. Cancelled one by one, each would make room for the
+    // next of them to start and be cancelled in its turn.
+    await invoke("pause_these", { ids });
+    for (const id of ids) await invoke("cancel_job", { id });
+  } catch (error) {
+    toast(String(error), true);
+  }
+  pickNone();
+  refresh();
+}
+
+/** Puts the ticked downloads before all the others, in the order they are in. */
+function pickedToTop() {
+  const all = ordered((latest.jobs ?? []).filter((job) => working(job) && !dismissed.has(job.id)));
+  const ids = all.map((job) => job.id);
+  commitOrder([...ids.filter((id) => picked.has(id)), ...ids.filter((id) => !picked.has(id))]);
+}
+
+/** The tile for a row, with the box that ticks it. */
+function pickTile(job, card) {
+  const wrap = document.createElement("div");
+  wrap.className = "job-tile";
+  const tick = document.createElement("input");
+  tick.type = "checkbox";
+  tick.className = "job-pick";
+  tick.dataset.key = "pick";
+  tick.title = "Select this download. Hold Shift to select up to here.";
+  tick.setAttribute("aria-label", `Select ${job.filename}`);
+  tick.checked = picked.has(job.id);
+  tick.onclick = (event) => pick(job.id, tick.checked, { through: event.shiftKey });
+  card.tick = tick;
+  wrap.append(fileTile(job.filename), tick);
+  return wrap;
+}
+
+/** Asks for another name, and has the engine use it from here on. */
+async function askForName(job) {
+  const name = await askFor("A new name for this file:", {
+    value: job.filename,
+    confirm: "Rename",
+    // The part somebody means to change. The rest says which program opens it.
+    upTo: job.filename.lastIndexOf("."),
+  });
+  if (name && name !== job.filename) await act("rename_job", { id: job.id, filename: name });
 }
 
 /** The row for a download, up to date. */
 function cardFor(job) {
   let card = cards.get(job.id);
   if (!card) {
-    card = { el: document.createElement("div"), shape: null, paint: null };
+    card = { el: document.createElement("div"), shape: null, paint: null, tick: null };
     card.el.className = "job";
     card.el.dataset.id = String(job.id);
     cards.set(job.id, card);
@@ -678,7 +845,8 @@ function cardFor(job) {
     const held = card.el.contains(document.activeElement)
       ? document.activeElement.dataset.key
       : undefined;
-    card.paint = fillCard(card.el, job);
+    card.tick = null;
+    card.paint = fillCard(card.el, job, card);
     card.shape = shape;
     if (held) card.el.querySelector(`[data-key="${held}"]`)?.focus({ preventScroll: true });
   }
@@ -766,7 +934,7 @@ function jobFacts(job) {
  * Handlers ask `jobNow` for anything that moves: `job` here is the download
  * as it was when the row was built, which may be some time ago.
  */
-function fillCard(card, job) {
+function fillCard(card, job, kept) {
   const failed = job.state === "failed";
   const seeding = job.torrent?.seeding === true;
   const choosing = job.torrent?.choosing === true;
@@ -781,6 +949,17 @@ function fillCard(card, job) {
   name.className = "job-name";
   name.textContent = job.filename;
   name.title = job.url;
+
+  const title = document.createElement("div");
+  title.className = "job-title";
+  title.append(name);
+  if (job.can_rename) {
+    const rename = iconOnlyButton("pencil", "Rename");
+    rename.classList.add("job-rename");
+    rename.dataset.key = "rename";
+    rename.onclick = () => askForName(now());
+    title.append(rename);
+  }
 
   const progress = document.createElement("div");
   progress.className = "job-progress";
@@ -914,7 +1093,7 @@ function fillCard(card, job) {
     foot.append(dismissButton(job, "Take this off the list. It stays in History, bytes and all."));
   }
 
-  main.append(name, progress, foot);
+  main.append(title, progress, foot);
 
   if (job.error) {
     const error = document.createElement("div");
@@ -978,7 +1157,7 @@ function fillCard(card, job) {
   };
   controls.append(cancel);
 
-  card.replaceChildren(fileTile(job.filename), main, controls);
+  card.replaceChildren(pickTile(job, kept), main, controls);
   if (pane?.id === job.id) card.append(pane.el);
 
   let said = "";
@@ -1189,6 +1368,8 @@ function doneRow(job) {
     );
 
   row.append(tick, name, meta, check, open);
+  row.title = "Drag it into a folder or a chat to copy the file there";
+  carries(row, `${job.output_dir}\\${job.filename}`);
   if (job.note) {
     const note = document.createElement("span");
     note.className = "note";
@@ -1245,6 +1426,7 @@ function renderJobs(jobs) {
   for (const id of cards.keys()) {
     if (!live.some((job) => job.id === id)) cards.delete(id);
   }
+  if (picked.size) renderPicked();
 
   // With nothing running, the panel below already says to drop a file or
   // paste a URL, so saying it again here would be the same sentence twice.
@@ -1254,7 +1436,7 @@ function renderJobs(jobs) {
   $("jobs").classList.toggle("can-drag", live.length > 1 && !listFilter);
 
   // Of every download, whatever the search is showing: "all" means all.
-  $("pause-all").hidden = !jobs.some((job) => ["running", "queued", "reconnecting"].includes(job.state));
+  $("pause-all").hidden = !jobs.some((job) => canPause(job));
   $("resume-all").hidden = !jobs.some((job) => job.state === "paused" && !job.already);
 
   renderLanded(jobs);
@@ -1421,6 +1603,8 @@ const idOf = (el) => Number(el.dataset.id);
 $("jobs").addEventListener("pointerdown", (press) => {
   const row = press.target.closest(".job");
   if (press.button !== 0 || !row || !$("jobs").classList.contains("can-drag")) return;
+  // Held down, these pick the row out instead of picking it up.
+  if (press.ctrlKey || press.shiftKey) return;
   // Things in a row that are for something else, text to be copied included.
   if (press.target.closest("button, select, input, a, .job-error, .job-note, .job-pane")) return;
   press.preventDefault();
@@ -1521,6 +1705,50 @@ $("jobs").addEventListener("pointerdown", (press) => {
   window.addEventListener("keydown", onKey, true);
 });
 
+// Ctrl and Shift on a row do what they do on a file in Explorer.
+$("jobs").addEventListener("mousedown", (press) => {
+  // Which would otherwise select the words between the two rows.
+  if (press.shiftKey && !press.target.closest("input, select, .job-error, .job-note")) press.preventDefault();
+});
+$("jobs").addEventListener("click", (event) => {
+  if (!event.ctrlKey && !event.shiftKey) return;
+  const row = event.target.closest(".job");
+  if (!row || event.target.closest("button, select, input, a, .job-pane")) return;
+  const id = idOf(row);
+  if (!pickable().includes(id)) return;
+  pick(id, event.shiftKey || !picked.has(id), { through: event.shiftKey });
+});
+
+document.addEventListener("keydown", (event) => {
+  if ($("panel-active").hidden || document.querySelector(".modal-overlay:not([hidden])")) return;
+  if (event.key === "Escape" && picked.size && !dragging) pickNone();
+  if (event.key.toLowerCase() !== "a" || !event.ctrlKey || event.altKey || event.shiftKey) return;
+  // In a field it means the words in the field.
+  if (event.target.closest?.('input:not([type="checkbox"]), textarea')) return;
+  const rows = pickable();
+  if (!rows.length) return;
+  event.preventDefault();
+  for (const id of rows) picked.add(id);
+  renderPicked();
+});
+
+const pickedIds = () => pickedJobs().map((job) => job.id);
+$("picked-pause").addEventListener("click", () => act("pause_these", { ids: pickedIds() }));
+$("picked-resume").addEventListener("click", () => act("resume_these", { ids: pickedIds() }));
+$("picked-top").addEventListener("click", pickedToTop);
+$("picked-cancel").addEventListener("click", cancelPicked);
+$("picked-none").addEventListener("click", pickNone);
+$("picked-queue").addEventListener("change", async (event) => {
+  const queue = event.target.value === "" ? null : Number(event.target.value);
+  event.target.blur();
+  try {
+    for (const id of pickedIds()) takeQueues(await invoke("assign_queue", { id, queue }));
+  } catch (error) {
+    toast(String(error), true);
+  }
+  refresh();
+});
+
 // The same thing without a mouse: Alt and an arrow, from anything in the row.
 $("jobs").addEventListener("keydown", (event) => {
   const row = event.target.closest(".job");
@@ -1537,6 +1765,46 @@ $("jobs").addEventListener("keydown", (event) => {
   held.focus({ preventScroll: true });
   row.scrollIntoView({ block: "nearest" });
 });
+
+// ------------------------------------------------- dragging a file out
+
+/** True while a finished file is being carried, and for a moment after. */
+let carrying = false;
+
+/**
+ * Lets a row be dragged out of the window as the file it stands for.
+ *
+ * Only the first few pixels happen here. Windows does the carrying, and tells
+ * the page nothing until it is over -- not even that the button came up.
+ */
+function carries(row, path) {
+  row.classList.add("can-carry");
+  row.addEventListener("pointerdown", (press) => {
+    if (press.button !== 0 || press.target.closest("button, input, a, summary, pre")) return;
+    const stop = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+    };
+    const onMove = async (event) => {
+      if (Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY) < 6) return;
+      stop();
+      carrying = true;
+      try {
+        await invoke("drag_out", { path });
+      } catch (error) {
+        toast(String(error), true);
+      }
+      // Dropped back on this window, the page hears of it after the answer.
+      setTimeout(() => (carrying = false), 300);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+  });
+  // The browser's own, which would carry the words in the row.
+  row.addEventListener("dragstart", (event) => event.preventDefault());
+}
 
 // --------------------------------------------------------- inside a torrent
 
@@ -1884,6 +2152,7 @@ function renderSettings(settings, force = false) {
   $("seed-upload-limit").value = String(settings.seed_upload_limit_bytes_per_sec ?? 0);
   showSeedTargets();
   $("sort-into-folders").checked = settings.sort_into_folders ?? true;
+  $("wake-for-schedule").checked = settings.wake_for_schedule ?? true;
   $("scan-downloads").checked = settings.scan_downloads ?? true;
   $("extract-zips").checked = settings.extract_zips ?? false;
   $("web-interface").checked = settings.web_interface ?? false;
@@ -2183,6 +2452,7 @@ function hideActivity() {
   // to the run that just ended, and keeping them would make the next one
   // look as though it began halfway through.
   history.length = 0;
+  top.speed = 0;
   $("stat-peak").textContent = rate(0);
 
   const card = $("activity");
@@ -2791,6 +3061,7 @@ async function saveSettings(overrides = {}) {
     seed_minutes: Number($("seed-minutes").value),
     seed_upload_limit_bytes_per_sec: Number($("seed-upload-limit").value),
     sort_into_folders: $("sort-into-folders").checked,
+    wake_for_schedule: $("wake-for-schedule").checked,
     scan_downloads: $("scan-downloads").checked,
     extract_zips: $("extract-zips").checked,
     web_interface: $("web-interface").checked,
@@ -3330,6 +3601,7 @@ function historyRow(job) {
   actions.append(folder, overflowMenu(historyMenuItems(job, outcome)));
 
   row.append(status, main, actions);
+  if (outcome === "completed") carries(row, historyPath(job));
   row.addEventListener("click", (event) => {
     // A click in the details pane is someone reading it, not picking a row.
     if (event.target.closest(".hdetails")) return;
@@ -4363,6 +4635,11 @@ const dropzone = $("dropzone");
 for (const name of ["dragenter", "dragover"]) {
   window.addEventListener(name, (event) => {
     event.preventDefault();
+    // One of its own files, on the way out. It has that one.
+    if (carrying) {
+      event.dataTransfer.dropEffect = "none";
+      return;
+    }
     dropzone.classList.add("is-over");
   });
 }
@@ -4405,6 +4682,7 @@ async function startDroppedFiles(files) {
 }
 
 window.addEventListener("drop", async (event) => {
+  if (carrying) return;
   const files = [...(event.dataTransfer?.files ?? [])];
   if (files.length) {
     await startDroppedFiles(files);
@@ -4434,6 +4712,7 @@ for (const id of [
   "seed-minutes",
   "seed-upload-limit",
   "sort-into-folders",
+  "wake-for-schedule",
   "scan-downloads",
   "extract-zips",
   "web-port",
@@ -4668,11 +4947,15 @@ function confirmDialog(message, { confirm = "Confirm", rememberKey } = {}) {
     // either way, so ticking it on a one-off question silently did nothing.
     $("confirm-remember-row").hidden = !rememberKey;
     overlay.hidden = false;
+    // Off whatever was pressed to get here, which Enter would press again,
+    // and onto the answer that changes nothing.
+    cancelBtn.focus();
 
     const finish = (confirmed) => {
       overlay.hidden = true;
       cancelBtn.removeEventListener("click", onCancel);
       okBtn.removeEventListener("click", onOk);
+      document.removeEventListener("keydown", onKey, true);
       if (confirmed && rememberKey && remember.checked) {
         try {
           localStorage.setItem(rememberKey, "1");
@@ -4684,6 +4967,13 @@ function confirmDialog(message, { confirm = "Confirm", rememberKey } = {}) {
     };
     const onCancel = () => finish(false);
     const onOk = () => finish(true);
+    const onKey = (event) => {
+      if (event.key !== "Escape") return;
+      // This, and not what is behind it as well.
+      event.stopPropagation();
+      onCancel();
+    };
+    document.addEventListener("keydown", onKey, true);
     cancelBtn.addEventListener("click", onCancel);
     okBtn.addEventListener("click", onOk);
   });
@@ -4696,7 +4986,7 @@ function confirmDialog(message, { confirm = "Confirm", rememberKey } = {}) {
  * cannot be styled, cannot say what shape the answer should take, and is
  * a poor place to paste sixty-four characters into.
  */
-function askFor(message, { placeholder = "", value = "", confirm = "OK", extra = null } = {}) {
+function askFor(message, { placeholder = "", value = "", confirm = "OK", extra = null, upTo = 0 } = {}) {
   return new Promise((resolve) => {
     const overlay = $("ask-modal");
     const field = $("ask-input");
@@ -4723,6 +5013,7 @@ function askFor(message, { placeholder = "", value = "", confirm = "OK", extra =
     overlay.hidden = false;
     field.focus();
     field.select();
+    if (upTo > 0) field.setSelectionRange(0, upTo);
 
     const finish = (answer) => {
       overlay.hidden = true;
@@ -4962,7 +5253,6 @@ setInterval(() => {
   const flat = history.every((sample) => sample === 0);
   if (flat && graphWasFlat) return;
   graphWasFlat = flat;
-  $("stat-peak").textContent = rate(Math.max(...history, 0));
   drawGraph();
 }, 500);
 
@@ -5100,6 +5390,16 @@ function renderSchedule() {
 
     now.append(headline, why);
   }
+
+  // Windows has the last word on this, so where it says no, so does this.
+  const [plugged, battery] = scheduleNow?.wake_allowed ?? [true, true];
+  $("wake-note").textContent = !plugged && !battery
+    ? "Windows is set not to allow this. Turn on “Allow wake timers” in its power options."
+    : !battery
+      ? "Only while it is plugged in, and only from sleep: Windows does not allow it on battery."
+      : !plugged
+        ? "Windows is set to allow this only on battery. “Allow wake timers” is in its power options."
+        : "Only from sleep. A PC that is shut down stays off.";
 
   const list = $("schedule-list");
   list.replaceChildren(

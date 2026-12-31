@@ -25,6 +25,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 mod autostart;
 mod batch;
 mod clipboard;
+mod dragout;
 mod fileicon;
 mod notices;
 mod opened;
@@ -737,6 +738,26 @@ async fn resume_all(state: State<'_, AppState>) -> Result<(), String> {
     status_reply(state.request(Request::ResumeAll).await).map(drop)
 }
 
+/// Holds the ones picked out of the list.
+#[tauri::command]
+async fn pause_these(state: State<'_, AppState>, ids: Vec<u64>) -> Result<(), String> {
+    let ids = ids.into_iter().map(JobId).collect();
+    status_reply(state.request(Request::PauseThese { ids }).await).map(drop)
+}
+
+/// Starts the ones picked out of the list.
+#[tauri::command]
+async fn resume_these(state: State<'_, AppState>, ids: Vec<u64>) -> Result<(), String> {
+    let ids = ids.into_iter().map(JobId).collect();
+    status_reply(state.request(Request::ResumeThese { ids }).await).map(drop)
+}
+
+/// Calls a download something else, whether or not it is under way.
+#[tauri::command]
+async fn rename_job(state: State<'_, AppState>, id: u64, filename: String) -> Result<(), String> {
+    state.simple(Request::Rename { id: JobId(id), filename }).await
+}
+
 /// Points a download at a new address without losing what it has.
 ///
 /// Headers are optional and separate, because a signed link and the cookie
@@ -986,6 +1007,21 @@ fn reveal(path: String) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Lets a finished file be dragged out of the window, until it is dropped.
+#[tauri::command]
+async fn drag_out(app: AppHandle, path: String) -> Result<bool, String> {
+    let path = std::path::PathBuf::from(path);
+    if !path.exists() {
+        return Err("That file has been moved or deleted since.".into());
+    }
+    let (tell, told) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tell.send(dragout::carry(&path));
+    })
+    .map_err(|error| error.to_string())?;
+    told.await.map_err(|error| error.to_string())?
+}
+
 /// Opens the page of Windows' settings where a person says which program their
 /// links open in. Windows keeps that choice to itself: no program may make it.
 #[tauri::command]
@@ -1152,6 +1188,10 @@ fn main() {
             pause_job,
             pause_all,
             resume_all,
+            pause_these,
+            resume_these,
+            rename_job,
+            drag_out,
             refresh_link,
             queues,
             delete_file,

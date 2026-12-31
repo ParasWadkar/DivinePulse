@@ -71,6 +71,7 @@ window.__REPLIES__ = {
       auto_update: true,
       max_concurrent_downloads: 4,
       sort_into_folders: true,
+      wake_for_schedule: true,
       speed_limit_bytes_per_sec: 0,
       torrent_port: 51413,
       torrent_forward_port: true,
@@ -93,7 +94,7 @@ window.__REPLIES__ = {
   browsers: [],
   sidecars: [],
   credentials: [],
-  bandwidth_rules: { rules: [], now: { weekday: 0, minute_of_day: 600, action: null, until: null } },
+  bandwidth_rules: { rules: [], now: { weekday: 0, minute_of_day: 600, action: null, until: null, wake_allowed: [true, false] } },
   browser_setup: null,
 };
 

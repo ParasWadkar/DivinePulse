@@ -29,6 +29,7 @@ use idm_ipc::{IpcServer, SessionToken};
 use idm_net::download::{
     DownloadConfig, DownloadError, Progress, download_with_progress, sanitise_filename,
 };
+use idm_net::place::{RenameError, move_working_files};
 use tokio::sync::Mutex;
 
 struct JobRecord {
@@ -139,6 +140,20 @@ impl JobRecord {
                 JobState::Queued | JobState::Reconnecting => true,
                 _ => false,
             }
+    }
+
+    /// Whether this one may be given another name.
+    ///
+    /// Only what this engine writes under a name of its own choosing. A
+    /// torrent's files are named by the torrent. A stream and a video are put
+    /// together from parts named after the whole, by something that would
+    /// start again if it could not find them.
+    fn can_be_renamed(&self) -> bool {
+        self.status.already.is_none()
+            && self.video_at.is_none()
+            && !matches!(self.status.state, JobState::Completed | JobState::Cancelled)
+            && !matches!(self.stage, Stage::Supervised | Stage::Finishing)
+            && Stage::of(&self.config.url) == Stage::Fetching
     }
 
     /// Stops it where it is, until somebody says otherwise.
@@ -335,6 +350,9 @@ struct Inner {
     /// handover, and reading the clock and walking the rules there would
     /// put both on the path of starting every download.
     in_force: Mutex<crate::schedule::Action>,
+    /// The fastest everything together has gone since there was last nothing
+    /// to do.
+    top_speed: Mutex<TopSpeed>,
     /// What has been used of the data allowance, and when downloads may go on
     /// if it was all of it.
     allowance: Mutex<crate::allowance::Allowance>,
@@ -511,6 +529,7 @@ impl Engine {
                 // had its first look, which is the behaviour from before
                 // schedules existed.
                 in_force: Mutex::new(crate::schedule::Action::Limit(starting_limit)),
+                top_speed: Mutex::default(),
                 vault: Arc::new(idm_core::win::credentials::WindowsVault),
                 settings_saved: tokio::sync::watch::Sender::new(()),
             }),
@@ -915,6 +934,7 @@ impl Engine {
             // the window asks.
             queue_name: None,
             already: already.clone(),
+            can_rename: false,
         };
 
         self.join_the_list(
@@ -1252,6 +1272,7 @@ impl Engine {
             // the window asks.
             queue_name: None,
             already: None,
+            can_rename: false,
         };
 
         self.inner.claimed.lock().await.insert(destination.clone());
@@ -1390,6 +1411,7 @@ impl Engine {
                 // is running again and `record_torrent` hears from it.
                 torrent: None,
                 already,
+                can_rename: false,
             };
 
             // The destination it was already using, so a new download
@@ -1477,6 +1499,7 @@ impl Engine {
         // Filled in here rather than stored on the job, so renaming a queue
         // shows up on everything in it without touching a single record.
         for job in &mut listed {
+            job.can_rename = jobs.get(&job.id).is_some_and(JobRecord::can_be_renamed);
             if let Some(view) = job.torrent.as_mut() {
                 // The whole list only while somebody is being asked about
                 // it. See `TorrentView::files`.
@@ -1571,6 +1594,11 @@ impl Engine {
         outcome
     }
 
+    /// The fastest downloading has gone, up to this moment.
+    pub async fn top_speed(&self) -> TopSpeed {
+        read_top_speed(&self.inner).await
+    }
+
     /// Everything about stopping a download that is not in its record.
     async fn settle_held(&self, id: JobId) {
         // The question goes with the task that was waiting on it. Left
@@ -1597,11 +1625,11 @@ impl Engine {
     ///
     /// All of it marked under one hold of the lock, so that no slot is ever
     /// seen to be free while there is still something to put in it.
-    async fn pause_all(&self) -> Response {
+    async fn pause_all(&self, wanted: impl Fn(JobId) -> bool) -> Response {
         let held: Vec<JobId> = {
             let mut jobs = self.inner.jobs.lock().await;
             jobs.iter_mut()
-                .filter(|(_, job)| job.can_be_held())
+                .filter(|(id, job)| wanted(**id) && job.can_be_held())
                 .map(|(id, job)| {
                     job.hold();
                     *id
@@ -1611,6 +1639,8 @@ impl Engine {
         for id in held {
             self.settle_held(id).await;
         }
+        // For what was not asked to stop, where only some were.
+        pump(Arc::clone(&self.inner)).await;
         self.status(None).await
     }
 
@@ -1618,13 +1648,11 @@ impl Engine {
     ///
     /// Marked together and only then offered slots, or the first one looked
     /// at would start rather than the one at the top.
-    async fn resume_all(&self) -> Response {
+    async fn resume_all(&self, wanted: impl Fn(JobId, JobState) -> bool) -> Response {
         let going: Vec<JobId> = {
             let mut jobs = self.inner.jobs.lock().await;
             jobs.iter_mut()
-                .filter(|(_, job)| {
-                    job.status.state == JobState::Paused && job.status.already.is_none()
-                })
+                .filter(|(id, job)| wanted(**id, job.status.state) && job.status.already.is_none())
                 .map(|(id, job)| {
                     job.go_on();
                     *id
@@ -1636,6 +1664,95 @@ impl Engine {
         }
         pump(Arc::clone(&self.inner)).await;
         self.status(None).await
+    }
+
+    /// Calls a download something else, whether or not it is under way.
+    async fn rename(&self, id: JobId, filename: String) -> Response {
+        let Some(wanted) = sanitise_filename(&filename) else {
+            return Response::Rejected { reason: "a file cannot be called that".into() };
+        };
+        // One that has a slot and no file yet is asking the server about it,
+        // which is over in a moment. Stopping it instead would ask twice, and
+        // some links are only good for once.
+        for _ in 0..RENAME_TRIES {
+            if let Some(answer) = self.rename_now(id, &wanted).await {
+                return answer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Response::Rejected {
+            reason: "the server has not answered yet, so there is no file to rename. Try again \
+                     once it is downloading, or pause it first"
+                .into(),
+        }
+    }
+
+    /// Does it if it can be done at this moment. `None` says ask again.
+    async fn rename_now(&self, id: JobId, wanted: &str) -> Option<Response> {
+        let refused = |reason: String| Some(Response::Rejected { reason });
+        let mut jobs = self.inner.jobs.lock().await;
+        let Some(job) = jobs.get_mut(&id) else {
+            return refused(format!("no such job: {id}"));
+        };
+        if !job.can_be_renamed() {
+            return refused("that download cannot be renamed now".into());
+        }
+        let old = job.status.filename.clone();
+        // Renaming a film to its title is not asking for a file nothing opens.
+        let name = match old.rsplit_once('.') {
+            Some((_, extension)) if has_extension(&old) && !has_extension(wanted) => {
+                format!("{wanted}.{extension}")
+            }
+            _ => wanted.to_owned(),
+        };
+        if name == old {
+            return Some(Response::Accepted { id });
+        }
+
+        let dir = job.config.output_dir.clone();
+        let (from, to) = (dir.join(&old), dir.join(&name));
+        // Held until the files have moved, so that no new download can be
+        // given the name in between.
+        let mut claimed = self.inner.claimed.lock().await;
+        // To Windows these are one name, and the file in the way is its own.
+        let only_the_case = old.to_lowercase() == name.to_lowercase();
+        if !only_the_case && (claimed.contains(&to) || to.exists() || has_part_file(&to)) {
+            return refused(format!("there is already a file called {name} in that folder"));
+        }
+
+        let moved = if job.status.state == JobState::Running {
+            match job.config.place.rename(&to) {
+                Err(RenameError::TooSoon) => return None,
+                moved => moved,
+            }
+        } else if job.status.state == JobState::Queued && !job.waiting {
+            // Handed a slot, with its old name in hand, and not begun.
+            return None;
+        } else {
+            move_working_files(&from, &to).map_err(RenameError::from)
+        };
+        if let Err(error) = moved {
+            return refused(format!("the file could not be renamed: {error}"));
+        }
+
+        if job.claimed.is_some() {
+            claimed.remove(&from);
+            claimed.insert(to.clone());
+            job.claimed = Some(to);
+        }
+        job.status.filename.clone_from(&name);
+        job.config.filename = Some(name.clone());
+        drop(claimed);
+        drop(jobs);
+
+        // With the row as well, or a restart would look for the bytes under
+        // the old name, find none, and begin again.
+        if let Some((store, row)) = row_of(&self.inner, id).await
+            && let Err(error) = store.set_job_destination(row, &name, &dir.display().to_string())
+        {
+            tracing::warn!(%error, "could not record a download's new name");
+        }
+        Some(Response::Accepted { id })
     }
 
     /// Points a download at a new address, keeping the bytes it already has.
@@ -1839,6 +1956,9 @@ impl Engine {
     }
 }
 
+/// How many tenths of a second a new name waits for a download to have a file.
+const RENAME_TRIES: u32 = 50;
+
 /// How long a running download may move no bytes before it is treated as
 /// disconnected.
 ///
@@ -1921,6 +2041,54 @@ const COUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// How often the count is written down while it is changing.
 const RECORD_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// The fastest downloading has gone, from the first download being asked for
+/// to the last one being over.
+///
+/// Kept here and not in the window. The window is told nothing while it is
+/// hidden, which is most of a long download, and what it can work out for
+/// itself is the top of the minute it has a graph of.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct TopSpeed {
+    pub bytes_per_sec: f64,
+    /// Which stretch of downloading it belongs to. Another number is another
+    /// stretch, and nothing seen before it counts.
+    pub run: u64,
+    going: bool,
+}
+
+impl TopSpeed {
+    /// Takes one reading. `going` is whether anything is unfinished: a pause
+    /// is not an end.
+    fn saw(&mut self, going: bool, bytes_per_sec: f64) {
+        if going && !self.going {
+            *self = Self { run: self.run + 1, ..Self::default() };
+        }
+        self.going = going;
+        self.bytes_per_sec = self.bytes_per_sec.max(bytes_per_sec);
+    }
+}
+
+async fn read_top_speed(inner: &Inner) -> TopSpeed {
+    let (going, now) = {
+        let jobs = inner.jobs.lock().await;
+        let unfinished = |job: &&JobRecord| {
+            job.status.already.is_none()
+                && !matches!(
+                    job.status.state,
+                    JobState::Completed | JobState::Failed | JobState::Cancelled
+                )
+        };
+        let running = jobs.values().filter(|job| job.status.state == JobState::Running);
+        (
+            jobs.values().any(|job| unfinished(&job)),
+            running.map(|job| job.status.bytes_per_sec).sum(),
+        )
+    };
+    let mut top = inner.top_speed.lock().await;
+    top.saw(going, now);
+    *top
+}
+
 /// Counts everything downloaded, and stops it when the allowance is used up.
 ///
 /// Counted whether or not there is an allowance, so that setting one half way
@@ -1937,6 +2105,9 @@ fn start_counting_data(inner: Arc<Inner>) {
         let mut recorded = *inner.allowance.lock().await;
         let mut recorded_at = std::time::Instant::now();
         loop {
+            // On the same clock because it is the same question, how much
+            // came in this second.
+            read_top_speed(&inner).await;
             let (limit, hours) = {
                 let settings = inner.settings.lock().await;
                 (settings.data_allowance_bytes, settings.data_allowance_hours)
@@ -2267,7 +2438,8 @@ fn start_progress_writer(inner: Arc<Inner>) {
 /// often enough to be in time for a download that has just begun.
 const STAY_AWAKE_TICK: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Keeps the machine from going to sleep under a download.
+/// Keeps the machine from going to sleep under a download, and has it woken
+/// for one that is waiting for its hour.
 fn start_staying_awake(inner: Arc<Inner>) {
     // No runtime, nothing running: see `start_stall_watchdog`.
     if tokio::runtime::Handle::try_current().is_err() {
@@ -2275,9 +2447,23 @@ fn start_staying_awake(inner: Arc<Inner>) {
     }
     tokio::spawn(async move {
         let mut awake = idm_core::win::power::StayAwake::default();
+        let mut wake = idm_core::win::power::WakeTimer::default();
         let mut tick = tokio::time::interval(STAY_AWAKE_TICK);
+        let mut looked = std::time::SystemTime::now();
         loop {
             tick.tick().await;
+            // The clock has gone on without this task, so the machine has
+            // been asleep. Whatever the schedule was sleeping on may have
+            // been counted from before that, and an unattended machine is
+            // given two minutes before it goes back to sleep.
+            let now = std::time::SystemTime::now();
+            if now.duration_since(looked).is_ok_and(|gap| gap > STAY_AWAKE_TICK * 3) {
+                inner.rules_changed.notify_one();
+            }
+            looked = now;
+            if let Err(error) = wake.set(when_to_wake(&inner).await) {
+                tracing::warn!(%error, "could not have the machine woken for the schedule");
+            }
             let wanted = inner.jobs.lock().await.values().any(JobRecord::keeps_awake);
             if let Err(error) = awake.set(wanted) {
                 // Asked again at the next tick. Nothing else depends on it.
@@ -2285,6 +2471,29 @@ fn start_staying_awake(inner: Arc<Inner>) {
             }
         }
     });
+}
+
+/// When the machine should be woken, if it goes to sleep before then.
+///
+/// At the end of a window that is holding downloads back, for a download that
+/// is held back by nothing else.
+async fn when_to_wake(inner: &Inner) -> Option<std::time::SystemTime> {
+    if !inner.settings.lock().await.wake_for_schedule {
+        return None;
+    }
+    let (now, second) = crate::schedule::now_to_the_second();
+    let minutes = crate::schedule::next_start(now, &inner.rules.lock().await)?;
+    let queues = inner.queues.lock().await.clone();
+    let waited_for = inner.jobs.lock().await.values().any(|job| {
+        job.waiting
+            && job.status.state == JobState::Queued
+            && job
+                .queue
+                .and_then(|id| crate::queues::find(&queues, id))
+                .is_none_or(|queue| queue.enabled)
+    });
+    let seconds = u64::from(minutes) * 60 - u64::from(second.min(59));
+    waited_for.then(|| std::time::SystemTime::now() + std::time::Duration::from_secs(seconds))
 }
 
 fn start_stall_watchdog(inner: Arc<Inner>) {
@@ -3336,6 +3545,7 @@ async fn run_ftp(
     let mut options = idm_net::ftp::FtpOptions::new(config.output_dir.clone());
     options.filename = config.filename.clone();
     options.limiter = config.fetch.limiter.clone();
+    options.place = Arc::clone(&config.place);
 
     let progress_inner = Arc::clone(inner);
     let report = idm_net::ftp::download(&config.url, &options, move |done, total| {
@@ -3357,6 +3567,7 @@ async fn run_sftp(
     let mut options = idm_net::sftp::SftpOptions::new(config.output_dir.clone());
     options.filename = config.filename.clone();
     options.limiter = config.fetch.limiter.clone();
+    options.place = Arc::clone(&config.place);
     options.use_default_identities = true;
 
     let progress_inner = Arc::clone(inner);
@@ -3793,6 +4004,9 @@ async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
     if record.waiting || record.status.state != JobState::Queued {
         return;
     }
+    // This attempt's own. What the last one left in it is over.
+    config.place = Arc::default();
+    record.config.place = Arc::clone(&config.place);
     let task = {
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
@@ -4974,6 +5188,7 @@ impl Engine {
                 stopped: action == crate::schedule::Action::Stop,
                 from_a_rule: from_a_rule.is_some(),
                 changes_in: crate::schedule::next_change(now, &rules),
+                wake_allowed: idm_core::win::power::wake_allowed(),
             },
         }
     }
@@ -5519,8 +5734,16 @@ impl Handler for Engine {
             Request::Resume { id } => self.resume(id).await,
             Request::ResumeFromHistory { row_id, url } => self.resume_history(row_id, url).await,
             Request::Pause { id } => self.pause(id).await,
-            Request::PauseAll => self.pause_all().await,
-            Request::ResumeAll => self.resume_all().await,
+            Request::PauseAll => self.pause_all(|_| true).await,
+            Request::ResumeAll => self.resume_all(|_, state| state == JobState::Paused).await,
+            Request::PauseThese { ids } => self.pause_all(|id| ids.contains(&id)).await,
+            Request::ResumeThese { ids } => {
+                self.resume_all(|id, state| {
+                    matches!(state, JobState::Paused | JobState::Failed) && ids.contains(&id)
+                })
+                .await
+            }
+            Request::Rename { id, filename } => self.rename(id, filename).await,
             Request::RefreshUrl { id, url, referrer, cookies } => {
                 self.refresh_url(id, url, referrer, cookies).await
             }
@@ -5714,6 +5937,7 @@ mod tests {
             torrent: None,
             queue_name: None,
             already: None,
+            can_rename: false,
         };
         JobRecord {
             status,
@@ -6205,6 +6429,156 @@ mod tests {
         engine.handle(&desktop(), Request::ResumeAll).await;
         assert_eq!((engine.outstanding().await, engine.waiting().await), (1, 2));
         assert!(!engine.inner.jobs.lock().await[&ids[2]].waiting, "the first in the list");
+    }
+
+    #[tokio::test]
+    async fn the_ones_picked_out_stop_and_start_and_no_others() {
+        let (_dir, engine) = engine();
+        set_limit(&engine, 2).await;
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            ids.push(one_job(&engine, &silent(name)).await);
+        }
+
+        // The slots go to the one that was left, and not to one that is about
+        // to be stopped as well.
+        let these = vec![ids[0], ids[1], ids[2]];
+        engine.handle(&desktop(), Request::PauseThese { ids: these }).await;
+        assert_eq!(states(&engine).await[..3], [JobState::Paused; 3]);
+        {
+            let jobs = engine.inner.jobs.lock().await;
+            assert_eq!(jobs[&ids[2]].stage, Stage::Idle, "it had no turn in between");
+            assert!(!jobs[&ids[3]].waiting, "and the one below it did");
+        }
+
+        // One that broke goes too, when it is asked for by hand.
+        engine.inner.jobs.lock().await.get_mut(&ids[1]).unwrap().status.state = JobState::Failed;
+        engine.handle(&desktop(), Request::ResumeThese { ids: vec![ids[1], ids[2]] }).await;
+        assert_eq!(states(&engine).await[0], JobState::Paused);
+        assert!(!states(&engine).await[1..].contains(&JobState::Paused));
+        assert!(!states(&engine).await[1..].contains(&JobState::Failed));
+    }
+
+    async fn rename(engine: &Arc<Engine>, id: JobId, name: &str) -> Response {
+        engine.handle(&desktop(), Request::Rename { id, filename: name.into() }).await
+    }
+
+    #[tokio::test]
+    async fn a_waiting_download_takes_its_bytes_along_to_a_new_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(idm_store::Store::open(&dir.path().join("state.sqlite3")).unwrap());
+        let engine = engine_with_store(dir.path(), Arc::clone(&store));
+        let id = one_job(&engine, &silent("IMG_1.mp4")).await;
+        let other = one_job(&engine, &silent("other.mp4")).await;
+        engine.handle(&desktop(), Request::PauseAll).await;
+        let folder = {
+            let jobs = engine.inner.jobs.lock().await;
+            assert!(jobs[&id].claimed.is_some());
+            jobs[&id].config.output_dir.clone()
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("IMG_1.mp4.idmpart"), b"half").unwrap();
+        std::fs::write(folder.join("IMG_1.mp4.idmjrn"), b"journal").unwrap();
+
+        // The extension is kept for whoever leaves it off.
+        assert!(matches!(rename(&engine, id, "holiday").await, Response::Accepted { .. }));
+        assert_eq!(std::fs::read(folder.join("holiday.mp4.idmpart")).unwrap(), b"half");
+        assert!(folder.join("holiday.mp4.idmjrn").exists());
+        assert!(!folder.join("IMG_1.mp4.idmpart").exists());
+        {
+            let jobs = engine.inner.jobs.lock().await;
+            assert_eq!(jobs[&id].status.filename, "holiday.mp4");
+            assert_eq!(jobs[&id].config.filename.as_deref(), Some("holiday.mp4"));
+            assert_eq!(jobs[&id].claimed.as_deref(), Some(&*folder.join("holiday.mp4")));
+        }
+        // What a restart would go looking for.
+        let names: Vec<String> =
+            store.unfinished_jobs().unwrap().into_iter().map(|job| job.filename).collect();
+        assert_eq!(names, ["holiday.mp4", "other.mp4"]);
+
+        // Not over another download, nor over a file, however it is spelt.
+        std::fs::write(folder.join("there.mp4"), b"").unwrap();
+        for taken in ["other.mp4", "there.mp4", ".."] {
+            let answer = rename(&engine, id, taken).await;
+            assert!(matches!(answer, Response::Rejected { .. }), "{taken}: {answer:?}");
+        }
+        assert!(matches!(rename(&engine, id, "Holiday.mp4").await, Response::Accepted { .. }));
+        // The old name is free again, and a folder is not a name.
+        let answer = rename(&engine, other, "..\\..\\IMG_1.mp4").await;
+        assert!(matches!(answer, Response::Accepted { .. }), "{answer:?}");
+        assert_eq!(
+            engine.inner.jobs.lock().await[&other].claimed.as_deref(),
+            Some(&*folder.join("IMG_1.mp4"))
+        );
+        // Nor for a page to do.
+        let theirs = Request::Rename { id, filename: "x.mp4".into() };
+        assert!(matches!(engine.handle(&browser(), theirs).await, Response::Rejected { .. }));
+    }
+
+    #[test]
+    fn what_something_else_names_is_not_offered_a_new_name() {
+        let can = |url: &str, change: fn(&mut JobRecord)| {
+            let mut job = gone_quiet(url, STALL_AFTER);
+            change(&mut job);
+            job.can_be_renamed()
+        };
+        let file = "https://example.invalid/disk.iso";
+        assert!(can(file, |_| {}));
+        assert!(can(file, |job| job.status.state = JobState::Paused));
+        assert!(can(file, |job| job.status.state = JobState::Failed));
+        assert!(!can("magnet:?xt=urn:btih:a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", |_| {}));
+        assert!(!can("https://example.invalid/live/index.m3u8", |job| job.stage = Stage::Idle));
+        assert!(!can(file, |job| job.stage = Stage::Supervised), "yt-dlp has it");
+        assert!(!can(file, |job| job.video_at = Some("D:\\a.mp4".into())));
+        assert!(!can(file, |job| job.stage = Stage::Finishing));
+        assert!(!can(file, |job| job.status.state = JobState::Completed));
+    }
+
+    #[test]
+    fn the_top_speed_is_of_the_whole_download_and_not_its_last_minute() {
+        let mut top = TopSpeed::default();
+        top.saw(true, 50.0);
+        for _ in 0..1000 {
+            top.saw(true, 3.0);
+        }
+        // Paused, or between two attempts.
+        top.saw(true, 0.0);
+        assert_eq!((top.bytes_per_sec, top.run), (50.0, 1));
+        // Over, and still there to be read; the next one starts from nothing.
+        top.saw(false, 0.0);
+        assert_eq!((top.bytes_per_sec, top.run), (50.0, 1));
+        top.saw(true, 2.0);
+        assert_eq!((top.bytes_per_sec, top.run), (2.0, 2));
+    }
+
+    #[tokio::test]
+    async fn the_machine_is_woken_for_a_download_waiting_on_the_schedule() {
+        let (_dir, engine) = engine();
+        let inner = &engine.inner;
+        // From now until a while from now, whatever time this is run at.
+        let now = crate::schedule::now().minute_of_day;
+        let day = crate::schedule::END_OF_DAY;
+        *inner.rules.lock().await = vec![crate::schedule::Rule {
+            id: 1,
+            days: 0b0111_1111,
+            start_minute: (now + day - 60) % day,
+            end_minute: (now + 120) % day,
+            action: crate::schedule::Action::Stop,
+        }];
+        *inner.in_force.lock().await = crate::schedule::Action::Stop;
+        assert_eq!(when_to_wake(inner).await, None, "nothing is waiting");
+
+        let id = one_job(&engine, &silent("a")).await;
+        let at = when_to_wake(inner).await.expect("something is");
+        let minutes = at.duration_since(std::time::SystemTime::now()).unwrap().as_secs() / 60;
+        assert!((118..=120).contains(&minutes), "{minutes}");
+
+        engine.handle(&desktop(), Request::Pause { id }).await;
+        assert_eq!(when_to_wake(inner).await, None, "that one is waiting for a person");
+        engine.handle(&desktop(), Request::Resume { id }).await;
+        assert!(when_to_wake(inner).await.is_some());
+        inner.settings.lock().await.wake_for_schedule = false;
+        assert_eq!(when_to_wake(inner).await, None, "it was switched off");
     }
 
     #[tokio::test]
@@ -7232,6 +7606,7 @@ mod tests {
             start_with_windows: true,
             auto_update: false,
             sort_into_folders: false,
+            wake_for_schedule: false,
             speed_limit_bytes_per_sec: 1_000_000,
             torrent_port: 6881,
             torrent_forward_port: false,

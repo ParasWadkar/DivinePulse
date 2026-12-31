@@ -30,6 +30,8 @@ use russh::{client, keys};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use url::Url;
 
+use crate::place::working_file;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SftpError {
     #[error("ssh: {0}")]
@@ -93,6 +95,8 @@ pub struct SftpOptions {
     pub use_default_identities: bool,
     /// The engine-wide speed limit, if there is one.
     pub limiter: Option<Arc<crate::limiter::RateLimiter>>,
+    /// Where the file is, which may be renamed under it.
+    pub place: Arc<crate::place::Place>,
 }
 
 impl SftpOptions {
@@ -108,6 +112,7 @@ impl SftpOptions {
             resume: true,
             use_default_identities: true,
             limiter: None,
+            place: Arc::default(),
         }
     }
 }
@@ -322,8 +327,8 @@ where
     let total = sftp.metadata(target.path.clone()).await.ok().and_then(|meta| meta.size);
 
     std::fs::create_dir_all(&options.output_dir)?;
-    let final_path = options.output_dir.join(&target.filename);
-    let part_path = options.output_dir.join(format!("{}.idmpart", target.filename));
+    let final_path = options.place.begin(options.output_dir.join(&target.filename));
+    let part_path = working_file(&final_path, "idmpart");
 
     let already = if options.resume {
         std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
@@ -357,6 +362,7 @@ where
     } else {
         tokio::fs::File::create(&part_path).await?
     };
+    options.place.opened();
 
     let mut written = resume_from;
     let mut buffer = vec![0u8; 256 * 1024];
@@ -384,8 +390,10 @@ where
         return Err(SftpError::Sftp(format!("the server said {size} bytes and sent {written}")));
     }
 
-    std::fs::rename(&part_path, &final_path)?;
-    Ok(SftpReport { path: final_path, bytes: written, resumed_bytes: resume_from })
+    let path = options
+        .place
+        .finish(&final_path, |path| std::fs::rename(working_file(path, "idmpart"), path))?;
+    Ok(SftpReport { path, bytes: written, resumed_bytes: resume_from })
 }
 
 /// Authenticates, preferring a key over a password.

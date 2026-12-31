@@ -25,6 +25,8 @@ use suppaftp::types::FileType;
 use suppaftp::{FtpStream, NativeTlsConnector, NativeTlsFtpStream};
 use url::Url;
 
+use crate::place::working_file;
+
 #[derive(Debug, thiserror::Error)]
 pub enum FtpError {
     #[error("ftp: {0}")]
@@ -68,6 +70,8 @@ pub struct FtpOptions {
     pub resume: bool,
     /// The engine-wide speed limit, if there is one.
     pub limiter: Option<std::sync::Arc<crate::limiter::RateLimiter>>,
+    /// Where the file is, which may be renamed under it.
+    pub place: std::sync::Arc<crate::place::Place>,
 }
 
 impl FtpOptions {
@@ -79,6 +83,7 @@ impl FtpOptions {
             password: None,
             resume: true,
             limiter: None,
+            place: std::sync::Arc::default(),
         }
     }
 }
@@ -209,8 +214,7 @@ where
     F: FnMut(u64, Option<u64>),
 {
     std::fs::create_dir_all(&options.output_dir)?;
-    let final_path = options.output_dir.join(&target.filename);
-    let part_path = options.output_dir.join(format!("{}.idmpart", target.filename));
+    let final_path = options.place.begin(options.output_dir.join(&target.filename));
 
     let address = format!("{}:{}", target.host, target.port);
 
@@ -221,10 +225,10 @@ where
         let mut stream = stream
             .into_secure(NativeTlsConnector::from(connector), &target.host)
             .map_err(protocol)?;
-        transfer(&mut stream, target, options, &part_path, &final_path, progress, runtime, still)
+        transfer(&mut stream, target, options, &final_path, progress, runtime, still)
     } else {
         let mut stream = FtpStream::connect(&address).map_err(protocol)?;
-        transfer(&mut stream, target, options, &part_path, &final_path, progress, runtime, still)
+        transfer(&mut stream, target, options, &final_path, progress, runtime, still)
     }
 }
 
@@ -234,7 +238,6 @@ fn transfer<T, F>(
     stream: &mut suppaftp::ImplFtpStream<T>,
     target: &Target,
     options: &FtpOptions,
-    part_path: &Path,
     final_path: &Path,
     progress: &mut F,
     runtime: &tokio::runtime::Handle,
@@ -244,6 +247,7 @@ where
     T: suppaftp::TlsStream,
     F: FnMut(u64, Option<u64>),
 {
+    let part_path = &working_file(final_path, "idmpart");
     stream.get_ref().set_read_timeout(Some(SILENCE))?;
     stream.login(&target.username, &target.password).map_err(protocol)?;
     // Binary, always. The default is ASCII, which rewrites line endings in
@@ -303,6 +307,7 @@ where
     } else {
         std::fs::File::create(part_path)?
     };
+    options.place.opened();
     let mut written = resumed;
     let mut buffer = vec![0u8; 256 * 1024];
 
@@ -341,9 +346,11 @@ where
         return Err(FtpError::Protocol(format!("the server said {size} bytes and sent {written}")));
     }
 
-    std::fs::rename(part_path, final_path)?;
+    let path = options
+        .place
+        .finish(final_path, |path| std::fs::rename(working_file(path, "idmpart"), path))?;
     Ok(FtpReport {
-        path: final_path.to_path_buf(),
+        path,
         bytes: written,
         resumed_bytes: resumed,
         // Read from where it was decided rather than passed alongside it.

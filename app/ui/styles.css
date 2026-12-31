@@ -901,6 +901,114 @@ canvas {
   white-space: nowrap;
 }
 
+/* The name, and the pencil after it rather than at the far end of the row. */
+.job-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+button.job-rename {
+  flex: none;
+  width: 22px;
+  /* As tall as the name, so a row without one is no shorter. */
+  height: 20px;
+  opacity: 0;
+}
+
+button.job-rename svg {
+  width: 13px;
+  height: 13px;
+}
+
+.job:hover .job-rename,
+.job:focus-within .job-rename {
+  opacity: 1;
+}
+
+/* The box that ticks a row, over its icon. There when the mouse is, or when
+   any other is ticked; the rest of the time the icon is all there is. */
+.job-tile {
+  position: relative;
+  flex: none;
+}
+
+.job-pick {
+  position: absolute;
+  inset: 0;
+  width: 20px;
+  height: 20px;
+  margin: auto;
+  accent-color: var(--accent);
+  cursor: pointer;
+  opacity: 0;
+}
+
+/* The whole tile takes the click. The box is a small thing to aim at. */
+.job-pick::before {
+  position: absolute;
+  inset: -13px;
+  content: "";
+}
+
+.job:hover .job-pick,
+.job-pick:focus-visible,
+.jobs.is-picking .job-pick {
+  opacity: 1;
+}
+
+.job:hover .job-tile:has(.job-pick) .job-icon,
+.job-tile:has(.job-pick:focus-visible) .job-icon,
+.jobs.is-picking .job-tile:has(.job-pick) .job-icon {
+  opacity: 0.2;
+}
+
+.job.is-picked {
+  background: color-mix(in srgb, var(--accent) 9%, var(--panel));
+  border-color: var(--accent-dim);
+}
+
+.picked {
+  position: sticky;
+  z-index: 6;
+  top: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--accent-dim);
+  border-radius: var(--radius);
+}
+
+.picked strong {
+  margin-right: 6px;
+  font-size: 13px;
+}
+
+.picked button.ghost {
+  padding: 5px 12px;
+  font-size: 13px;
+}
+
+.picked select {
+  max-width: 12rem;
+  padding: 5px 8px;
+  font-size: 13px;
+}
+
+.picked .spacer {
+  flex: 1;
+}
+
+/* A finished file, which can be carried off. */
+.can-carry {
+  cursor: grab;
+}
+
 .job-progress {
   display: flex;
   align-items: center;
@@ -1654,6 +1762,10 @@ button.icon-only:hover {
   border-radius: var(--radius);
 }
 
+.manual + .row {
+  margin-top: 14px;
+}
+
 .row > span:first-of-type {
   flex: 1;
 }
@@ -1979,6 +2091,16 @@ button.icon:hover {
      proportional digits make needlessly hard. */
   font-variant-numeric: tabular-nums;
   user-select: text;
+}
+
+/* Room for what goes in it, which is an address, a checksum or a file name. */
+#ask-modal .modal {
+  width: min(520px, 90vw);
+  max-width: none;
+}
+
+#ask-modal .modal-actions {
+  margin-top: 12px;
 }
 
 .ask-input:focus {

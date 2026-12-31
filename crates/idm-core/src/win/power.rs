@@ -1,7 +1,8 @@
 //! Keeping the machine up while there is something to do, and what to do
 //! once there is not: sleep, hibernate, or shut down.
 //!
-//! The first half is [`StayAwake`]. The rest is about the second.
+//! The first half is [`StayAwake`], with [`WakeTimer`] for a machine that is
+//! asleep already. The rest is about the second.
 //!
 //! This is the most destructive thing the application can do, so the rules are
 //! deliberately strict and are enforced here rather than left to callers:
@@ -21,7 +22,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// What to do when the queue drains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -260,29 +261,86 @@ impl StayAwake {
     }
 }
 
+/// Has Windows wake the machine up at a given moment.
+///
+/// For downloads held back until a certain hour. By then a machine left alone
+/// is asleep, and nothing in this program runs on a machine that is asleep.
+///
+/// Whether it works is the power plan's to say: see [`wake_allowed`].
+#[derive(Debug, Default)]
+pub struct WakeTimer {
+    /// Made on first use, as for [`StayAwake`].
+    timer: Option<platform::Timer>,
+    at: Option<SystemTime>,
+}
+
+impl WakeTimer {
+    /// Wakes the machine at `at` and at no other time, or not at all.
+    ///
+    /// Asked every few seconds with the moment worked out afresh, which comes
+    /// out a second either way of the last. That is the same answer, and is
+    /// not passed on.
+    pub fn set(&mut self, at: Option<SystemTime>) -> Result<(), PowerError> {
+        let same = match (self.at, at) {
+            (None, None) => true,
+            (Some(was), Some(now)) => {
+                let apart = now.duration_since(was).or_else(|_| was.duration_since(now));
+                apart.is_ok_and(|apart| apart < Duration::from_secs(5))
+            }
+            _ => false,
+        };
+        if same {
+            return Ok(());
+        }
+        if self.timer.is_none() {
+            self.timer = Some(platform::Timer::new()?);
+        }
+        if let Some(timer) = &self.timer {
+            timer.set(at)?;
+        }
+        self.at = at;
+        Ok(())
+    }
+}
+
+/// Whether Windows lets a program wake this machine: plugged in, and on
+/// battery. `None` when it will not say.
+///
+/// "Allow wake timers", in the power plan. As it comes, on for a machine that
+/// is plugged in and off for one on battery, which is what somebody carrying a
+/// laptop in a bag would want.
+pub fn wake_allowed() -> Option<(bool, bool)> {
+    platform::wake_allowed()
+}
+
 #[cfg(windows)]
 mod platform {
     use super::PowerError;
 
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use std::time::SystemTime;
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID, LocalFree};
     use windows::Win32::Security::{
         AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
         TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows::Win32::System::Power::{
-        PowerClearRequest, PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest,
-        SetSuspendState,
+        PowerClearRequest, PowerCreateRequest, PowerGetActiveScheme, PowerReadACValueIndex,
+        PowerReadDCValueIndex, PowerRequestSystemRequired, PowerSetRequest, SetSuspendState,
     };
     use windows::Win32::System::Shutdown::{
         EWX_POWEROFF, EWX_SHUTDOWN, ExitWindowsEx, SHTDN_REASON_FLAG_PLANNED,
         SHTDN_REASON_MAJOR_APPLICATION, SHTDN_REASON_MINOR_MAINTENANCE,
     };
-    use windows::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcessToken, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
-        REASON_CONTEXT_0,
+    use windows::Win32::System::SystemServices::{
+        GUID_ALLOW_RTC_WAKE, GUID_SLEEP_SUBGROUP, POWER_REQUEST_CONTEXT_VERSION,
     };
-    use windows::core::{PCWSTR, PWSTR, w};
+    use windows::Win32::System::Threading::{
+        CancelWaitableTimer, CreateWaitableTimerExW, GetCurrentProcess, OpenProcessToken,
+        POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0, SetWaitableTimer,
+        TIMER_ALL_ACCESS,
+    };
+    use windows::core::{GUID, PCWSTR, PWSTR, w};
 
     /// One power request, let go of when dropped.
     #[derive(Debug)]
@@ -331,6 +389,88 @@ mod platform {
             // again. Closing it takes back anything still being asked for.
             let _ = unsafe { CloseHandle(self.0) };
         }
+    }
+
+    /// One waitable timer, let go of when dropped.
+    #[derive(Debug)]
+    pub(super) struct Timer(pub(super) HANDLE);
+
+    // SAFETY: as for `Request`.
+    unsafe impl Send for Timer {}
+    // SAFETY: as for `Request`.
+    unsafe impl Sync for Timer {}
+
+    impl Timer {
+        pub(super) fn new() -> Result<Self, PowerError> {
+            // SAFETY: no attributes and no name, both of which may be null.
+            unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0) }
+                .map(Self)
+                .map_err(|error| PowerError::Refused(format!("CreateWaitableTimerEx: {error}")))
+        }
+
+        pub(super) fn set(&self, at: Option<SystemTime>) -> Result<(), PowerError> {
+            let Some(at) = at else {
+                // SAFETY: the handle is live for as long as `self` is.
+                return unsafe { CancelWaitableTimer(self.0) }
+                    .map_err(|error| PowerError::Refused(format!("CancelWaitableTimer: {error}")));
+            };
+            let due = file_time(at);
+            // By the clock, and never so many seconds from now: Windows stops
+            // counting those while the machine is asleep, which is the only
+            // time this timer is for.
+            // SAFETY: the handle is live, and `due` outlives the call.
+            unsafe { SetWaitableTimer(self.0, &raw const due, 0, None, None, true) }
+                .map_err(|error| PowerError::Refused(format!("SetWaitableTimer: {error}")))
+        }
+    }
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from CreateWaitableTimerEx and is not
+            // used again. Closing it calls the timer off.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Tenths of a microsecond since 1601, which is how Windows counts.
+    fn file_time(at: SystemTime) -> i64 {
+        const FROM_1601_TO_1970: u64 = 11_644_473_600;
+        let since = at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        ((since.as_secs() + FROM_1601_TO_1970) * 10_000_000) as i64
+            + i64::from(since.subsec_nanos() / 100)
+    }
+
+    pub(super) fn wake_allowed() -> Option<(bool, bool)> {
+        let mut scheme: *mut GUID = std::ptr::null_mut();
+        // SAFETY: a valid out-pointer; what it is given is freed below.
+        if unsafe { PowerGetActiveScheme(None, &raw mut scheme) }.is_err() || scheme.is_null() {
+            return None;
+        }
+        let (mut plugged_in, mut on_battery) = (0, 0);
+        let (group, setting) = (GUID_SLEEP_SUBGROUP, GUID_ALLOW_RTC_WAKE);
+        // SAFETY: every pointer is to something live for the whole call, and
+        // `scheme` came from PowerGetActiveScheme, whose memory is ours to
+        // free once and is not used after.
+        let read = unsafe {
+            let ac = PowerReadACValueIndex(
+                None,
+                Some(scheme),
+                Some(&raw const group),
+                Some(&raw const setting),
+                &raw mut plugged_in,
+            );
+            let dc = PowerReadDCValueIndex(
+                None,
+                Some(scheme),
+                Some(&raw const group),
+                Some(&raw const setting),
+                &raw mut on_battery,
+            );
+            let _ = LocalFree(Some(HLOCAL(scheme.cast())));
+            ac.is_ok() && dc == 0
+        };
+        // One is yes. Two is "important ones only", which means Windows' own.
+        read.then_some((plugged_in == 1, on_battery == 1))
     }
 
     /// Shutting the machine down requires `SeShutdownPrivilege`, which a
@@ -396,6 +536,25 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::PowerError;
+
+    use std::time::SystemTime;
+
+    #[derive(Debug)]
+    pub(super) struct Timer;
+
+    impl Timer {
+        pub(super) fn new() -> Result<Self, PowerError> {
+            Err(PowerError::Unsupported)
+        }
+
+        pub(super) fn set(&self, _at: Option<SystemTime>) -> Result<(), PowerError> {
+            Err(PowerError::Unsupported)
+        }
+    }
+
+    pub(super) fn wake_allowed() -> Option<(bool, bool)> {
+        None
+    }
 
     #[derive(Debug)]
     pub(super) struct Request;
@@ -565,6 +724,39 @@ mod tests {
             awake.set(false).unwrap();
             assert!(!awake.is_held());
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_wake_timer_goes_off_when_it_was_set_for_and_not_once_called_off() {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        let gone_off = |wake: &WakeTimer, ms| {
+            // SAFETY: the handle is live for as long as `wake` is.
+            let waited = unsafe { WaitForSingleObject(wake.timer.as_ref().unwrap().0, ms) };
+            waited == WAIT_OBJECT_0
+        };
+        let mut wake = WakeTimer::default();
+        wake.set(None).unwrap();
+        assert!(wake.timer.is_none(), "nothing was asked of Windows for that");
+
+        // Read by the clock on the wall, so a mistake in turning that into
+        // Windows' own count shows here as a timer that is centuries out.
+        wake.set(Some(SystemTime::now() + Duration::from_secs(60))).unwrap();
+        assert!(!gone_off(&wake, 100));
+        wake.set(Some(SystemTime::now() + Duration::from_millis(500))).unwrap();
+        assert!(gone_off(&wake, 5000));
+
+        wake.set(Some(SystemTime::now() + Duration::from_secs(60))).unwrap();
+        wake.set(None).unwrap();
+        assert!(!gone_off(&wake, 100));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_power_plan_says_whether_it_can_be_woken() {
+        assert!(wake_allowed().is_some());
     }
 
     #[test]

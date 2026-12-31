@@ -186,6 +186,33 @@ pub fn next_change(now: LocalTime, rules: &[Rule]) -> Option<u16> {
         .map(|minutes| minutes.min(u32::from(u16::MAX)) as u16)
 }
 
+/// How many minutes until downloads are let go again.
+///
+/// `None` when nothing is holding them back, and when nothing ever stops
+/// holding them. The end of one stop window can be the middle of another, so
+/// each boundary is asked about rather than the first one taken.
+pub fn next_start(now: LocalTime, rules: &[Rule]) -> Option<u16> {
+    if in_force(now, rules) != Some(Action::Stop) {
+        return None;
+    }
+    let here = now.week_minute();
+    let mut ahead: Vec<u32> = rules
+        .iter()
+        .flat_map(Rule::boundaries)
+        .map(|at| (at + WEEK - here) % WEEK)
+        .filter(|ahead| *ahead > 0)
+        .collect();
+    ahead.sort_unstable();
+    ahead
+        .into_iter()
+        .find(|ahead| {
+            let at = (here + ahead) % WEEK;
+            let then = LocalTime::new((at / DAY) as u8, (at % DAY) as u16);
+            in_force(then, rules) != Some(Action::Stop)
+        })
+        .map(|ahead| ahead as u16)
+}
+
 /// The longest the engine sleeps before looking at the clock again, in
 /// seconds. Long enough not to be a poll, short enough that a clock which
 /// jumped is noticed before anybody would.
@@ -339,6 +366,28 @@ mod tests {
         assert_eq!(in_force(LocalTime::new(5, at(2, 0)), &rules), None, "and it ends there");
         // Saturday evening is not covered: the rule names Friday.
         assert_eq!(in_force(LocalTime::new(5, at(23, 30)), &rules), None);
+    }
+
+    #[test]
+    fn downloads_start_again_where_nothing_holds_them_back_any_more() {
+        let work = rule(MON | TUE, at(9, 0), at(17, 0), Action::Stop);
+        // From the middle of the first to after its end, so that the end of
+        // the first is no start at all.
+        let evening = rule(MON, at(16, 0), at(23, 0), Action::Stop);
+        // Slower is still going.
+        let night = rule(MON, at(23, 0), at(6, 0), Action::Limit(1000));
+        let rules = [work, evening, night];
+
+        assert_eq!(next_start(LocalTime::new(0, at(10, 0)), &rules), Some(13 * 60));
+        assert_eq!(next_start(LocalTime::new(1, at(16, 59)), &rules), Some(1));
+        assert_eq!(next_start(LocalTime::new(1, at(17, 0)), &rules), None, "nothing is held");
+        assert_eq!(next_start(LocalTime::new(3, at(12, 0)), &rules), None);
+
+        // Over the end of the week, and one that never lets go.
+        let weekend = [rule(SUN, at(23, 0), at(2, 0), Action::Stop)];
+        assert_eq!(next_start(LocalTime::new(6, at(23, 30)), &weekend), Some(150));
+        let always = [rule(0b0111_1111, 0, END_OF_DAY, Action::Stop)];
+        assert_eq!(next_start(LocalTime::new(2, at(12, 0)), &always), None);
     }
 
     #[test]

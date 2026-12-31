@@ -78,6 +78,8 @@ function element(tag = "div") {
   });
 }
 
+/** Everything the window has made, whether or not it is still there. */
+const made = [];
 const byId = new Map();
 const find = (id) => {
   if (!byId.has(id)) byId.set(id, element());
@@ -148,7 +150,11 @@ const globals = {
   document: Object.assign(element("document"), {
     addEventListener: (kind, listener) => (pageListens[kind] ??= []).push(listener),
     getElementById: find,
-    createElement: element,
+    createElement: (tag) => {
+      const el = element(tag);
+      made.push(el);
+      return el;
+    },
     createElementNS: (_, tag) => element(tag),
     createTextNode: (text) => ({ textContent: text }),
     createDocumentFragment: () => element("fragment"),
@@ -272,6 +278,28 @@ if (typeof show === "function") {
   check("both, with some of each", offered(job(1, "running"), job(2, "paused")) === "pause-all resume-all");
   check("neither for what has failed or finished", offered(job(1, "failed"), landed) === "");
   check("nor for one asking whether it is wanted", offered(jobs.at(-1)) === "");
+}
+
+if (typeof show === "function") {
+  const top = (run, best, ...now) => {
+    const going = now.map((speed, at) => job(at + 1, "running", { bytes_per_sec: speed }));
+    show({ payload: { ...SNAPSHOT, jobs: going, top_speed: { run, bytes_per_sec: best } } });
+    return find("stat-peak").textContent;
+  };
+  const MB = 1 << 20;
+  const fast = top(1, 50 * MB, 3 * MB);
+  check("the top speed is the engine's, however slow it is now", /^50\b/.test(fast), fast);
+  check("and is never below what is shown beside it", /^60\b/.test(top(1, 50 * MB, 40 * MB, 20 * MB)));
+  check("nor does it come down again", /^60\b/.test(top(1, 50 * MB, MB)));
+  check("until something new is begun", /^2\b/.test(top(2, 2 * MB, MB)));
+
+  const pencils = (can_rename) => {
+    show({ payload: { ...SNAPSHOT, jobs: [job(can_rename ? 21 : 22, "running", { can_rename })] } });
+    return made.filter((el) => el.title === "Rename").length;
+  };
+  const had = pencils(false);
+  check("a download that can be renamed has a pencil", pencils(true) === had + 1);
+  check("and one that cannot has none", pencils(false) === had + 1);
 }
 
 console.log(failures ? `\n${failures} failed` : "\nall good");

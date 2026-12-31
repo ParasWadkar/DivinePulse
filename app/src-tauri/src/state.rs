@@ -265,8 +265,11 @@ impl AppState {
             _ => None,
         };
 
+        let top = self.engine.top_speed().await;
+
         Ok(serde_json::json!({
             "jobs": jobs,
+            "top_speed": { "run": top.run, "bytes_per_sec": top.bytes_per_sec },
             "allowance": allowance,
             "copied": self.copied.lock().ok().and_then(|copied| copied.clone()),
             "torrent_port": torrent_port,

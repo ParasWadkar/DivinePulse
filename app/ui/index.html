@@ -285,7 +285,7 @@
                 <div class="stat-grid">
                   <div class="stat">
                     <span id="stat-peak" class="stat-value">0 B/s</span>
-                    <small>Peak</small>
+                    <small title="The fastest it has gone since this downloading began">Top speed</small>
                   </div>
                   <div class="stat">
                     <span id="speed-conns" class="stat-value">0</span>
@@ -347,6 +347,19 @@
                   <span>Export list</span>
                 </button>
               </div>
+            </div>
+
+            <!-- What can be done with the rows that are ticked. There only
+                 while one is. -->
+            <div id="picked" class="picked" role="toolbar" aria-label="Selected downloads" hidden>
+              <strong id="picked-count" role="status"></strong>
+              <button type="button" id="picked-pause" class="ghost">Pause</button>
+              <button type="button" id="picked-resume" class="ghost">Resume</button>
+              <button type="button" id="picked-top" class="ghost" title="Start these before everything else that is waiting">Move to top</button>
+              <select id="picked-queue" title="Move these to a queue"></select>
+              <button type="button" id="picked-cancel" class="ghost">Cancel…</button>
+              <span class="spacer"></span>
+              <button type="button" id="picked-none" class="ghost" title="Untick them all (Esc)">Clear selection</button>
             </div>
 
             <div id="jobs" class="jobs"></div>
@@ -435,6 +448,14 @@
             <div class="manual">
               <button id="add-rule" class="ghost">Add a rule…</button>
             </div>
+
+            <label class="row switch">
+              <input type="checkbox" id="wake-for-schedule" />
+              <span>
+                Wake the PC when a rule lets waiting downloads start
+                <small id="wake-note"></small>
+              </span>
+            </label>
           </section>
 
           <section

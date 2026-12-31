@@ -116,6 +116,40 @@ async fn until_some_of_it_is_saved(config: &DownloadConfig) {
     .expect("some of it should have arrived");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_is_renamed_without_being_interrupted() {
+    let total = 8 << 20;
+    let server = MockServer::start();
+    // In many pieces and in one, which are written by different code.
+    for route in ["honest", "ignores-range"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            DownloadConfig::new(server.url(&format!("/{route}?size={total}")), dir.path());
+        config.filename = Some("before.bin".into());
+        config.pin_edges = false;
+        // Slow enough to be caught in the act.
+        config.fetch.limiter = Some(Arc::new(idm_net::limiter::RateLimiter::new(4 << 20)));
+
+        let (place, to) = (Arc::clone(&config.place), dir.path().join("after.bin"));
+        let mut renamed = None;
+        let report = download_with_progress(&config, |progress| {
+            if renamed.is_none() && progress.durable > 0 {
+                assert!(progress.durable < total, "or this tested nothing");
+                renamed = Some(place.rename(&to));
+            }
+        })
+        .await
+        .expect("it should carry on");
+
+        renamed.expect("some of it should have been reported").expect("it should be allowed");
+        assert_eq!(report.path, dir.path().join("after.bin"), "{route}");
+        assert_eq!(report.stats.retries, 0, "{route}: nothing was fetched again");
+        assert_file_matches(&report.path, total);
+        assert_nothing_left_over(dir.path());
+        assert!(!dir.path().join("before.bin").exists());
+    }
+}
+
 /// Nothing half-finished left beside the file.
 fn assert_nothing_left_over(dir: &Path) {
     for entry in std::fs::read_dir(dir).unwrap() {

@@ -475,6 +475,10 @@ pub struct Settings {
     /// server or a URL, so they cannot be made to point outside the
     /// download folder.
     pub sort_into_folders: bool,
+    /// Wake the machine when the schedule lets waiting downloads start.
+    ///
+    /// Only for a rule somebody wrote, with something waiting on it.
+    pub wake_for_schedule: bool,
     /// A ceiling on the total download rate, in bytes per second; zero for
     /// none.
     ///
@@ -737,6 +741,9 @@ impl Default for Settings {
             // A file whose type is not recognised stays where it would have
             // gone anyway, so nothing goes missing because of this.
             sort_into_folders: true,
+            // On, because the rule that holds downloads back until three in
+            // the morning was written for a machine nobody is sitting at.
+            wake_for_schedule: true,
             speed_limit_bytes_per_sec: 0,
             // The number every other client reaches for when nobody has
             // chosen. A well-known port is no worse for privacy than a
@@ -859,6 +866,23 @@ pub enum Request {
     /// Not what has failed: that stopped for a reason, and has a button of
     /// its own beside the reason.
     ResumeAll,
+    /// As [`Request::PauseAll`], for the ones somebody picked out of the list.
+    PauseThese {
+        ids: Vec<JobId>,
+    },
+    /// Starts the ones somebody picked out, in the order they stand in.
+    ///
+    /// What has failed as well as what is paused: it was picked by hand.
+    ResumeThese {
+        ids: Vec<JobId>,
+    },
+    /// Calls a download something else, whether or not it is under way.
+    ///
+    /// A new name with no extension keeps the one it had.
+    Rename {
+        id: JobId,
+        filename: String,
+    },
     /// Points an existing download at a new address, keeping what it has.
     ///
     /// For a link that has expired, which is the commonest reason a resume
@@ -1168,6 +1192,8 @@ impl Request {
             | Request::Resume { .. }
             | Request::PauseAll
             | Request::ResumeAll
+            | Request::PauseThese { .. }
+            | Request::ResumeThese { .. }
             | Request::Cancel { .. } => None,
 
             // Both of these carry a replacement address for a download that
@@ -1175,6 +1201,7 @@ impl Request {
             // the name the user approved and the bytes come from somewhere
             // else.
             Request::Dismiss { .. } => Some("tidy the download list"),
+            Request::Rename { .. } => Some("rename a download"),
             Request::RefreshUrl { .. } => Some("change where a download fetches from"),
             Request::ResumeFromHistory { .. } => Some("restart a download from History"),
 
@@ -1343,6 +1370,13 @@ pub struct JobStatus {
     /// answer yes, and dismissing it the answer no.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub already: Option<AlreadyHave>,
+    /// Whether [`Request::Rename`] would be listened to.
+    ///
+    /// Said rather than left to be found out: a torrent's files are named by
+    /// the torrent, a video's by what is putting it together, and a button
+    /// that only ever refuses is worse than none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_rename: bool,
 }
 
 /// The copy of a file that was there before it was asked for again.
@@ -1646,6 +1680,10 @@ pub struct ScheduleNow {
     /// Minutes until this could change, when anything is scheduled at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes_in: Option<u16>,
+    /// Whether Windows would let this machine be woken: plugged in, and on
+    /// battery. Absent when it would not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_allowed: Option<(bool, bool)>,
 }
 
 /// One external program, and what the app knows about it.
