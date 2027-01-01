@@ -183,7 +183,7 @@ impl Bridge {
 
         match envelope.message {
             FromExtension::Hello { label } => {
-                match self.ask(Request::RequestPairing { label }).await {
+                match self.ask(Request::RequestPairing { label, by_hand: false }).await {
                     Ok(Response::PairingApproved) => {
                         ToExtension::Ready { version: env!("CARGO_PKG_VERSION").to_owned() }
                     }
@@ -197,7 +197,7 @@ impl Bridge {
             }
 
             FromExtension::Pair { label } => {
-                match self.ask_waking(Request::RequestPairing { label }).await {
+                match self.ask_waking(Request::RequestPairing { label, by_hand: true }).await {
                     Ok(Response::PairingApproved) => ToExtension::PairingApproved,
                     Ok(Response::PairingPending { request_id }) => {
                         ToExtension::PairingPending { request_id }
@@ -260,24 +260,13 @@ impl Bridge {
                 }
             }
 
-            FromExtension::GetState => {
-                // Probed by enqueueing nothing: the engine's own reply to a
-                // pairing request tells us both facts at once, without
-                // exposing the settings object to the browser.
-                match self.ask(Request::RequestPairing { label: "state probe".into() }).await {
-                    Ok(Response::PairingApproved) => {
-                        ToExtension::State { integration_enabled: true, paired: true }
-                    }
-                    Ok(Response::PairingPending { .. }) => {
-                        ToExtension::State { integration_enabled: true, paired: false }
-                    }
-                    Ok(Response::Rejected { .. }) => {
-                        ToExtension::State { integration_enabled: false, paired: false }
-                    }
-                    Ok(other) => ToExtension::Error { message: format!("unexpected: {other:?}") },
-                    Err(reason) => ToExtension::Unavailable { reason },
+            FromExtension::GetState => match self.ask(Request::PairingState).await {
+                Ok(Response::PairingState { enabled, paired, waiting }) => {
+                    ToExtension::State { integration_enabled: enabled, paired, waiting }
                 }
-            }
+                Ok(other) => ToExtension::Error { message: format!("unexpected: {other:?}") },
+                Err(reason) => ToExtension::Unavailable { reason },
+            },
 
             FromExtension::Ping => match self.ask(Request::Ping).await {
                 Ok(Response::Pong) => ToExtension::Pong,

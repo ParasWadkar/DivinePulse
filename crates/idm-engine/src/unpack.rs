@@ -208,6 +208,30 @@ struct Source {
     /// What the folder is called.
     stem: String,
     size: u64,
+    stop: Stop,
+}
+
+/// Raised once nobody is waiting for an archive any more.
+///
+/// A thread cannot be stopped from outside. One left going after its download
+/// was cancelled would fill a folder with the contents of a file that had
+/// just been thrown away.
+#[derive(Debug, Clone, Default)]
+struct Stop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Stop {
+    fn is_raised(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Raises it on the way out, however that comes about.
+struct StopWhenDropped(Stop);
+
+impl Drop for StopWhenDropped {
+    fn drop(&mut self) {
+        self.0.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Source {
@@ -235,20 +259,23 @@ fn folder_for(parent: &Path, stem: &str) -> Option<PathBuf> {
 /// gigabyte archive would otherwise hold an async worker for the duration.
 pub async fn unpack(archive: &Path) -> Unpacked {
     let archive = archive.to_path_buf();
-    match tokio::task::spawn_blocking(move || unpack_now(&archive)).await {
+    let stop = Stop::default();
+    let _waiting = StopWhenDropped(stop.clone());
+    match tokio::task::spawn_blocking(move || unpack_now(&archive, stop)).await {
         Ok(outcome) => outcome,
         Err(error) => Unpacked::Not { why: error.to_string() },
     }
 }
 
-fn unpack_now(archive: &Path) -> Unpacked {
+fn unpack_now(archive: &Path, stop: Stop) -> Unpacked {
     if let Some(set) = volumes::of(archive) {
-        return unpack_set(&set);
+        return unpack_set(&set, stop);
     }
     let source = Source {
         files: vec![archive.to_path_buf()],
         stem: archive.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         size: std::fs::metadata(archive).map(|about| about.len()).unwrap_or(0),
+        stop,
     };
     if has_extension(archive, &["zip"]) { unpack_zip(&source) } else { unpack_by_reader(&source) }
 }
@@ -256,11 +283,11 @@ fn unpack_now(archive: &Path) -> Unpacked {
 /// Unpacks an archive that came in several files, if they are all here.
 ///
 /// Asked as each one finishes, so all but the last time they are not.
-fn unpack_set(set: &Set) -> Unpacked {
+fn unpack_set(set: &Set, stop: Stop) -> Unpacked {
     if !set.complete || !set.is_mine() {
         return Unpacked::OneOfSeveral;
     }
-    let source = Source { files: set.files.clone(), stem: set.stem.clone(), size: set.len() };
+    let source = Source { files: set.files.clone(), stem: set.stem.clone(), size: set.len(), stop };
     let outcome = if set.is_zip { unpack_zip(&source) } else { unpack_by_reader(&source) };
     match outcome {
         Unpacked::Not { .. } if set.may_be_short() => Unpacked::OneOfSeveral,
@@ -299,6 +326,9 @@ fn unpack_zip(source: &Source) -> Unpacked {
         Err(why) => return Unpacked::Not { why },
     };
     for index in 0..zip.len() {
+        if into.stop.is_raised() {
+            return into.thrown_away();
+        }
         let Ok(mut entry) = zip.by_index(index) else {
             into.skipped += 1;
             continue;
@@ -314,7 +344,7 @@ fn unpack_zip(source: &Source) -> Unpacked {
         let name = entry.name().map(|name| name.into_owned()).unwrap_or_default();
         into.take(&name, kind, &mut entry);
     }
-    into.done()
+    if into.stop.is_raised() { into.thrown_away() } else { into.done() }
 }
 
 /// How much may come out of an archive of this size.
@@ -384,6 +414,7 @@ struct Filling {
     written: u64,
     files: usize,
     skipped: usize,
+    stop: Stop,
 }
 
 impl Filling {
@@ -415,6 +446,7 @@ impl Filling {
             written: 0,
             files: 0,
             skipped: 0,
+            stop: source.stop.clone(),
         })
     }
 
@@ -457,7 +489,7 @@ impl Filling {
         }
 
         let room = self.most.saturating_sub(self.written);
-        match write_entry(body, &destination, &mut self.buffer, room) {
+        match write_entry(body, &destination, &mut self.buffer, room, &self.stop) {
             Ok(bytes) => self.written += bytes,
             Err(_) => {
                 // Half of it, or not what the archive says it should be.
@@ -467,6 +499,15 @@ impl Filling {
         }
         self.files += 1;
         Some(())
+    }
+
+    /// Leaves nothing behind. The folder was new when this began, so all that
+    /// is in it came out of the archive.
+    fn thrown_away(self) -> Unpacked {
+        if let Err(error) = std::fs::remove_dir_all(&self.folder) {
+            tracing::warn!(%error, "could not remove a half unpacked folder");
+        }
+        Unpacked::Not { why: "the download was cancelled".into() }
     }
 
     fn done(self) -> Unpacked {
@@ -507,6 +548,9 @@ fn unpack_by_reader(source: &Source) -> Unpacked {
         let entries = usize::try_from(incoming.entries).unwrap_or(usize::MAX);
         let mut into = Filling::begin(source, entries, incoming.promised)?;
         let why = loop {
+            if into.stop.is_raised() {
+                return Ok(into.thrown_away());
+            }
             match incoming.advance() {
                 Next::File(name) => {
                     let mut body = incoming.body();
@@ -539,6 +583,7 @@ fn write_entry(
     destination: &Path,
     buffer: &mut [u8],
     room: u64,
+    stop: &Stop,
 ) -> Result<u64, std::io::Error> {
     use std::io::Write;
 
@@ -552,6 +597,9 @@ fn write_entry(
         written += read as u64;
         if written > room {
             return Err(std::io::Error::other("over the unpacking limit"));
+        }
+        if stop.is_raised() {
+            return Err(std::io::Error::other("no longer wanted"));
         }
         out.write_all(&buffer[..read])?;
     }

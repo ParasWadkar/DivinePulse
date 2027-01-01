@@ -26,6 +26,8 @@ pub struct Place(Mutex<State>);
 struct State {
     path: Option<PathBuf>,
     stage: Stage,
+    /// Whether what already has the name keeps it. See [`Place::beside`].
+    beside: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +53,18 @@ pub enum RenameError {
 }
 
 impl Place {
+    /// For a download that must not put itself over something else.
+    ///
+    /// The name was free when the download was given it, which may have been
+    /// yesterday. Whatever has been saved under it since is somebody's, and
+    /// is not ours to replace: the download is called `name (1)` instead.
+    ///
+    /// Not what every caller wants. A script that fetches the same file every
+    /// night asks for one name and expects to find the new one there.
+    pub fn beside() -> Self {
+        Self(Mutex::new(State { beside: true, ..State::default() }))
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         // Nothing here is left half done by a panic: the path is changed
         // last, once the files have moved.
@@ -80,16 +94,20 @@ impl Place {
     }
 
     /// Takes the last step, and says what the file is called after it.
+    ///
+    /// The step is given the name the working files go by and the one the
+    /// whole file is to have, which are nearly always the same.
     pub fn finish<E>(
         &self,
         fallback: &Path,
-        last: impl FnOnce(&Path) -> Result<(), E>,
+        last: impl FnOnce(&Path, &Path) -> Result<(), E>,
     ) -> Result<PathBuf, E> {
         let mut state = self.state();
         let path = state.path.clone().unwrap_or_else(|| fallback.to_path_buf());
-        last(&path)?;
+        let whole = if state.beside { free_name(&path) } else { path.clone() };
+        last(&path, &whole)?;
         state.stage = Stage::Finished;
-        Ok(path)
+        Ok(whole)
     }
 
     /// Gives a download that is under way another name.
@@ -105,6 +123,36 @@ impl Place {
             }
         }
     }
+}
+
+/// `report.pdf` and 2 becomes `report (2).pdf`.
+///
+/// The counter goes before the extension, because a name ending in
+/// something other than its extension stops opening in the program that
+/// owns it.
+pub fn numbered(filename: &str, attempt: u32) -> String {
+    match filename.rsplit_once('.') {
+        // A leading dot is the whole name, not an extension.
+        Some((stem, extension)) if !stem.is_empty() => format!("{stem} ({attempt}).{extension}"),
+        _ => format!("{filename} ({attempt})"),
+    }
+}
+
+/// This name, or the first one after it that nothing has.
+fn free_name(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return path.to_path_buf();
+    };
+    // Its own working file is beside the first name and is no reason to
+    // avoid it. One beside another belongs to another download.
+    let taken = |path: &Path| path.symlink_metadata().is_ok();
+    if !taken(path) {
+        return path.to_path_buf();
+    }
+    (1..1000)
+        .map(|attempt| path.with_file_name(numbered(name, attempt)))
+        .find(|other| !taken(other) && !taken(&working_file(other, "idmpart")))
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// The working file of a download that will be called `path`.
@@ -186,8 +234,32 @@ mod tests {
         // Begun again, under the name it was given and not the first one.
         assert_eq!(place.begin(old.clone()), new);
 
-        assert_eq!(place.finish(&old, |_| io::Result::Ok(())).unwrap(), new);
+        assert_eq!(place.finish(&old, |_, _| io::Result::Ok(())).unwrap(), new);
         assert!(matches!(place.rename(&old), Err(RenameError::TooLate)));
+    }
+
+    #[test]
+    fn a_file_saved_under_the_name_in_the_meantime_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.pdf");
+        std::fs::write(&path, b"somebody else's").unwrap();
+        // And the next name is what another download is going to be called.
+        std::fs::write(dir.path().join("report (1).pdf.idmpart"), b"").unwrap();
+
+        let finished = |place: Place| {
+            place.begin(path.clone());
+            std::fs::write(working_file(&path, "idmpart"), b"ours").unwrap();
+            place.opened();
+            place.finish(&path, |from, to| std::fs::rename(working_file(from, "idmpart"), to))
+        };
+        let ours = finished(Place::beside()).unwrap();
+        assert_eq!(ours, dir.path().join("report (2).pdf"));
+        assert_eq!(std::fs::read(&ours).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&path).unwrap(), b"somebody else's");
+
+        // Asked for by name, as the command line does, it is the name it gets.
+        assert_eq!(finished(Place::default()).unwrap(), path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"ours");
     }
 
     #[test]

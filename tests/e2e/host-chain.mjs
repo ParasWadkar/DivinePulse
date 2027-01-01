@@ -195,6 +195,21 @@ async function main() {
       afterRevoke.type === "declined",
       JSON.stringify(afterRevoke),
     );
+
+    // 8. And it stays that way until a person asks. An extension says hello
+    // each time it wakes, and asks how things stand once a minute; each of
+    // those used to put the question back on the screen.
+    const me = { client_id: "e2e-test-client", label: "Chrome on this PC" };
+    const woken = await askHost({ type: "hello", ...me });
+    check("waking up does not ask again", woken.type === "declined", JSON.stringify(woken));
+    const stands = await askHost({ type: "get_state", client_id: me.client_id });
+    check(
+      "asking how things stand asks nobody",
+      stands.type === "state" && !stands.paired && !stands.waiting,
+      JSON.stringify(stands),
+    );
+    const pressed = await askHost({ type: "pair", ...me });
+    check("pressing the button does", pressed.type === "pairing_pending", JSON.stringify(pressed));
   } finally {
     engine.kill();
     mock.kill();

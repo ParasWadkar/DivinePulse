@@ -25,11 +25,11 @@
 
 use reqwest::{Client, Url};
 
-/// Hash lengths worth recognising: MD5, SHA-1, SHA-256.
+/// Hash lengths worth recognising: MD5, SHA-1, SHA-256, SHA-512.
 ///
 /// Longest first, and that is a preference rather than just an order. A page
 /// that publishes both a SHA-256 and an MD5 should be taken at its strongest.
-const HASH_LENGTHS: [usize; 3] = [64, 40, 32];
+const HASH_LENGTHS: [usize; 4] = [128, 64, 40, 32];
 
 /// Most that will be read from any one address.
 ///
@@ -443,11 +443,15 @@ mod tests {
 
     #[test]
     fn a_longer_hex_blob_is_not_mistaken_for_a_sha256() {
-        // A 128-character run contains a 64-character one; only the whole run
-        // counts, so this is not a SHA-512 misread as a SHA-256.
-        let blob = format!("{ISO_SHA256}{OTHER_SHA256}");
+        // A longer run contains a 64-character one; only the whole run
+        // counts. This is the length of a SHA-384, which is not one of ours.
+        let blob = format!("{ISO_SHA256}{}", &OTHER_SHA256[..32]);
         let html = format!("<p>debian.iso {blob}</p>");
         assert_eq!(find_in_page(&html, &["debian.iso"]), None);
+        // And a SHA-512 is taken for what it is, over the weaker one beside it.
+        let sha512 = format!("{ISO_SHA256}{OTHER_SHA256}");
+        let html = format!("<p>debian.iso {OTHER_SHA256} {sha512}</p>");
+        assert_eq!(find_in_page(&html, &["debian.iso"]), Some(sha512));
     }
 
     #[test]

@@ -43,6 +43,12 @@ fn main() {
         std::fs::OpenOptions::new().create(true).append(true).open(&log).expect("open the log");
     file.write_all(text.as_bytes()).expect("write the log");
 
+    // Long enough for a test to do something while the download is still being
+    // seen to.
+    if let Some(wait) = arguments.iter().find_map(|argument| argument.strip_prefix("--wait=")) {
+        std::thread::sleep(std::time::Duration::from_millis(wait.parse().expect("a number")));
+    }
+
     if arguments.iter().any(|argument| argument == "--fail") {
         eprintln!("stub-hook was told to fail");
         std::process::exit(3);

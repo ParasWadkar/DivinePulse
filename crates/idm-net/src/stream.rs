@@ -21,8 +21,10 @@ use idm_media::sidecar::{self, Tool};
 use idm_media::{Decryption, Plan, Track, assemble, container_for, crypto, dash, hls};
 use tokio::sync::Semaphore;
 
+use crate::auth::AuthState;
 use crate::cause::Cause;
 use crate::client::HttpConfig;
+use crate::opening::{OpeningError, StartAt, Watched};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -31,8 +33,13 @@ pub enum StreamError {
     #[error("http: {0}")]
     Http(String),
     /// The server answered, with something that is not the piece.
-    #[error("http: {status} for {url}")]
-    Status { status: u16, url: String },
+    #[error("http: {status} for {url}{}", .why.as_ref().map(|why| format!(": {why}")).unwrap_or_default())]
+    Status {
+        status: u16,
+        url: String,
+        /// Why signing in was not attempted, where that was the trouble.
+        why: Option<String>,
+    },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -85,7 +92,8 @@ pub struct StreamOptions {
     pub concurrency: usize,
     pub referrer: Option<String>,
     pub cookies: Option<String>,
-    /// The proxy to go through, and who to say is asking.
+    /// The proxy to go through, who to say is asking, and the name and
+    /// password for the site the stream is on.
     pub http: HttpConfig,
     /// The engine-wide speed limit, if there is one.
     pub limiter: Option<Arc<crate::limiter::RateLimiter>>,
@@ -177,15 +185,34 @@ pub struct StreamProgress {
 /// which rendition, how many segments, whether it is live — before anything
 /// large happens.
 pub async fn plan(url: &str, options: &StreamOptions) -> Result<Plan> {
-    let client = manifest_client(options)?;
-    let body = get_text(&client, url, url, options).await?;
+    Ok(plan_with(url, options).await?.1)
+}
 
-    match sniff(&body, url)
+/// The same, and the client that found out, already connected.
+async fn plan_with(url: &str, options: &StreamOptions) -> Result<(reqwest::Client, Plan)> {
+    let asking = Asking::of(url, url, options);
+    let opened = crate::opening::send(
+        |from| stream_client(options, from),
+        |client| asking.request(client, url),
+        asking.auth.as_ref(),
+        url,
+    )
+    .await
+    .map_err(|error| match error {
+        OpeningError::Client(error) => StreamError::Refused(error.to_string()),
+        OpeningError::Request(error) => StreamError::Http(error.to_string()),
+    })?;
+    let client = opened.client;
+    let body = body_of(opened.response, opened.refusal, url, None).await?;
+    let body = String::from_utf8_lossy(&body);
+
+    let plan = match sniff(&body, url)
         .ok_or_else(|| StreamError::Refused("that address is not a stream manifest".to_owned()))?
     {
-        Kind::Hls => plan_hls(&client, &body, url, options).await,
-        Kind::Dash => plan_dash(&body, url, options),
-    }
+        Kind::Hls => plan_hls(&client, &body, url, options).await?,
+        Kind::Dash => plan_dash(&body, url, options)?,
+    };
+    Ok((client, plan))
 }
 
 async fn plan_hls(
@@ -292,7 +319,7 @@ pub async fn download<F>(
 where
     F: FnMut(StreamProgress) + Send + 'static,
 {
-    let plan = plan(url, options).await?;
+    let (client, plan) = plan_with(url, options).await?;
 
     if plan.live {
         // Recording a live stream is a different job with a stop control,
@@ -313,7 +340,6 @@ where
     let pieces = Pieces::open(Pieces::at(&options.output_dir, &stem), &plan)?;
     let scratch = pieces.0.as_path();
 
-    let client = manifest_client(options)?;
     let total = plan.segment_count();
     let done = Arc::new(AtomicU64::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
@@ -653,8 +679,7 @@ where
         let limit = Arc::clone(&limit);
         let done = Arc::clone(done);
         let bytes = Arc::clone(bytes);
-        let referrer = options.referrer.clone();
-        let cookies = cookies_for(page, &url, options).map(str::to_owned);
+        let asking = Asking::of(page, &url, options);
         let limiter = options.limiter.clone();
         // The initialisation segment is not part of the encrypted sequence,
         // so only media segments are numbered for a vector.
@@ -665,10 +690,7 @@ where
 
         tasks.0.push(tokio::spawn(async move {
             let _permit = limit.acquire().await;
-            let body = patiently(|| {
-                get_limited(&client, &url, referrer.as_deref(), cookies.as_deref(), limiter.clone())
-            })
-            .await?;
+            let body = patiently(|| get(&client, &url, &asking, limiter.clone())).await?;
 
             let body = match (key, iv) {
                 (Some(key), Some(iv)) => crypto::decrypt_segment(&key, &iv, &body)?,
@@ -692,7 +714,10 @@ where
     Ok((0..here.len()).map(place).collect())
 }
 
-fn manifest_client(options: &StreamOptions) -> Result<reqwest::Client> {
+fn stream_client(
+    options: &StreamOptions,
+    from: StartAt,
+) -> std::result::Result<Watched, crate::client::ClientError> {
     let config = &options.http;
     let builder = reqwest::Client::builder()
         .user_agent(config.user_agent.clone())
@@ -702,10 +727,7 @@ fn manifest_client(options: &StreamOptions) -> Result<reqwest::Client> {
         // is not. The engine leaves streams to keep their own time, so this
         // is the only thing that notices.
         .read_timeout(std::time::Duration::from_secs(60));
-    crate::client::through_proxy(builder, config)
-        .map_err(|error| StreamError::Refused(error.to_string()))?
-        .build()
-        .map_err(|error| StreamError::Http(error.to_string()))
+    crate::client::watched(crate::client::through_proxy(builder, config)?, config, from)
 }
 
 /// How long to leave between one try at a piece and the next, in seconds.
@@ -753,6 +775,49 @@ fn cookies_for<'a>(page: &str, url: &str, options: &'a StreamOptions) -> Option<
     options.cookies.as_deref().filter(|_| site(page).is_some_and(|page| site(url) == Some(page)))
 }
 
+/// The name and password, where `url` is on the very server they were given
+/// for: the same host, and just as private a way of reaching it.
+///
+/// Narrower than for cookies. A password is one person's for one server, and a
+/// list can name any server it likes, including one that asks for a password
+/// only to be told it.
+fn login_for<'a>(page: &str, url: &str, options: &'a StreamOptions) -> Option<&'a Arc<AuthState>> {
+    let origin = |address: &str| Some(reqwest::Url::parse(address).ok()?.origin());
+    options
+        .http
+        .auth
+        .as_ref()
+        .filter(|_| origin(page).is_some_and(|page| origin(url) == Some(page)))
+}
+
+/// Who is asking for a piece, as far as the server it is on may know.
+struct Asking {
+    referrer: Option<String>,
+    cookies: Option<String>,
+    auth: Option<Arc<AuthState>>,
+}
+
+impl Asking {
+    fn of(page: &str, url: &str, options: &StreamOptions) -> Self {
+        Self {
+            referrer: options.referrer.clone(),
+            cookies: cookies_for(page, url, options).map(str::to_owned),
+            auth: login_for(page, url, options).cloned(),
+        }
+    }
+
+    fn request(&self, client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+        let mut request = client.get(url);
+        if let Some(referrer) = &self.referrer {
+            request = request.header(reqwest::header::REFERER, referrer);
+        }
+        if let Some(cookies) = &self.cookies {
+            request = request.header(reqwest::header::COOKIE, cookies);
+        }
+        request
+    }
+}
+
 async fn get_text(
     client: &reqwest::Client,
     url: &str,
@@ -770,39 +835,42 @@ async fn get_bytes(
     page: &str,
     options: &StreamOptions,
 ) -> Result<Vec<u8>> {
-    let cookies = cookies_for(page, url, options);
-    get_limited(client, url, options.referrer.as_deref(), cookies, None).await
+    get(client, url, &Asking::of(page, url, options), None).await
 }
 
-/// Fetches a segment, holding to the speed limit as it arrives.
+async fn get(
+    client: &reqwest::Client,
+    url: &str,
+    asking: &Asking,
+    limiter: Option<Arc<crate::limiter::RateLimiter>>,
+) -> Result<Vec<u8>> {
+    let (response, refusal) =
+        crate::auth::send(asking.request(client, url), asking.auth.as_ref(), url)
+            .await
+            .map_err(|error| StreamError::Http(error.to_string()))?;
+    body_of(response, refusal, url, limiter).await
+}
+
+/// Takes in an answer, holding to the speed limit as it arrives.
 ///
 /// Read chunk by chunk rather than in one call, so the limit is applied
 /// between reads and slows the server through TCP — taking a whole segment
 /// at full speed and then sleeping would average out to the limit while
 /// still saturating the link in bursts, which is the thing a limit is for
 /// preventing.
-async fn get_limited(
-    client: &reqwest::Client,
+async fn body_of(
+    response: reqwest::Response,
+    refusal: Option<String>,
     url: &str,
-    referrer: Option<&str>,
-    cookies: Option<&str>,
     limiter: Option<Arc<crate::limiter::RateLimiter>>,
 ) -> Result<Vec<u8>> {
     // Even with no limit now: one may be set while this is arriving.
     let mut allowance = crate::limiter::Reader::new(limiter);
-
-    let mut request = client.get(url);
-    if let Some(referrer) = referrer {
-        request = request.header(reqwest::header::REFERER, referrer);
-    }
-    if let Some(cookies) = cookies {
-        request = request.header(reqwest::header::COOKIE, cookies);
-    }
-    let response = request.send().await.map_err(|error| StreamError::Http(error.to_string()))?;
     if !response.status().is_success() {
         return Err(StreamError::Status {
             status: response.status().as_u16(),
             url: url.to_owned(),
+            why: refusal,
         });
     }
 
@@ -888,7 +956,7 @@ mod tests {
                     if now > refusals {
                         return Ok(b"piece".to_vec());
                     }
-                    Err(StreamError::Status { status, url: String::new() })
+                    Err(StreamError::Status { status, url: String::new(), why: None })
                 }
             })
         };
@@ -941,6 +1009,21 @@ mod tests {
         assert!(sent("https://www.a.co.uk/m.m3u8", "https://cdn.a.co.uk/1.ts"));
         assert!(sent("http://127.0.0.1:1/m.m3u8", "http://127.0.0.1:2/1.ts"));
         assert!(!sent("http://10.0.0.1/m.m3u8", "http://10.9.0.1/1.ts"));
+    }
+
+    #[test]
+    fn a_password_goes_to_the_server_it_was_given_for_and_no_other() {
+        let mut options = StreamOptions::new("out");
+        let login = crate::auth::HttpCredential::new("me", "hunter2");
+        options.http.auth = Some(Arc::new(AuthState::new(login)));
+        let sent = |page: &str, url: &str| login_for(page, url, &options).is_some();
+        assert!(sent("https://films.test/a/master.m3u8", "https://films.test/a/1.ts"));
+        assert!(sent("https://films.test/master.m3u8", "https://FILMS.test:443/key"));
+        // Somebody else's, if only next door, or where others could read it.
+        assert!(!sent("https://films.test/master.m3u8", "https://cdn.films.test/1.ts"));
+        assert!(!sent("https://films.test/master.m3u8", "http://films.test/1.ts"));
+        assert!(!sent("https://films.test/master.m3u8", "https://films.test:8443/1.ts"));
+        assert!(!sent("https://films.test/master.m3u8", "https://elsewhere.test/1.ts"));
     }
 
     #[test]

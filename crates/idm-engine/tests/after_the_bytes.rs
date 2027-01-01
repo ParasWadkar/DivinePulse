@@ -253,6 +253,44 @@ async fn a_hook_that_fails_does_not_fail_the_download() {
 }
 
 #[tokio::test]
+async fn cancelling_during_the_last_step_takes_the_file_with_it() {
+    let server = Server::start();
+    let dir = scratch();
+    let downloads = dir.path().join("downloads");
+    let log = dir.path().join("hook-log.txt");
+    let engine = Engine::new(downloads.clone(), 4, &tokio::runtime::Handle::current());
+    let settings = Settings {
+        hook_program: env!("CARGO_BIN_EXE_stub-hook").to_owned(),
+        hook_arguments: vec![format!("--log={}", log.display()), "--wait=4000".into()],
+        ..Settings::default()
+    };
+    engine.handle(&desktop(), Request::SetSettings(settings)).await;
+
+    let request =
+        idm_ipc::DownloadRequest { url: server.url("/honest?size=65536"), ..Default::default() };
+    let Response::Accepted { id } = engine.handle(&desktop(), Request::Enqueue(request)).await
+    else {
+        panic!("the download should be accepted");
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !log.exists() {
+        assert!(Instant::now() < deadline, "the hook never ran");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let reply = engine.handle(&desktop(), Request::Cancel { id }).await;
+    assert!(matches!(reply, Response::Accepted { .. }), "{reply:?}");
+    let left = || {
+        let entries = std::fs::read_dir(&downloads).into_iter().flatten().flatten();
+        entries.filter(|entry| entry.path().is_file()).map(|entry| entry.path()).collect::<Vec<_>>()
+    };
+    while !left().is_empty() {
+        assert!(Instant::now() < deadline, "still in the folder: {:?}", left());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
 async fn the_same_download_finishes_with_scanning_switched_off() {
     // The control. Without it, the test above passing would not say whether
     // the pipeline ran and was harmless or was skipped entirely.

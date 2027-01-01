@@ -433,6 +433,35 @@ async fn a_download_does_not_wait_for_a_dead_first_address() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_does_not_wait_for_a_dead_first_address() {
+    // Seven and a half seconds for the list, and as long again for each of the
+    // connections its pieces were asked for over.
+    let mut took = Vec::new();
+    for go in 0..3 {
+        let server = MockServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let url = server.url("/hls/master.m3u8?segments=12&size=32768");
+        let port = url.rsplit(':').next().unwrap().split('/').next().unwrap().parse().unwrap();
+        let mut options = idm_net::stream::StreamOptions::new(dir.path());
+        options.http.proxy = idm_net::client::ProxyMode::Direct;
+        options.http.addresses = Some(
+            [[192, 0, 2, 30 + go], [127, 0, 0, 1]]
+                .map(|address| std::net::SocketAddr::from((address, port)))
+                .into(),
+        );
+        let began = std::time::Instant::now();
+        let url = url.replace("127.0.0.1", "films.test");
+        let report = idm_net::stream::download(&url, &options, |_| {}).await.unwrap();
+        took.push(began.elapsed());
+        assert_file_matches(&report.path, 12 * 32768);
+        if took.last().unwrap() < &Duration::from_secs(3) {
+            return;
+        }
+    }
+    panic!("{took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rescue_does_not_go_down_the_connection_that_died() {
     // Over HTTP/2 everything a lane does shares one connection, and what was
     // sent to rescue the end of the file took its turn on the dead one.

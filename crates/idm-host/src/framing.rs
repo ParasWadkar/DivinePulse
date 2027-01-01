@@ -100,6 +100,8 @@ pub enum ToExtension {
         /// Whether the engine will accept downloads from a browser at all.
         integration_enabled: bool,
         paired: bool,
+        /// Whether somebody has been asked and has not answered yet.
+        waiting: bool,
     },
     Pong,
     /// The engine is not running, or could not be reached.

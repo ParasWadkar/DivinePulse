@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::opening::StartAt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tower_layer::Layer;
 use tower_service::Service;
@@ -153,22 +154,27 @@ where
 /// Looks names up as usual, and then puts the addresses in a useful order.
 #[derive(Debug, Clone, Default)]
 pub struct Lookup {
-    /// Start from this many places further on.
-    skip: usize,
+    from: StartAt,
     /// Answers given without asking anybody.
     instead: Option<Arc<[SocketAddr]>>,
-    /// The one that was put first last time, if there were others.
-    first: Arc<Mutex<Option<IpAddr>>>,
+    /// The order they were put in last time.
+    order: Arc<Mutex<Vec<IpAddr>>>,
 }
 
 impl Lookup {
-    pub fn new(skip: usize, instead: Option<Arc<[SocketAddr]>>) -> Self {
-        Self { skip, instead, first: Arc::default() }
+    pub(crate) fn new(from: StartAt, instead: Option<Arc<[SocketAddr]>>) -> Self {
+        Self { from, instead, order: Arc::default() }
     }
 
     /// The address asked first, unless it was the only one.
     pub fn tried_first(&self) -> Option<IpAddr> {
-        *lock(&self.first)
+        let order = lock(&self.order);
+        order.first().copied().filter(|_| order.len() > 1)
+    }
+
+    /// The ones that come after it.
+    pub fn others(&self) -> Vec<IpAddr> {
+        lock(&self.order).iter().skip(1).copied().collect()
     }
 }
 
@@ -182,11 +188,13 @@ impl Resolve for Lookup {
             };
             let mut addresses = best_first(found);
             if !addresses.is_empty() {
-                let skip = this.skip % addresses.len();
+                let skip = this.from.skip % addresses.len();
                 addresses.rotate_left(skip);
             }
-            *lock(&this.first) =
-                addresses.first().filter(|_| addresses.len() > 1).map(SocketAddr::ip);
+            // Asked for by name rather than by its place, which is not the same
+            // from one lookup to the next.
+            addresses.sort_by_key(|address| this.from.address != Some(address.ip()));
+            *lock(&this.order) = addresses.iter().map(SocketAddr::ip).collect();
             Ok(Box::new(addresses.into_iter()) as Addrs)
         })
     }
@@ -210,13 +218,19 @@ mod tests {
     async fn a_second_attempt_starts_from_another_address() {
         let known: Arc<[SocketAddr]> = Arc::from([at(11), at(12), at(13)]);
         for (skip, expected) in [(0, at(11)), (1, at(12)), (4, at(12))] {
-            let lookup = Lookup::new(skip, Some(Arc::clone(&known)));
+            let from = StartAt { skip, address: None };
+            let lookup = Lookup::new(from, Some(Arc::clone(&known)));
             let found: Vec<_> =
                 lookup.resolve("files.test".parse().unwrap()).await.unwrap().collect();
             assert_eq!(found.len(), 3, "the others are still there to fall back on");
             assert_eq!(found[0], expected);
             assert_eq!(lookup.tried_first(), Some(expected.ip()));
+            assert_eq!(lookup.others().len(), 2);
         }
+        let from = StartAt { skip: 0, address: Some(at(13).ip()) };
+        let lookup = Lookup::new(from, Some(known));
+        let found: Vec<_> = lookup.resolve("files.test".parse().unwrap()).await.unwrap().collect();
+        assert_eq!(found, [at(13), at(11), at(12)]);
     }
 
     #[test]

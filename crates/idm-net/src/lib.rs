@@ -19,11 +19,13 @@ pub mod fetch;
 pub mod ftp;
 pub mod limiter;
 pub mod mirror;
+mod opening;
 pub mod place;
 pub mod range;
 pub mod sftp;
 pub mod stream;
 pub mod topology;
+pub mod upstream;
 
 /// The URL type this crate speaks, so callers can parse one without taking
 /// a direct dependency on the HTTP client.

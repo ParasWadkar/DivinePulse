@@ -423,8 +423,8 @@ where
 
     // See the same step in `ftp`.
     let from = format!("sftp://{}{}", target.host, target.path);
-    let path = options.place.finish(&final_path, |path| {
-        prealloc::finalize(&working_file(path, "idmpart"), path, &from, "")
+    let path = options.place.finish(&final_path, |path, whole| {
+        prealloc::finalize(&working_file(path, "idmpart"), whole, &from, "")
     })?;
     Ok(SftpReport { path, bytes: written, resumed_bytes: resume_from })
 }

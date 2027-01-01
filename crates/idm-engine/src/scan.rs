@@ -227,6 +227,9 @@ pub async fn scan(tool: &Path, file: &Path) -> Verdict {
     // finished download quietly disappearing.
     command.arg("-DisableRemediation");
     command.stdin(std::process::Stdio::null());
+    // A download cancelled while it is being looked at is about to be thrown
+    // away, which cannot be done while this has it open.
+    command.kill_on_drop(true);
 
     #[cfg(windows)]
     {

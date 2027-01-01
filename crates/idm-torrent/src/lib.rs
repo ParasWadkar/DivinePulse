@@ -781,9 +781,19 @@ impl Torrents {
     /// not spend two. librqbit has a limit per torrent as well, but fixes it
     /// when the torrent is added, and this has to change as torrents finish.
     ///
-    /// Retuned live, so nothing is torn down to change it.
+    /// Retuned live, so nothing is torn down to change it. Told the limit it
+    /// already has, it does nothing: librqbit would start the second's
+    /// allowance afresh, and asking often would be a way round the limit.
     pub fn set_upload_limit(&self, bytes_per_sec: u64) {
-        self.session.ratelimits.set_upload_bps(upload_limit(bytes_per_sec));
+        let limit = upload_limit(bytes_per_sec);
+        if self.session.ratelimits.get_upload_bps() != limit {
+            self.session.ratelimits.set_upload_bps(limit);
+        }
+    }
+
+    /// What it is held to now, in bytes a second. Zero for no limit.
+    pub fn upload_limit(&self) -> u64 {
+        self.session.ratelimits.get_upload_bps().map_or(0, |limit| limit.get().into())
     }
 }
 

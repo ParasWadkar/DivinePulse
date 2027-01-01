@@ -61,6 +61,28 @@ async fn an_ordinary_archive_is_unpacked_beside_itself() {
 }
 
 #[tokio::test]
+async fn one_that_nobody_is_waiting_for_stops_and_clears_up_after_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = vec![5u8; 40 << 20];
+    let names: Vec<String> = (0..6).map(|n| format!("part{n}.bin")).collect();
+    let entries: Vec<(&str, &[u8])> = names.iter().map(|name| (&**name, &*body)).collect();
+    let archive = written(dir.path(), &zip_of(&entries));
+
+    let folder = dir.path().join("pack");
+    let going = tokio::spawn(async move { unpack::unpack(&archive).await });
+    let late = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !folder.join("part0.bin").exists() {
+        assert!(std::time::Instant::now() < late, "it never began");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    going.abort();
+    while folder.exists() {
+        assert!(std::time::Instant::now() < late, "a half unpacked folder was left");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
 async fn a_name_that_climbs_writes_nothing_outside_the_folder() {
     // The one that matters. An entry called `../escaped.txt` in a program
     // that joins names onto a folder lands one level up — and `..\..\` far

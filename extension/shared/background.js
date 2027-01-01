@@ -173,6 +173,9 @@ async function paintIcon(state) {
   } else if (state.paired === false) {
     badge = "?";
     colour = "#b45309";
+  } else if (state.integrationEnabled === false) {
+    badge = "off";
+    colour = "#6b7280";
   }
   try {
     await api.action.setBadgeText({ text: badge });
@@ -216,19 +219,35 @@ async function sendToHost(message) {
 
 /** Says hello, which doubles as the pairing request. */
 async function greet() {
-  const label = `${await browserLabel()} on this PC`;
-  const reply = await sendToHost({ type: "hello", label });
+  return introduce("hello");
+}
 
-  switch (reply.type) {
-    case "ready":
-      return setState({ paired: true, unavailable: false, reason: null });
-    case "pairing_pending":
-      return setState({ paired: false, unavailable: false, reason: "awaiting approval" });
-    case "declined":
-      return setState({ paired: false, unavailable: false, reason: reply.reason });
-    default:
-      return setState({ paired: false, unavailable: true, reason: reply.reason ?? "unavailable" });
+/**
+ * Says who is asking: "hello" on every wake, "pair" when somebody pressed the
+ * button. Only the second opens the app, or asks again after a no.
+ */
+async function introduce(type) {
+  const reply = await sendToHost({ type, label: `${await browserLabel()} on this PC` });
+  if (reply.type === "unavailable" || reply.type === "error") {
+    return setState({ unavailable: true, reason: reply.reason ?? reply.message ?? "unavailable" });
   }
+  // Being let in is not the whole of it: either switch may be off in the app.
+  return refresh();
+}
+
+/** Asks how things stand. Puts no question to anybody. */
+async function refresh() {
+  const reply = await sendToHost({ type: "get_state" });
+  if (reply.type !== "state") {
+    return setState({ unavailable: true, reason: reply.reason ?? reply.message ?? "unavailable" });
+  }
+  return setState({
+    paired: reply.paired,
+    waiting: reply.waiting,
+    integrationEnabled: reply.integration_enabled,
+    unavailable: false,
+    reason: null,
+  });
 }
 
 /** Specific names first: every Chromium browser also says "Chrome". */
@@ -943,22 +962,11 @@ api.runtime.onMessage.addListener((message, _sender, respond) => {
   (async () => {
     switch (message?.type) {
       case "getStatus": {
-        const reply = await sendToHost({ type: "get_state" });
-        if (reply.type === "state") {
-          await setState({
-            paired: reply.paired,
-            integrationEnabled: reply.integration_enabled,
-            unavailable: false,
-          });
-        } else {
-          await setState({ unavailable: true, reason: reply.reason });
-        }
-        respond({ state: await getState(), settings: await getSettings() });
+        respond({ state: await refresh(), settings: await getSettings() });
         break;
       }
       case "pair": {
-        await greet();
-        respond({ state: await getState() });
+        respond({ state: await introduce("pair") });
         break;
       }
       case "setSettings": {
@@ -1139,14 +1147,8 @@ api.alarms?.onAlarm.addListener(async (alarm) => {
 
   if (state.paired === false) {
     // Reachable but not paired: ask only whether that has changed. Greeting
-    // here would raise a fresh pairing prompt every minute, including right
-    // after the user declined one -- turning a refusal into a nag.
-    const reply = await sendToHost({ type: "get_state" });
-    if (reply.type === "state") {
-      await setState({ paired: reply.paired, unavailable: false });
-    } else if (reply.type === "unavailable") {
-      await setState({ unavailable: true, reason: reply.reason });
-    }
+    // here would raise a fresh pairing prompt every minute.
+    await refresh();
   }
 });
 

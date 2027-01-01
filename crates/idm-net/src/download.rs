@@ -51,6 +51,7 @@ use crate::crew::Crew;
 use crate::facts::OwnedFacts;
 use crate::fetch::{FetchConfig, FetchOutcome, FetchStop, SegmentRequest, fetch_claim, receive};
 use crate::mirror::{Source, Sources};
+use crate::opening::{Opened, OpeningError};
 use crate::place::{Place, working_file};
 
 /// How much is asked for when the only question is about the file: whether the
@@ -184,6 +185,17 @@ pub struct DownloadConfig {
 }
 
 impl DownloadConfig {
+    /// Answers with this name and password wherever one is asked for.
+    ///
+    /// The question about the file and the fetching of it are done by two
+    /// parts that each keep their own, and both have to be told. Told only
+    /// one, a download asks once, is let in, and is refused every piece.
+    pub fn log_in(&mut self, login: crate::auth::HttpCredential) {
+        let state = Arc::new(crate::auth::AuthState::new(login));
+        self.http.auth = Some(Arc::clone(&state));
+        self.fetch.auth = Some(state);
+    }
+
     /// Passes a note on, if anyone is listening. Never fails a download.
     fn note(&self, what: impl std::fmt::Display) {
         if let Some(notes) = &self.notes {
@@ -789,60 +801,6 @@ struct Whole {
     filename: String,
 }
 
-/// How long the first connection of a download may take before another address
-/// is tried beside it.
-const SLOW_TO_CONNECT: Duration = Duration::from_secs(1);
-
-/// Sends the request that opens a download, and does not wait long on an
-/// address that cannot be reached.
-///
-/// There is nothing yet to compare with, so the first attempt is left running
-/// and whichever answers is used. A server of several addresses with one dead
-/// otherwise costs every download that starts there seconds of nothing.
-async fn send_opening<F>(
-    http: &HttpConfig,
-    url: &str,
-    request: F,
-) -> Result<(reqwest::Response, Option<String>), DownloadError>
-where
-    F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
-{
-    let (client, reach, lookup) = crate::client::prober(http, 0)?;
-    let mut first = std::pin::pin!(crate::auth::send(request(&client), http.auth.as_ref(), url));
-    let slow = async {
-        while !(reach.is_stuck(SLOW_TO_CONNECT) && lookup.tried_first().is_some()) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    tokio::select! {
-        answer = &mut first => return answer.map_err(DownloadError::Request),
-        () = slow => {}
-    }
-
-    let (client, _, _) = crate::client::prober(http, 1)?;
-    let mut second = std::pin::pin!(crate::auth::send(request(&client), http.auth.as_ref(), url));
-    tokio::select! {
-        answer = &mut first => match answer {
-            Ok(answer) => Ok(answer),
-            Err(_) => second.await.map_err(DownloadError::Request),
-        },
-        answer = &mut second => match answer {
-            Ok(answer) if answer.0.status().is_success() => {
-                if reach.is_stuck(SLOW_TO_CONNECT) && let Some(dead) = lookup.tried_first() {
-                    crate::edges::could_not_reach(dead);
-                }
-                Ok(answer)
-            }
-            // An address good for one visit may have been used up by the first
-            // attempt, so a refusal of the second is not yet the answer.
-            other => match first.await {
-                Ok(answer) => Ok(answer),
-                Err(_) => other.map_err(DownloadError::Request),
-            },
-        },
-    }
-}
-
 /// Asks for the first `first` bytes, and with them everything about the file.
 async fn ask(config: &DownloadConfig, first: u64) -> Result<Answer, DownloadError> {
     let trace = std::env::var_os("IDM_TRACE_PHASES").is_some();
@@ -875,18 +833,28 @@ async fn ask(config: &DownloadConfig, first: u64) -> Result<Answer, DownloadErro
     // Through the auth helper rather than `send`, so a server that wants a
     // password gets answered here -- once -- instead of the 401 travelling
     // all the way to the scheduler as an unexplained failure.
-    let (response, refusal) = tokio::time::timeout(
+    let opened = tokio::time::timeout(
         config.http.request_timeout,
-        send_opening(&config.http, &config.url, request),
+        crate::opening::send(
+            |from| crate::client::prober(&config.http, from),
+            request,
+            config.http.auth.as_ref(),
+            &config.url,
+        ),
     )
     .await
-    .map_err(|_| DownloadError::Stalled { attempts: 1 })??;
+    .map_err(|_| DownloadError::Stalled { attempts: 1 })?
+    .map_err(|error| match error {
+        OpeningError::Client(error) => DownloadError::Client(error),
+        OpeningError::Request(error) => DownloadError::Request(error),
+    })?;
+    let Opened { response, refusal, took, .. } = opened;
     // Said out loud whatever happens next: "this server wants Windows
     // sign-in" is worth having even on a response that then succeeds.
     if let Some(refusal) = refusal {
         config.note(&refusal);
     }
-    let probe_rtt = sent_at.elapsed() / 2;
+    let probe_rtt = took / 2;
     if trace {
         eprintln!(
             "phase   {:>7.1}ms  probe response ({:.1}ms on the wire)",
@@ -931,12 +899,123 @@ fn filename_for(
     response: &reqwest::Response,
     facts: &OwnedFacts,
 ) -> String {
-    config
-        .filename
-        .clone()
-        .or_else(|| filename_from_disposition(response))
-        .or_else(|| filename_from_url(&facts.final_url))
-        .unwrap_or_else(|| "download.bin".to_owned())
+    config.filename.clone().or_else(|| filename_from_disposition(response)).unwrap_or_else(|| {
+        let kind = response.headers().get(CONTENT_TYPE).and_then(|kind| kind.to_str().ok());
+        // Where it was sent on to is where the file is, and is usually
+        // the better name. Not when that is a string of digits and the
+        // address asked for said it was `setup.exe`.
+        let asked = filename_from_url(&config.url).filter(|name| says_what_it_is(name));
+        match filename_from_url(&facts.final_url) {
+            Some(name) if says_what_it_is(&name) => name,
+            found => asked.unwrap_or_else(|| named_for_its_kind(found, kind)),
+        }
+    })
+}
+
+/// Whether a name ends in something that looks like a file extension.
+pub fn has_extension(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 8
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether a name's ending is about the file, and not about whatever program
+/// on the server sends it: `download.php?id=7` may be anything at all.
+pub fn says_what_it_is(name: &str) -> bool {
+    const PROGRAMS: [&str; 14] = [
+        "php", "phtml", "asp", "aspx", "ashx", "axd", "jsp", "jspx", "do", "action", "cgi", "pl",
+        "cfm", "dll",
+    ];
+    has_extension(name)
+        && name.rsplit_once('.').is_none_or(|(_, extension)| {
+            !PROGRAMS.iter().any(|program| extension.eq_ignore_ascii_case(program))
+        })
+}
+
+/// A name for a file whose address does not say what it is, going by what the
+/// server says it is.
+///
+/// A file with no extension is one Windows will not open. This used to be
+/// `download.bin`, or the bare end of the address, with the server saying all
+/// along that it was a PDF.
+fn named_for_its_kind(name: Option<String>, kind: Option<&str>) -> String {
+    match (name, kind.and_then(extension_of)) {
+        (Some(name), Some(extension)) => {
+            let stem = match name.rsplit_once('.') {
+                // The program that sent it.
+                Some((stem, _)) if has_extension(&name) => stem,
+                _ => &name,
+            };
+            format!("{stem}.{extension}")
+        }
+        (Some(name), None) => name,
+        (None, extension) => format!("download.{}", extension.unwrap_or("bin")),
+    }
+}
+
+/// What files of a kind end in.
+///
+/// Only where the kind settles it. `application/octet-stream` is a server
+/// saying it does not know, `text/plain` is what older ones say instead, and
+/// a web page is told from its name in other places than this.
+fn extension_of(kind: &str) -> Option<&'static str> {
+    let kind = kind.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    Some(match kind.as_str() {
+        "application/pdf" => "pdf",
+        "application/zip" | "application/x-zip-compressed" | "application/x-zip" => "zip",
+        "application/x-7z-compressed" => "7z",
+        "application/vnd.rar" | "application/x-rar-compressed" | "application/x-rar" => "rar",
+        "application/gzip" | "application/x-gzip" => "gz",
+        "application/x-bzip2" => "bz2",
+        "application/x-xz" => "xz",
+        "application/zstd" => "zst",
+        "application/x-tar" => "tar",
+        "application/vnd.microsoft.portable-executable"
+        | "application/x-msdownload"
+        | "application/x-msdos-program" => "exe",
+        "application/x-msi" => "msi",
+        "application/x-iso9660-image" => "iso",
+        "application/vnd.android.package-archive" => "apk",
+        "application/java-archive" => "jar",
+        "application/epub+zip" => "epub",
+        "application/x-bittorrent" => "torrent",
+        "application/json" => "json",
+        "application/rtf" | "text/rtf" => "rtf",
+        "application/msword" => "doc",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/vnd.oasis.opendocument.text" => "odt",
+        "application/vnd.oasis.opendocument.spreadsheet" => "ods",
+        "text/csv" => "csv",
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/avif" => "avif",
+        "image/heic" => "heic",
+        "image/bmp" => "bmp",
+        "image/tiff" => "tiff",
+        "image/svg+xml" => "svg",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/x-matroska" => "mkv",
+        "video/quicktime" => "mov",
+        "video/x-msvideo" => "avi",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/ogg" => "ogg",
+        "audio/opus" => "opus",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/aac" => "aac",
+        _ => return None,
+    })
 }
 
 /// Whether what the server said rules out fetching in parts and nothing more.
@@ -1111,10 +1190,10 @@ async fn download_whole<F: FnMut(Progress)>(
         let _ = prealloc::clear_sparse(&data);
     }
     drop(data);
-    let final_path = config.place.finish(&final_path, |path| {
+    let final_path = config.place.finish(&final_path, |path, whole_path| {
         prealloc::finalize(
             &working_file(path, "idmpart"),
-            path,
+            whole_path,
             &whole.facts.final_url,
             config.referrer.as_deref().unwrap_or_default(),
         )
@@ -1192,6 +1271,13 @@ async fn pour<F: FnMut(Progress)>(
 ///
 /// Taken at its word unless the server says to save it, which is the one
 /// reason to believe a `text/html` is meant as a download.
+/// Whether a file of this name is a web page being saved as one.
+fn is_a_page_by_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ending)| {
+        ["html", "htm", "xhtml", "mht", "mhtml"].iter().any(|it| ending.eq_ignore_ascii_case(it))
+    })
+}
+
 fn is_a_page(response: &reqwest::Response) -> bool {
     let header = |name| response.headers().get(name).and_then(|value| value.to_str().ok());
     let html = header(CONTENT_TYPE).is_some_and(|kind| {
@@ -1269,9 +1355,17 @@ fn parameters(header: &str) -> Vec<(String, String)> {
 }
 
 /// What the end of an address calls the file.
+///
+/// The last part that says anything: `/get/app/` is about an app. The site's
+/// own name is not a part of it.
 pub fn filename_from_url(url: &str) -> Option<String> {
-    let path = url.split(['?', '#']).next()?;
-    sanitise_filename(&unescaped(path.rsplit('/').next()?))
+    let whole = url.split(['?', '#']).next()?;
+    let path = match whole.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?.1,
+        None => whole,
+    };
+    let last = path.rsplit('/').find(|part| !part.is_empty())?;
+    sanitise_filename(&unescaped(last))
 }
 
 fn percent_decoded(text: &str) -> Vec<u8> {
@@ -1395,6 +1489,13 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
                 return Err(DownloadError::AnotherFile);
             }
             if config.refuse_pages && !begun && page {
+                return Err(DownloadError::WebPage);
+            }
+            // Half of something is here, and what the address gives now is a
+            // page: a sign-in that ran out, most likely. Going on would find
+            // that the two do not match and begin again with the page, over
+            // everything that had been fetched.
+            if begun && page && !is_a_page_by_name(&target.filename) {
                 return Err(DownloadError::WebPage);
             }
             (target, (!begun).then_some((response, holds)))
@@ -2208,16 +2309,17 @@ pub async fn download_with_progress<F: FnMut(Progress)>(
     drop(data);
     phase("synced");
 
-    let final_path = config.place.finish(&final_path, |path| {
+    let final_path = config.place.finish(&final_path, |path, whole| {
         prealloc::finalize(
             &working_file(path, "idmpart"),
-            path,
+            whole,
             &target.pinned_url,
             config.referrer.as_deref().unwrap_or_default(),
-        )
+        )?;
+        let _ = std::fs::remove_file(working_file(path, "idmjrn"));
+        std::io::Result::Ok(())
     })?;
     phase("renamed");
-    let _ = std::fs::remove_file(working_file(&final_path, "idmjrn"));
 
     // Record what this run learned, now that it has finished successfully.
     //
@@ -2583,6 +2685,20 @@ mod tests {
             Some("file.zip".into())
         );
         assert_eq!(filename_from_url("https://x.invalid/"), None);
+        assert_eq!(filename_from_url("https://x.invalid"), None, "the site is not a file");
+        assert_eq!(filename_from_url("https://x.invalid/get/app/?v=2"), Some("app".into()));
+    }
+
+    #[test]
+    fn a_name_that_does_not_say_what_it_is_is_given_an_ending() {
+        let named = |name: &str, kind| named_for_its_kind(Some(name.into()), Some(kind));
+        assert_eq!(named("download.php", "application/pdf; charset=binary"), "download.pdf");
+        assert_eq!(named("9f3a-77", "Application/ZIP"), "9f3a-77.zip");
+        assert_eq!(named("LICENSE", "text/plain"), "LICENSE", "what a server says of anything");
+        assert_eq!(named("watch", "text/html"), "watch");
+        assert_eq!(named_for_its_kind(None, Some("video/mp4")), "download.mp4");
+        assert_eq!(named_for_its_kind(None, None), "download.bin");
+        assert!(says_what_it_is("setup.exe") && !says_what_it_is("get.ashx"));
     }
 
     #[test]

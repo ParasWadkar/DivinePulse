@@ -144,7 +144,10 @@ struct Args {
     #[arg(short = 'o', long, default_value = ".")]
     out: PathBuf,
 
-    /// Override the filename.
+    /// Override the filename, replacing a file of that name if there is one.
+    ///
+    /// Without this nothing already there is replaced: a file whose own name
+    /// is taken is saved as `name (1)`.
     #[arg(long)]
     name: Option<String>,
 
@@ -485,6 +488,7 @@ async fn main() -> std::process::ExitCode {
     let mut config = DownloadConfig::new(&url, &args.out);
     config.profiles = store.clone().map(|store| store as std::sync::Arc<dyn ProfileStore>);
     config.filename = args.name.clone();
+    config.place = place_for(&args);
     config.fixed_connections = args.connections;
     config.conn.per_host_max = args.max_connections.max(1);
     config.allow_set_valid_data = args.aggressive_prealloc;
@@ -507,8 +511,7 @@ async fn main() -> std::process::ExitCode {
     config.cookies = args.cookies.clone();
     if let Some(user) = &args.user {
         let password = args.password.as_deref().unwrap_or_default();
-        let login = idm_net::auth::HttpCredential::new(user, password);
-        config.http.auth = Some(std::sync::Arc::new(idm_net::auth::AuthState::new(login)));
+        config.log_in(idm_net::auth::HttpCredential::new(user, password));
     }
 
     let show_progress = !args.quiet && !args.json && std::io::stderr().is_terminal();
@@ -522,7 +525,7 @@ async fn main() -> std::process::ExitCode {
     // A manifest is not a file. Recognised by its address here; the body is
     // what actually decides, inside.
     if idm_net::stream::looks_like_manifest(&url) {
-        return download_stream(&url, &args, show_progress, limiter).await;
+        return download_stream(&url, &args, show_progress, config.http, limiter).await;
     }
     if idm_net::ftp::handles(&url) {
         return download_ftp(&url, &args, show_progress, limiter).await;
@@ -881,6 +884,18 @@ fn tracing_subscriber_init() {
     }
 }
 
+/// Whether the file goes where it was told to, or beside what is there.
+///
+/// A name that was asked for is a script fetching the same file every night
+/// and expecting to find the new one. A name nobody chose is no reason to
+/// lose whatever already has it.
+fn place_for(args: &Args) -> std::sync::Arc<idm_net::place::Place> {
+    std::sync::Arc::new(match args.name {
+        Some(_) => idm_net::place::Place::default(),
+        None => idm_net::place::Place::beside(),
+    })
+}
+
 /// Downloads over SFTP.
 async fn download_sftp(
     url: &str,
@@ -889,6 +904,7 @@ async fn download_sftp(
     limiter: Option<std::sync::Arc<idm_net::limiter::RateLimiter>>,
 ) -> std::process::ExitCode {
     let mut options = idm_net::sftp::SftpOptions::new(args.out.clone());
+    options.place = place_for(args);
     options.limiter = limiter;
     options.filename = args.name.clone();
     options.username = args.user.clone();
@@ -940,6 +956,7 @@ async fn download_ftp(
     limiter: Option<std::sync::Arc<idm_net::limiter::RateLimiter>>,
 ) -> std::process::ExitCode {
     let mut options = idm_net::ftp::FtpOptions::new(args.out.clone());
+    options.place = place_for(args);
     options.limiter = limiter;
     options.filename = args.name.clone();
     options.username = args.user.clone();
@@ -984,6 +1001,7 @@ async fn download_stream(
     url: &str,
     args: &Args,
     show_progress: bool,
+    http: idm_net::client::HttpConfig,
     limiter: Option<std::sync::Arc<idm_net::limiter::RateLimiter>>,
 ) -> std::process::ExitCode {
     let mut options = idm_net::stream::StreamOptions::new(args.out.clone());
@@ -992,6 +1010,7 @@ async fn download_stream(
     options.referrer = args.referrer.clone();
     options.cookies = args.cookies.clone();
     options.max_height = args.max_height;
+    options.http = http;
     // The same folder the app installs a fetched ffmpeg into, so a tool
     // fetched from the window is found here too rather than only there.
     options.sidecar_dir = Some(idm_engine::sidecars::dir());

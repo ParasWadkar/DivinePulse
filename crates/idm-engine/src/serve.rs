@@ -28,9 +28,9 @@ use idm_ipc::server::{ClientInfo, Handler};
 use idm_ipc::{IpcServer, SessionToken};
 use idm_net::download::{
     DownloadConfig, DownloadError, Progress, download_with_progress, filename_from_url,
-    sanitise_filename,
+    has_extension, sanitise_filename, says_what_it_is,
 };
-use idm_net::place::{RenameError, move_working_files};
+use idm_net::place::{RenameError, move_working_files, numbered};
 use tokio::sync::Mutex;
 
 struct JobRecord {
@@ -90,6 +90,17 @@ struct JobRecord {
     /// Where yt-dlp said it would put the video, once it has. Its unfinished
     /// parts are named after this.
     video_at: Option<PathBuf>,
+    /// The finished file, once this download has made one of its own.
+    ///
+    /// Never one that was there before it, nor anything of a torrent's, so
+    /// that cancelling may take it away.
+    made: Option<PathBuf>,
+    /// The browser's cookies let this in, and they are not here any more:
+    /// they are never written down.
+    signed_out: bool,
+    /// A name and password were typed for this one download, and are not to
+    /// be replaced by what is saved for the site.
+    login_typed: bool,
 }
 
 /// What a job that has been handed a slot is spending its time on.
@@ -245,6 +256,7 @@ impl JobRecord {
         self.status.already = None;
         self.waiting = true;
         self.dismissed = false;
+        self.made = None;
     }
 
     /// Whether this is a reason for the machine not to go to sleep.
@@ -311,6 +323,29 @@ impl Drop for InOrder {
     }
 }
 
+/// Lets requests about the same thing through one at a time.
+///
+/// Between finding that nothing is fetching an address and putting it on the
+/// list, the server is asked for a name and a proxy script may be run, and
+/// that can take seconds. A second press in between found nothing either, and
+/// the same file was fetched twice, side by side.
+#[derive(Default)]
+struct Turnstile(std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>);
+
+impl Turnstile {
+    /// Waits for whoever is through before. Over when the answer is dropped.
+    async fn enter(&self, about: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            turns.retain(|_, turn| turn.strong_count() > 0);
+            let turn = turns.get(about).and_then(std::sync::Weak::upgrade).unwrap_or_default();
+            turns.insert(about.to_owned(), Arc::downgrade(&turn));
+            turn
+        };
+        turn.lock_owned().await
+    }
+}
+
 /// How many torrents may fetch a file from the front at once.
 ///
 /// Each one holds a place in the small pool librqbit checks and writes
@@ -361,6 +396,8 @@ struct Inner {
     /// Checked against the disk as well, so an existing file is not
     /// overwritten either.
     claimed: Mutex<std::collections::HashSet<PathBuf>>,
+    /// What is being asked for and is not on the list yet.
+    arriving: Turnstile,
     pairings: Mutex<PairingStore>,
     /// The post-download action counting down, if one is.
     ///
@@ -573,6 +610,7 @@ impl Engine {
                 limiter,
                 queue_limiters: Mutex::new(queue_limiters),
                 claimed: Mutex::new(std::collections::HashSet::new()),
+                arriving: Turnstile::default(),
                 armed: Mutex::new(None),
                 torrents: Mutex::new(None),
                 torrent_users: AtomicUsize::new(0),
@@ -724,24 +762,7 @@ impl Engine {
     /// checked too, because an interrupted download holds a name it means
     /// to finish using.
     async fn claim_destination(&self, dir: &std::path::Path, filename: &str) -> (String, PathBuf) {
-        let mut claimed = self.inner.claimed.lock().await;
-
-        for attempt in 0..1000u32 {
-            let candidate =
-                if attempt == 0 { filename.to_owned() } else { numbered(filename, attempt) };
-            let path = dir.join(&candidate);
-            let part = dir.join(format!("{candidate}.idmpart"));
-
-            if !claimed.contains(&path) && !path.exists() && !part.exists() {
-                claimed.insert(path.clone());
-                return (candidate, path);
-            }
-        }
-
-        // A thousand files of the same name is not a case worth more code;
-        // the download proceeds and the last one wins, as it did before.
-        let path = dir.join(filename);
-        (filename.to_owned(), path)
+        claim_destination(&self.inner, dir, filename).await
     }
 
     async fn enqueue(&self, client: &ClientInfo, mut request: DownloadRequest) -> Response {
@@ -793,6 +814,9 @@ impl Engine {
         // Settled once, because three later decisions turn on it and
         // re-parsing in each place is how they come to disagree.
         let torrent = idm_torrent::Source::parse(&request.url);
+
+        // Held until this one is on the list, where a second asking finds it.
+        let turn = self.inner.arriving.enter(&request.url).await;
 
         // A name the URL cannot supply is asked of the server before anything
         // is decided. See `name_from_server`. Never for a torrent: there is
@@ -856,24 +880,9 @@ impl Engine {
         // The chosen folder if there is one, else the default the engine was
         // started with. Read now, so a change applies to what is queued next
         // and never moves a download already under way.
-        let base_dir = if settings.download_dir.is_empty() {
-            self.inner.output_dir.clone()
-        } else {
-            let chosen = PathBuf::from(&settings.download_dir);
-            // Not silently the default: a drive that has been unplugged since
-            // the folder was chosen should be said out loud, because files
-            // appearing somewhere other than where the person was told would
-            // be worse than a refusal. From the browser it falls back to the
-            // browser's own downloader, which is the safe direction.
-            if let Err(error) = std::fs::create_dir_all(&chosen) {
-                return Response::Rejected {
-                    reason: format!(
-                        "the download folder {} is not available: {error}",
-                        chosen.display()
-                    ),
-                };
-            }
-            chosen
+        let base_dir = match folder_to_use(&self.inner, &settings) {
+            Ok(folder) => folder,
+            Err(reason) => return Response::Rejected { reason },
         };
         let output_dir = match category {
             Some(category) => base_dir.join(category),
@@ -936,6 +945,7 @@ impl Engine {
             .clone()
             .zip(request.password.clone())
             .filter(|(name, _)| !name.is_empty());
+        let login_typed = typed.is_some();
         self.attach_credential(&mut config, typed).await;
         config.profiles =
             self.inner.store.clone().map(|store| store as Arc<dyn idm_core::sched::ProfileStore>);
@@ -1024,9 +1034,13 @@ impl Engine {
                 pick_by: None,
                 torrent_files: None,
                 video_at: None,
+                made: None,
+                signed_out: false,
+                login_typed,
             },
         )
         .await;
+        drop(turn);
         if let Some(have) = &already {
             // Marked as well as paused, so that a restart asks again rather
             // than showing a download that stopped for no stated reason.
@@ -1152,6 +1166,9 @@ impl Engine {
     /// under the same lock that adds it: two downloads arriving together
     /// would otherwise be given the same one.
     async fn join_the_list(&self, id: JobId, mut record: JobRecord) {
+        if record.waiting {
+            stand_down(&self.inner).await;
+        }
         let position = {
             let mut jobs = self.inner.jobs.lock().await;
             let position =
@@ -1283,6 +1300,8 @@ impl Engine {
         let Some(store) = self.inner.store.clone() else {
             return Response::Rejected { reason: "there is no download history".into() };
         };
+        // A second press waits, and then finds what the first one started.
+        let _turn = self.inner.arriving.enter(&format!("row {row_id}")).await;
 
         // Already live under some id. Starting a second copy from the same
         // row would race it for the same bytes, so a failed one still on the
@@ -1329,15 +1348,6 @@ impl Engine {
             _ => return Response::Rejected { reason: "that download is already going".into() },
         }
 
-        // The cookies that authorised it, if any, were never written to the
-        // database -- see the crate documentation -- so there is nothing to
-        // resume with here. Saying so is more useful than a 403.
-        if row.needs_browser_auth {
-            return Response::Rejected {
-                reason: "this download was authorised by your browser; start it there again".into(),
-            };
-        }
-
         // The replacement wins from here on, and is written back to the row:
         // a download picked up from History a second time should start from
         // the address that worked, not the one that expired.
@@ -1370,8 +1380,17 @@ impl Engine {
         self.attach_credential(&mut config, None).await;
         config.profiles =
             self.inner.store.clone().map(|store| store as Arc<dyn idm_core::sched::ProfileStore>);
+        if fresh_url.is_none() {
+            config.expected = what_it_was(&row);
+        }
 
+        // Its name again only where its bytes are waiting under it. Since it
+        // stopped, the name may have gone to something else, and one with
+        // nothing to carry on from is given a free one as it starts.
         let destination = PathBuf::from(&row.output_dir).join(&row.filename);
+        let claimed = (has_part_file(&destination)
+            && self.inner.claimed.lock().await.insert(destination.clone()))
+        .then_some(destination);
         // Whatever queue it was in before, so starting a download again from
         // History does not quietly promote it past everything in that queue.
         let queue = row.queue_id;
@@ -1404,14 +1423,13 @@ impl Engine {
             can_rename: false,
         };
 
-        self.inner.claimed.lock().await.insert(destination.clone());
         self.inner.rows.lock().await.insert(id, row.id);
         self.join_the_list(
             id,
             JobRecord {
                 status,
                 abort: None,
-                claimed: Some(destination),
+                claimed,
                 config: Box::new(config),
                 waiting: true,
                 queue,
@@ -1425,6 +1443,9 @@ impl Engine {
                 // the better of the two mistakes, but the answer is known.
                 torrent_files: chosen_files(row.torrent_files.as_deref()),
                 video_at: None,
+                made: None,
+                signed_out: row.needs_browser_auth,
+                login_typed: false,
             },
         )
         .await;
@@ -1445,11 +1466,11 @@ impl Engine {
     /// One the user paused comes back paused, whatever the setting says. The
     /// setting is about what was interrupted, and that one was not.
     ///
-    /// A download that was authorised by browser cookies is restored but
-    /// never started automatically. The cookies were deliberately not kept,
-    /// so retrying it would produce a refusal from the server and an error
-    /// the user has no way to connect to anything they did. Saying so is
-    /// more useful than failing.
+    /// One the browser sent cookies with goes on like any other. The cookies
+    /// were deliberately not kept, so the server may refuse it, and it then
+    /// says that the browser has to start it again. That used to be said
+    /// without trying, and nearly every site sets a cookie on everybody:
+    /// most of what came from a browser never carried on by itself.
     ///
     /// A download that failed comes back as failed, with what it said at the
     /// time, and never starts on its own: it is waiting for an answer. It is
@@ -1499,12 +1520,10 @@ impl Engine {
                 .then(|| self.still_have(&row))
                 .flatten();
 
-            let blocked = row.needs_browser_auth;
+            config.expected = what_it_was(&row);
             let failed = row.state == idm_store::JobState::Failed;
             let held = row.state == idm_store::JobState::Paused;
-            let starts = auto && !blocked && !held;
-            let by_browser =
-                || "this download was authorised by your browser; start it there again".to_owned();
+            let starts = auto && !held;
             let status = JobStatus {
                 id,
                 url: row.url.clone(),
@@ -1525,12 +1544,11 @@ impl Engine {
                     // Rows from before the short form have only the long one.
                     row.error_summary.clone().or_else(|| row.error.clone())
                 } else {
-                    blocked.then(by_browser)
+                    None
                 },
                 retry_in_secs: None,
-                // Beside the reason it failed rather than over it: trying
-                // again will fail too, for this reason and not for that one.
-                note: (failed && blocked).then(by_browser),
+                note: (failed && row.needs_browser_auth && is_shut_out(row.error_kind.as_deref()))
+                    .then(|| BY_BROWSER.to_owned()),
                 error_kind: if failed { row.error_kind.clone() } else { None },
                 queue: row.queue_id,
                 queue_name: None,
@@ -1573,6 +1591,9 @@ impl Engine {
                     // somebody had left out.
                     torrent_files: chosen_files(row.torrent_files.as_deref()),
                     video_at: None,
+                    made: None,
+                    signed_out: row.needs_browser_auth,
+                    login_typed: false,
                 },
             )
             .await;
@@ -1696,12 +1717,18 @@ impl Engine {
         {
             if request.cookies.is_some() {
                 job.config.cookies.clone_from(&request.cookies);
+                // Looked out for while it was asked for without them.
+                job.config.expected = None;
+                job.signed_out = false;
             }
             if request.referrer.is_some() {
                 job.config.referrer.clone_from(&request.referrer);
             }
             if auth.is_some() {
+                // Both of them: one asks what the file is, the other fetches.
+                job.config.fetch.auth.clone_from(&auth);
                 job.config.http.auth = auth;
+                job.login_typed = true;
             }
             says_who(&mut job.config, request.user_agent.as_deref());
         }
@@ -1982,6 +2009,7 @@ impl Engine {
                     }
                     if let Some(cookies) = cookies {
                         job.config.cookies = Some(cookies);
+                        job.signed_out = false;
                     }
                     job.status.url = url;
                     job.status.state = JobState::Queued;
@@ -1994,6 +2022,7 @@ impl Engine {
                     job.waiting = true;
                     job.attempts = 0;
                     job.dismissed = false;
+                    job.made = None;
                 }
             }
         }
@@ -2041,10 +2070,11 @@ impl Engine {
 
     /// Stops a download and throws away what it had.
     ///
-    /// Only the working files go: the part file and its journal, both named
-    /// after the destination and written by us. A finished file is never
-    /// touched, because cancelling something already on disk would be
-    /// deleting the user's download rather than abandoning a transfer.
+    /// What it was working on goes: the part file and its journal, both named
+    /// after the destination and written by us. And the file itself, when
+    /// every byte is here and it is only being looked over, or a download
+    /// that History calls cancelled would be left sitting in the folder. Once
+    /// it has finished it is the user's, and nothing here touches it.
     async fn cancel(&self, id: JobId) -> Response {
         let claimed = {
             let mut jobs = self.inner.jobs.lock().await;
@@ -2059,6 +2089,7 @@ impl Engine {
                     return Response::Rejected { reason: "that download has finished".into() };
                 }
                 Some(record) => {
+                    let was_finishing = record.is_finishing();
                     if let Some(abort) = record.abort.take() {
                         abort.abort();
                     }
@@ -2070,11 +2101,15 @@ impl Engine {
                     record.status.already = None;
                     record.waiting = false;
                     stop_asking(record);
-                    (record.claimed.clone(), record.video_at.take())
+                    let made = record.made.take().filter(|_| was_finishing);
+                    (record.claimed.clone(), record.video_at.take(), made)
                 }
             }
         };
-        let (claimed, video) = claimed;
+        let (claimed, video, made) = claimed;
+        if let Some(made) = made {
+            throw_away(made).await;
+        }
         if let Some(video) = video {
             // yt-dlp is not killed, only no longer listened to, and stops at
             // the next thing it says. See `video::fetch_with`.
@@ -2357,7 +2392,12 @@ async fn look_at_followed(inner: &Arc<Inner>, follow: &crate::follows::Follow) {
     let engine = Engine { inner: Arc::clone(inner) };
     let settings = inner.settings.lock().await.clone();
     let proxy = crate::proxy::mode_for(&settings, url).await;
-    let listed = if follow.feed {
+    // Asked first, because what the list holds counts as dealt with once it
+    // has been read. With the drive unplugged every new video was refused, and
+    // never thought of again when it was plugged back in.
+    let listed = if let Err(reason) = folder_to_use(inner, &settings) {
+        Err(reason)
+    } else if follow.feed {
         read_feed(url, proxy).await.map(|feed| feed.items)
     } else {
         Engine::videos_of(url, &proxy, follow.to_read()).await
@@ -2870,16 +2910,6 @@ fn says_who(config: &mut DownloadConfig, user_agent: Option<&str>) {
     }
 }
 
-/// Whether a name ends in something that looks like a file extension.
-fn has_extension(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(stem, ext)| {
-        !stem.is_empty()
-            && !ext.is_empty()
-            && ext.len() <= 8
-            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-    })
-}
-
 /// Asks the server what a download is called, when the URL cannot say.
 ///
 /// The destination -- folder and filename -- has to be settled before the
@@ -2912,8 +2942,8 @@ async fn name_from_server(
     )
     .await
     .ok()??;
-    // The probe falls back to the URL's name and then to download.bin; only a
-    // name with an extension is better than what we already had.
+    // The probe falls back to the URL's name; only one with an extension is
+    // better than what we already had.
     has_extension(&filename).then_some(filename)
 }
 
@@ -2957,6 +2987,11 @@ async fn release_claim(inner: &Arc<Inner>, id: JobId) {
     }
 }
 
+/// Whether part of this download is on disk, which settles that it is a file.
+fn has_begun(config: &DownloadConfig) -> bool {
+    config.filename.as_ref().is_some_and(|name| has_part_file(&config.output_dir.join(name)))
+}
+
 /// Whether a download to this path left something behind to carry on from.
 fn has_part_file(destination: &std::path::Path) -> bool {
     let mut part = destination.as_os_str().to_owned();
@@ -2991,19 +3026,81 @@ async fn let_go(inner: &Arc<Inner>, id: JobId) {
     }
 }
 
-/// `report.pdf` and 2 becomes `report (2).pdf`.
+/// What a stored download was, for telling it from whatever its address gives
+/// now that the browser's cookies are not sent with it.
 ///
-/// The counter goes before the extension, because a name ending in
-/// something other than its extension stops opening in the program that
-/// owns it.
-fn numbered(filename: &str, attempt: u32) -> String {
-    match filename.rsplit_once('.') {
-        // A leading dot is the whole name, not an extension.
-        Some((stem, extension)) if !stem.is_empty() => format!("{stem} ({attempt}).{extension}"),
-        _ => format!("{filename} ({attempt})"),
-    }
+/// Usually that is a page asking for a sign-in, with nothing about it to say
+/// that it is not the file.
+fn what_it_was(row: &idm_store::StoredJob) -> Option<idm_net::download::Expected> {
+    row.needs_browser_auth.then(|| idm_net::download::Expected {
+        size: row.total,
+        page: row.mime.as_deref().is_some_and(|kind| kind.contains("html")),
+    })
 }
 
+/// Said beside the reason a download failed, when it had the browser's
+/// cookies once and no longer has.
+const BY_BROWSER: &str = "this download was authorised by your browser; start it there again";
+
+/// Whether a failure is one that being signed in might have prevented.
+fn is_shut_out(kind: Option<&str>) -> bool {
+    use crate::failure::Kind;
+    [
+        Kind::AuthRequired,
+        Kind::HttpForbidden,
+        Kind::HttpBadRequest,
+        Kind::HttpNotFound,
+        Kind::UrlExpired,
+        Kind::DownloadUnknownSize,
+        Kind::DownloadIntegrity,
+    ]
+    .iter()
+    .any(|shut| kind == Some(shut.code()))
+}
+
+/// Deletes a finished file whose download was cancelled at the last moment.
+///
+/// Whatever was reading it has just been told to stop and may not have let go
+/// yet, so it is tried for a while, and out of the way of the answer.
+async fn throw_away(file: PathBuf) {
+    let gone = |file: &Path| match std::fs::remove_file(file) {
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        Ok(()) => true,
+    };
+    if gone(&file) {
+        return;
+    }
+    tokio::spawn(async move {
+        for wait in [50, 100, 250, 500, 1000, 2000, 5000, 10_000] {
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            if gone(&file) {
+                return;
+            }
+        }
+        tracing::warn!(path = %file.display(), "could not delete a cancelled download");
+    });
+}
+
+/// Reserves a destination, as [`Engine::claim_destination`] describes.
+async fn claim_destination(inner: &Inner, dir: &Path, filename: &str) -> (String, PathBuf) {
+    let mut claimed = inner.claimed.lock().await;
+    for attempt in 0..1000u32 {
+        let candidate =
+            if attempt == 0 { filename.to_owned() } else { numbered(filename, attempt) };
+        let path = dir.join(&candidate);
+        let part = dir.join(format!("{candidate}.idmpart"));
+
+        if !claimed.contains(&path) && !path.exists() && !part.exists() {
+            claimed.insert(path.clone());
+            return (candidate, path);
+        }
+    }
+
+    // A thousand files of the same name is not a case worth more code;
+    // the download proceeds and the last one wins, as it did before.
+    let path = dir.join(filename);
+    (filename.to_owned(), path)
+}
 /// Records progress from the download's synchronous callback.
 ///
 /// Uses `try_lock` deliberately: progress is advisory, and a checkpoint should
@@ -3085,6 +3182,7 @@ async fn run_file(
     if let Some(record) = inner.jobs.lock().await.get_mut(&id) {
         record.status.note = None;
     }
+    it_made(inner, id, &report.path, report.total).await;
 
     if report.resumed_bytes > 0 {
         // Worth saying out loud: it is the difference between picking a
@@ -3494,13 +3592,15 @@ async fn begin_seeding(
     total: Option<u64>,
 ) {
     let owned = Arc::clone(inner);
+    // Held until it is written down, so that the task finds itself there: a
+    // torrent not yet known to be seeding was given no limit.
+    let mut seeders = inner.seeders.lock().await;
     let watching = tokio::spawn(async move {
         let inner = owned;
         // Taken inside the task, before `run_torrent`'s own guard drops, so
         // the count never reaches zero in between and the session is not
         // torn down underneath a torrent that is still in the swarm.
         let _using = TorrentUse::begin(&inner);
-        apply_upload_limit(&inner).await;
 
         let started = tokio::time::Instant::now();
         let mut ticker = tokio::time::interval(SEED_POLL);
@@ -3514,6 +3614,9 @@ async fn begin_seeding(
             if !settings.seed_after_download {
                 break;
             }
+            // And because whether anything is still downloading changes with
+            // every torrent begun, paused or finished beside this one.
+            apply_upload_limit(&inner).await;
             let progress = torrent.progress();
             record_torrent(&inner, id, &progress);
 
@@ -3547,7 +3650,7 @@ async fn begin_seeding(
         settle_seeding(&inner, id).await;
     });
 
-    inner.seeders.lock().await.insert(id, watching.abort_handle());
+    seeders.insert(id, watching.abort_handle());
 }
 
 /// Takes a torrent out of the swarm's books, however it got there.
@@ -3568,17 +3671,22 @@ async fn settle_seeding(inner: &Arc<Inner>, id: JobId) {
 /// One limit covers every torrent, because librqbit keeps rate limits on
 /// the session. It is lifted entirely while anything is still downloading:
 /// BitTorrent gives back in proportion to what it receives, so throttling
-/// the upload mid-download throttles the download. Once everything left is
-/// seeding there is nothing to slow down, and the limit is somebody's
-/// connection handed back to them.
+/// the upload mid-download throttles the download. One that is paused is not
+/// downloading. Once everything left is seeding there is nothing to slow
+/// down, and the limit is somebody's connection handed back to them.
 async fn apply_upload_limit(inner: &Arc<Inner>) {
     let Some(session) = inner.torrents.lock().await.clone() else {
         return;
     };
     let seeding_only = {
         let seeders = inner.seeders.lock().await;
-        let live = inner.live_torrents.lock().await;
-        !seeders.is_empty() && live.keys().all(|id| seeders.contains_key(id))
+        let jobs = inner.jobs.lock().await;
+        !seeders.is_empty()
+            && !jobs.iter().any(|(id, job)| {
+                job.status.torrent.is_some()
+                    && job.status.state == JobState::Running
+                    && !seeders.contains_key(id)
+            })
     };
     let limit =
         if seeding_only { inner.settings.lock().await.seed_upload_limit_bytes_per_sec } else { 0 };
@@ -3859,6 +3967,7 @@ async fn run_ftp(
     })
     .await
     .map_err(|error| Failure::from_cause(&error, error.cause()))?;
+    it_made(inner, id, &report.path, report.bytes).await;
     Ok(Some(report.bytes))
 }
 
@@ -3882,6 +3991,7 @@ async fn run_sftp(
     })
     .await
     .map_err(|error| Failure::from_cause(&error, error.cause()))?;
+    it_made(inner, id, &report.path, report.bytes).await;
     Ok(Some(report.bytes))
 }
 
@@ -3927,19 +4037,9 @@ fn name_from_url(url: &str) -> String {
 
 /// Whether the end of an address is worth calling a file.
 ///
-/// `download.php?id=7` is the program that sends the file, and an address
-/// that ends in a slash has no name in it at all.
+/// `download.php?id=7` is the program that sends the file.
 fn names_a_file(url: &str) -> bool {
-    const PROGRAMS: [&str; 14] = [
-        "php", "phtml", "asp", "aspx", "ashx", "axd", "jsp", "jspx", "do", "action", "cgi", "pl",
-        "cfm", "dll",
-    ];
-    filename_from_url(url).is_some_and(|name| {
-        has_extension(&name)
-            && name.rsplit_once('.').is_none_or(|(_, extension)| {
-                !PROGRAMS.iter().any(|program| extension.eq_ignore_ascii_case(program))
-            })
-    })
+    filename_from_url(url).is_some_and(|name| says_what_it_is(&name))
 }
 
 /// Whether a download's name is only the end of its address, with or without
@@ -4066,6 +4166,7 @@ async fn run_video(
     });
     let mut counted = 0;
 
+    let began = std::time::SystemTime::now();
     let name_inner = Arc::clone(inner);
     let name_dir = wanted.output_dir.clone();
     let progress_inner = Arc::clone(inner);
@@ -4110,6 +4211,13 @@ async fn run_video(
     // address at enqueue is wrong by the time this finishes -- and it is
     // the name every later step uses to find the file.
     went_to(inner, id, &fetched.path, fetched.bytes).await;
+    // yt-dlp says where the video is, and not whether it was there before.
+    let is_new = std::fs::metadata(&fetched.path)
+        .and_then(|file| file.created())
+        .is_ok_and(|created| created >= began);
+    if is_new && let Some(record) = inner.jobs.lock().await.get_mut(&id) {
+        record.made = Some(fetched.path.clone());
+    }
     Ok(Some(fetched.bytes))
 }
 
@@ -4117,8 +4225,9 @@ async fn run_video(
 /// proxy setting both hold for it.
 ///
 /// Through this program where it can, since that is the only way a limit can
-/// be shared, or changed half way. A machine whose connections have to go
-/// through a proxy keeps that, and yt-dlp is told a rate as it starts.
+/// be shared, or changed half way, and on from here through the person's own
+/// proxy if they have set one. A machine with a proxy of its own keeps that,
+/// and yt-dlp is told a rate as it starts.
 async fn connect_video(
     wanted: &mut crate::video::Wanted,
     config: &DownloadConfig,
@@ -4126,16 +4235,19 @@ async fn connect_video(
     use idm_net::client::ProxyMode;
 
     let limiter = &config.fetch.limiter;
-    let direct = match &config.http.proxy {
-        ProxyMode::Direct => true,
-        ProxyMode::System => !crate::proxy::machine_has_one(),
+    let (ours, via) = match &config.http.proxy {
+        ProxyMode::Direct => (true, None),
+        ProxyMode::System => (!crate::proxy::machine_has_one(), None),
         ProxyMode::Manual(address) => {
+            // Should the way through here not be had, it goes to theirs by
+            // itself. Never straight out.
             wanted.proxy = Some(address.clone());
-            false
+            let via = idm_net::upstream::Upstream::parse(address, config.http.proxy_auth.clone());
+            (via.is_some(), via)
         }
     };
-    if direct {
-        match crate::relay::Relay::start(limiter.clone()).await {
+    if ours {
+        match crate::relay::Relay::start(limiter.clone(), via).await {
             Ok(relay) => {
                 // yt-dlp hands it on to ffmpeg, which knows only the one kind.
                 wanted.proxy = Some(match wanted.part {
@@ -4171,6 +4283,20 @@ async fn went_to(inner: &Inner, id: JobId, path: &std::path::Path, bytes: u64) {
         record.status.output_dir = dir;
         record.status.downloaded = bytes;
         record.status.total = Some(bytes);
+    }
+}
+
+/// Records a finished file that this download, and nothing else, put there.
+async fn it_made(inner: &Inner, id: JobId, path: &Path, bytes: u64) {
+    let renamed = {
+        let mut jobs = inner.jobs.lock().await;
+        let Some(record) = jobs.get_mut(&id) else { return };
+        record.made = Some(path.to_path_buf());
+        path.file_name().and_then(|name| name.to_str()) != Some(&record.status.filename)
+    };
+    // By `Place::beside`, or because a stream becomes an .mp4.
+    if renamed {
+        went_to(inner, id, path, bytes).await;
     }
 }
 
@@ -4212,7 +4338,7 @@ async fn run_stream(
     {
         record.status.note = Some(note);
     }
-    went_to(inner, id, &report.path, report.bytes).await;
+    it_made(inner, id, &report.path, report.bytes).await;
     Ok(Some(report.bytes))
 }
 
@@ -4342,8 +4468,24 @@ async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
         return;
     }
     // This attempt's own. What the last one left in it is over.
-    config.place = Arc::default();
+    config.place = Arc::new(idm_net::place::Place::beside());
     record.config.place = Arc::clone(&config.place);
+    // One that failed with nothing to show gave its name back, and somebody
+    // else may have it by now: two downloads writing one file, or a finished
+    // one written over.
+    let mut renamed = None;
+    if record.claimed.is_none() && idm_torrent::Source::parse(&config.url).is_none() {
+        let wanted = config.filename.clone().unwrap_or_else(|| record.status.filename.clone());
+        let (name, path) = claim_destination(inner, &config.output_dir, &wanted).await;
+        if name != wanted {
+            record.status.filename.clone_from(&name);
+            renamed = Some(name.clone());
+        }
+        config.filename = Some(name.clone());
+        record.config.filename = Some(name);
+        record.claimed = Some(path);
+    }
+    let login_typed = record.login_typed;
     let task = {
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
@@ -4354,6 +4496,15 @@ async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
                 record.last_progress = std::time::Instant::now();
             }
             set_state(&inner, id, JobState::Running).await;
+            if let Some(name) = renamed
+                && let Some((store, row)) = row_of(&inner, id).await
+                && let Err(error) =
+                    store.set_job_destination(row, &name, &config.output_dir.display().to_string())
+            {
+                tracing::warn!(%error, "could not record a download's new name");
+            }
+            stand_down(&inner).await;
+            settle_the_way(&inner, &mut config, login_typed).await;
 
             // A manifest is not a file. Routed here rather than in the
             // caller so every client — the window, the browser extension,
@@ -4381,6 +4532,8 @@ async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
                 run_ftp(&inner, id, &config).await
             } else if idm_net::sftp::handles(&config.url) {
                 run_sftp(&inner, id, &config).await
+            } else if let Some(total) = is_here_already(&inner, id).await {
+                Ok(Some(total))
             } else {
                 run_file(&inner, id, &config).await
             };
@@ -4398,19 +4551,27 @@ async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
             // because "unable to determine file size" is the true answer
             // and installing a program uninvited is not an answer at all.
             let outcome = match outcome {
-                Err(failure) if worth_asking_yt_dlp(failure.kind, &config.url) => {
+                Err(failure)
+                    if worth_asking_yt_dlp(failure.kind, &config.url) && !has_begun(&config) =>
+                {
                     set_stage(&inner, id, Stage::Supervised).await;
                     match run_video(&inner, id, &config).await {
                         Ok(total) => Ok(total),
                         // Nothing on it that it knows. A page then, and to
                         // be kept as one if the server lets it.
-                        Err(Some(theirs))
-                            if config.refuse_pages && theirs.detail.contains("Unsupported URL") =>
-                        {
-                            config.refuse_pages = false;
-                            set_stage(&inner, id, Stage::of(&config.url)).await;
-                            run_file(&inner, id, &config).await.map_err(|_| theirs)
+                        Err(Some(theirs)) if theirs.detail.contains("Unsupported URL") => {
+                            if config.refuse_pages {
+                                config.refuse_pages = false;
+                                set_stage(&inner, id, Stage::of(&config.url)).await;
+                                run_file(&inner, id, &config).await.map_err(|_| failure)
+                            } else {
+                                Err(failure)
+                            }
                         }
+                        // Nobody was after a video. What yt-dlp makes of a
+                        // page that was sent in place of `setup.exe` is no
+                        // use to whoever wanted that.
+                        Err(Some(_)) if names_a_program(&config.url) => Err(failure),
                         // Its refusal when it had a go, ours when it was
                         // never there to have one.
                         Err(Some(theirs)) => Err(theirs),
@@ -4441,6 +4602,12 @@ async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
                     if failure.transient && !has_waited_enough(&inner, id, &failure).await {
                         schedule_retry(&inner, id, failure).await;
                     } else {
+                        if is_shut_out(Some(failure.kind.code()))
+                            && let Some(record) = inner.jobs.lock().await.get_mut(&id)
+                            && record.signed_out
+                        {
+                            record.status.note = Some(BY_BROWSER.to_owned());
+                        }
                         finish(&inner, id, JobState::Failed, None, Some(failure)).await;
                     }
                 }
@@ -4460,6 +4627,111 @@ async fn start(inner: &Arc<Inner>, id: JobId, mut config: DownloadConfig) {
     };
 
     record.abort = Some(task.abort_handle());
+}
+
+/// Whether an address ends in something Windows runs or unpacks, which no
+/// page about a video does.
+fn names_a_program(url: &str) -> bool {
+    const THESE: [&str; 9] = ["exe", "msi", "msix", "zip", "rar", "7z", "iso", "apk", "dmg"];
+    names_a_file(url)
+        && name_from_url(url)
+            .rsplit_once('.')
+            .is_some_and(|(_, ending)| THESE.iter().any(|it| ending.eq_ignore_ascii_case(it)))
+}
+
+/// The folder downloads go in, or why nothing can be put there now.
+///
+/// Not silently the default: a drive that has been unplugged since the folder
+/// was chosen should be said out loud, because files appearing somewhere other
+/// than where the person was told would be worse than a refusal. From the
+/// browser it falls back to the browser's own downloader, which is the safe
+/// direction.
+fn folder_to_use(inner: &Inner, settings: &Settings) -> std::result::Result<PathBuf, String> {
+    if settings.download_dir.is_empty() {
+        return Ok(inner.output_dir.clone());
+    }
+    let chosen = PathBuf::from(&settings.download_dir);
+    match std::fs::create_dir_all(&chosen) {
+        Ok(()) => Ok(chosen),
+        Err(error) => {
+            Err(format!("the download folder {} is not available: {error}", chosen.display()))
+        }
+    }
+}
+
+/// As [`Engine::attach_credential`], for what has no engine to hand.
+fn attach_credential(
+    inner: &Inner,
+    config: &mut idm_net::download::DownloadConfig,
+    typed: Option<(String, String)>,
+) {
+    // The proxy's password first, because it is a different secret from
+    // the site's and is wanted even when the site asks for nothing: the
+    // proxy stands between this machine and every download, so a 407
+    // stops a transfer that the origin would have served anonymously.
+    if let idm_net::client::ProxyMode::Manual(address) = &config.http.proxy
+        && let Some(found) = crate::credentials::for_proxy(inner.vault.as_ref(), address)
+    {
+        config.http.proxy_auth =
+            Some(idm_net::auth::HttpCredential::new(found.username, found.secret.expose()));
+    }
+
+    let credential = match typed {
+        Some((username, password)) => idm_net::auth::HttpCredential::new(username, password),
+        None => {
+            let Some(found) = crate::credentials::for_url(inner.vault.as_ref(), &config.url) else {
+                return;
+            };
+            idm_net::auth::HttpCredential::new(found.username, found.secret.expose())
+        }
+    };
+    config.log_in(credential);
+}
+
+/// Works out the proxy and the passwords afresh, for one attempt.
+///
+/// They were settled when the download was asked for. Somebody who then found
+/// the proxy wrong, or was told a password was wanted and saved one, pressed
+/// Try again and got the same answer until the app was restarted.
+async fn settle_the_way(inner: &Inner, config: &mut DownloadConfig, login_typed: bool) {
+    let settings = inner.settings.lock().await.clone();
+    config.http.proxy = crate::proxy::mode_for(&settings, &config.url).await;
+    config.http.proxy_auth = None;
+    let typed = login_typed.then(|| (config.http.auth.take(), config.fetch.auth.take()));
+    config.http.auth = None;
+    config.fetch.auth = None;
+    attach_credential(inner, config, None);
+    if let Some((http, fetch)) = typed {
+        config.http.auth = http;
+        config.fetch.auth = fetch;
+    }
+}
+
+/// The size of a download whose file is whole, where only what comes after
+/// the last byte is left to do.
+///
+/// Closing the app while a large file was being scanned left it finished on
+/// disk with nobody knowing, and all of it was fetched a second time.
+async fn is_here_already(inner: &Inner, id: JobId) -> Option<u64> {
+    let mut jobs = inner.jobs.lock().await;
+    let record = jobs.get_mut(&id)?;
+    let total = record.status.total.filter(|total| *total > 0)?;
+    // The name was free when it was claimed, and no working file is left to
+    // say that it is still being made.
+    let path = record.claimed.clone().filter(|path| !has_part_file(path))?;
+    let there = std::fs::metadata(&path).is_ok_and(|it| it.is_file() && it.len() == total);
+    if record.status.downloaded == 0 || !there {
+        return None;
+    }
+    record.made = Some(path);
+    Some(total)
+}
+
+/// Calls off a shutdown that is counting down, now that there is more to do.
+async fn stand_down(inner: &Inner) {
+    if let Some(armed) = inner.armed.lock().await.take() {
+        armed.canceller.cancel();
+    }
 }
 
 async fn set_stage(inner: &Inner, id: JobId, stage: Stage) {
@@ -4588,13 +4860,13 @@ async fn finish(
 
 impl Engine {
     /// Records a pairing request. Never approves it.
-    async fn request_pairing(&self, client: &ClientInfo, label: String) -> Response {
+    async fn request_pairing(&self, client: &ClientInfo, label: String, by_hand: bool) -> Response {
         let Some(client_id) = client.client_id.clone() else {
             return Response::Rejected {
                 reason: "this client did not identify itself, so it cannot be paired".into(),
             };
         };
-        match self.inner.pairings.lock().await.request(&client_id, &label) {
+        match self.inner.pairings.lock().await.request(&client_id, &label, by_hand) {
             PairingOutcome::AlreadyPaired => Response::PairingApproved,
             // Said as a refusal on purpose. The extension's greeting is also
             // its status check, and "approved" here would have it report
@@ -4602,6 +4874,11 @@ impl Engine {
             PairingOutcome::SwitchedOff => {
                 Response::Rejected { reason: "this browser is switched off in DivinePulse".into() }
             }
+            PairingOutcome::TurnedDown => Response::Rejected {
+                reason: "this browser was turned down in DivinePulse; ask again from the \
+                         extension's own button"
+                    .into(),
+            },
             PairingOutcome::Pending { request_id, fresh } => {
                 // Deliberately only a notice: approval has to come from the
                 // app, which is a different client on a different connection.
@@ -4615,6 +4892,19 @@ impl Engine {
                 }
                 Response::PairingPending { request_id }
             }
+        }
+    }
+
+    /// How things stand with one client, without asking anybody anything.
+    async fn pairing_state(&self, client: &ClientInfo) -> Response {
+        let integration = self.inner.settings.lock().await.browser_integration;
+        let id = client.client_id.as_deref().unwrap_or_default();
+        let mut pairings = self.inner.pairings.lock().await;
+        let paired = pairings.is_paired(id);
+        Response::PairingState {
+            enabled: integration && (!paired || pairings.is_enabled(id)),
+            paired,
+            waiting: pairings.is_waiting(id),
         }
     }
 
@@ -4639,31 +4929,7 @@ impl Engine {
         config: &mut idm_net::download::DownloadConfig,
         typed: Option<(String, String)>,
     ) {
-        // The proxy's password first, because it is a different secret from
-        // the site's and is wanted even when the site asks for nothing: the
-        // proxy stands between this machine and every download, so a 407
-        // stops a transfer that the origin would have served anonymously.
-        if let idm_net::client::ProxyMode::Manual(address) = &config.http.proxy
-            && let Some(found) = crate::credentials::for_proxy(self.inner.vault.as_ref(), address)
-        {
-            config.http.proxy_auth =
-                Some(idm_net::auth::HttpCredential::new(found.username, found.secret.expose()));
-        }
-
-        let credential = match typed {
-            Some((username, password)) => idm_net::auth::HttpCredential::new(username, password),
-            None => {
-                let Some(found) =
-                    crate::credentials::for_url(self.inner.vault.as_ref(), &config.url)
-                else {
-                    return;
-                };
-                idm_net::auth::HttpCredential::new(found.username, found.secret.expose())
-            }
-        };
-        let state = Arc::new(idm_net::auth::AuthState::new(credential));
-        config.http.auth = Some(Arc::clone(&state));
-        config.fetch.auth = Some(state);
+        attach_credential(&self.inner, config, typed);
     }
 
     async fn list_pairings(&self) -> Response {
@@ -5816,9 +6082,11 @@ impl Engine {
             .take(64)
             .collect();
 
-        let mut current = self.inner.settings.lock().await;
-        *current = settings.clone();
-        drop(current);
+        let before = std::mem::replace(&mut *self.inner.settings.lock().await, settings.clone());
+        // Changing one's mind about it is not only for next time.
+        if before.post_action != settings.post_action {
+            stand_down(&self.inner).await;
+        }
         save_settings(&self.inner.settings_file, &settings);
 
         // Unconditionally, and through the schedule rather than straight
@@ -5904,7 +6172,8 @@ async fn maybe_arm(inner: &Arc<Inner>) -> Option<(ArmedAction, bool)> {
     // was still in the swarm, and the machine would have gone down
     // mid-upload with the countdown looking perfectly reasonable.
     let busy = jobs.values().any(|job| {
-        matches!(job.status.state, JobState::Queued | JobState::Running)
+        // Waiting for the network is not being finished.
+        matches!(job.status.state, JobState::Queued | JobState::Running | JobState::Reconnecting)
             || job.status.torrent.as_ref().is_some_and(|view| view.seeding)
     });
     if busy {
@@ -5915,8 +6184,10 @@ async fn maybe_arm(inner: &Arc<Inner>) -> Option<(ArmedAction, bool)> {
     let all_succeeded = jobs
         .values()
         .filter(|job| job.stage != Stage::Idle || job.status.state != JobState::Failed)
-        // Nor is one that is here already.
+        // Nor is one that is here already, or that somebody gave up on
+        // themselves: both have been dealt with.
         .filter(|job| job.status.already.is_none())
+        .filter(|job| !job.dismissed && job.status.state != JobState::Cancelled)
         .all(|job| job.status.state == JobState::Completed);
     drop(jobs);
 
@@ -5924,11 +6195,18 @@ async fn maybe_arm(inner: &Arc<Inner>) -> Option<(ArmedAction, bool)> {
         action,
         std::time::Duration::from_secs(settings.post_action_countdown_secs),
     );
-    *inner.armed.lock().await = Some(Armed {
+    // One that failed means nothing is going to happen, and a countdown on
+    // screen would be to nothing.
+    let shown = all_succeeded.then(|| Armed {
         canceller: armed.canceller(),
         action,
         ends_at: std::time::Instant::now() + armed.countdown(),
     });
+    // Two downloads finishing together each come here. Only the last can be
+    // called off from the window, so only the last may be running.
+    if let Some(before) = std::mem::replace(&mut *inner.armed.lock().await, shown) {
+        before.canceller.cancel();
+    }
     Some((armed, all_succeeded))
 }
 
@@ -6161,7 +6439,10 @@ impl Handler for Engine {
             Request::RefreshUrl { id, url, referrer, cookies } => {
                 self.refresh_url(id, url, referrer, cookies).await
             }
-            Request::RequestPairing { label } => self.request_pairing(client, label).await,
+            Request::RequestPairing { label, by_hand } => {
+                self.request_pairing(client, label, by_hand).await
+            }
+            Request::PairingState => self.pairing_state(client).await,
             Request::ListPairings => self.list_pairings().await,
             Request::ApprovePairing { request_id } => self.approve_pairing(request_id).await,
             Request::DenyPairing { request_id } => self.deny_pairing(request_id).await,
@@ -6270,6 +6551,9 @@ pub async fn run(output_dir: PathBuf, max_connections: u32) -> Result<(), String
     server.serve(engine).await.map_err(|error| error.to_string())
 }
 
+#[cfg(all(test, windows))]
+mod careful_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6368,6 +6652,9 @@ mod tests {
             pick_by: None,
             torrent_files: None,
             video_at: None,
+            made: None,
+            signed_out: false,
+            login_typed: false,
         }
     }
 
@@ -7373,6 +7660,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_seeding_limit_makes_way_for_a_download_and_comes_back() {
+        // It used to be settled once, when seeding began. A torrent started
+        // after that was held to the seeding limit for as long as it took,
+        // and one torrent sends to another in proportion to what it gets.
+        let (dir, engine) = engine();
+        {
+            let mut settings = engine.inner.settings.lock().await;
+            settings.seed_after_download = true;
+            settings.seed_upload_limit_bytes_per_sec = 1 << 20;
+            settings.seed_ratio_percent = 0;
+            settings.seed_minutes = 0;
+        }
+        let (id, _) = a_running_torrent(&engine, dir.path()).await;
+        let session = engine.inner.torrents.lock().await.clone().unwrap();
+        let torrent = engine.inner.live_torrents.lock().await.get(&id).cloned().unwrap();
+        let limited = |wanted: u64| {
+            let session = Arc::clone(&session);
+            async move {
+                for _ in 0..200 {
+                    if session.upload_limit() == wanted {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                false
+            }
+        };
+
+        engine.inner.jobs.lock().await.get_mut(&id).unwrap().status.state = JobState::Completed;
+        begin_seeding(&engine.inner, id, torrent, Some(40000)).await;
+        assert!(limited(1 << 20).await, "seeding alone, it keeps to the limit");
+
+        // Put there by hand, since the engine would try to fetch a real one.
+        let other = JobId(engine.inner.next_id.fetch_add(1, Ordering::SeqCst));
+        let record = gone_quiet("magnet:?xt=urn:btih:0123", std::time::Duration::ZERO);
+        engine.inner.jobs.lock().await.insert(other, record);
+        let becomes = async |state| {
+            let mut jobs = engine.inner.jobs.lock().await;
+            let job = jobs.get_mut(&other).unwrap();
+            job.status.state = state;
+            job.status.torrent = Some(idm_ipc::TorrentView::default());
+        };
+        becomes(JobState::Running).await;
+        assert!(limited(0).await, "a torrent is downloading beside it");
+        becomes(JobState::Paused).await;
+        assert!(limited(1 << 20).await, "and now none is");
+    }
+
+    #[tokio::test]
     async fn a_seeding_torrent_is_let_go_of_when_it_is_stopped() {
         let (dir, engine) = engine();
         *engine.inner.torrents.lock().await = Some(parked_session(dir.path()).await);
@@ -7586,7 +7922,7 @@ mod tests {
     /// Walks a browser client through the approval flow.
     async fn pair(engine: &Engine, client: &ClientInfo) {
         let Response::PairingPending { request_id } =
-            engine.request_pairing(client, "Test browser".into()).await
+            engine.request_pairing(client, "Test browser".into(), false).await
         else {
             panic!("a new client should land as pending");
         };
@@ -7762,7 +8098,7 @@ mod tests {
     async fn a_pairing_request_is_never_self_approving() {
         let (_dir, engine) = engine();
         let client = browser();
-        let reply = engine.request_pairing(&client, "Evil".into()).await;
+        let reply = engine.request_pairing(&client, "Evil".into(), false).await;
         assert!(matches!(reply, Response::PairingPending { .. }), "{reply:?}");
 
         // Asking did not grant anything.
@@ -7773,11 +8109,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn asking_how_things_stand_asks_nobody_anything() {
+        // It was a pairing request under another name, once a minute: it put
+        // "state probe" on the screen for somebody to approve.
+        let (_dir, engine) = engine();
+        let client = browser();
+        let stands = async |engine: &Engine| {
+            let reply = engine.handle(&client, Request::PairingState).await;
+            let Response::PairingState { enabled, paired, waiting } = reply else {
+                panic!("{reply:?}")
+            };
+            (enabled, paired, waiting)
+        };
+        assert_eq!(stands(&engine).await, (true, false, false));
+        assert!(engine.inner.pairings.lock().await.pending().is_empty());
+
+        engine.request_pairing(&client, "Brave".into(), false).await;
+        assert_eq!(stands(&engine).await, (true, false, true));
+
+        pair(&engine, &client).await;
+        assert_eq!(stands(&engine).await, (true, true, false));
+
+        // Neither switch leaves it looking connected.
+        engine.inner.settings.lock().await.browser_integration = false;
+        assert_eq!(stands(&engine).await, (false, true, false));
+        engine.inner.settings.lock().await.browser_integration = true;
+        engine.set_browser_enabled("ext-1".into(), false).await;
+        assert_eq!(stands(&engine).await, (false, true, false));
+    }
+
+    #[tokio::test]
     async fn a_browser_cannot_approve_or_enumerate_pairings() {
         let (_dir, engine) = engine();
         let client = browser();
         let Response::PairingPending { request_id } =
-            engine.request_pairing(&client, "Chrome".into()).await
+            engine.request_pairing(&client, "Chrome".into(), false).await
         else {
             panic!("expected pending")
         };
@@ -7859,7 +8225,7 @@ mod tests {
         pair(&engine, &client).await;
         engine.set_browser_enabled("ext-1".into(), false).await;
 
-        let reply = engine.request_pairing(&client, "Chrome on this PC".into()).await;
+        let reply = engine.request_pairing(&client, "Chrome on this PC".into(), false).await;
         match reply {
             Response::Rejected { reason } => assert!(reason.contains("switched off"), "{reason}"),
             other => panic!("expected a refusal, got {other:?}"),
@@ -7979,7 +8345,7 @@ mod tests {
     async fn a_client_that_will_not_identify_itself_cannot_pair() {
         let (_dir, engine) = engine();
         let anonymous = ClientInfo { name: idm_ipc::BROWSER_CLIENT.to_owned(), client_id: None };
-        let reply = engine.request_pairing(&anonymous, "Mystery".into()).await;
+        let reply = engine.request_pairing(&anonymous, "Mystery".into(), false).await;
         assert!(matches!(reply, Response::Rejected { .. }), "{reply:?}");
     }
 
@@ -10052,39 +10418,6 @@ mod tests {
 
         let Response::Status { jobs } = engine.status(None).await else { panic!("status") };
         assert_eq!(jobs[0].url, "http://127.0.0.1:9/still-good.bin");
-    }
-
-    #[tokio::test]
-    async fn a_download_the_browser_authorised_is_never_restarted_on_its_own() {
-        // Its cookies were deliberately never stored, so restarting it would
-        // produce a refusal from the server and an error the user has no way
-        // to connect to anything they did.
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(idm_store::Store::open(&dir.path().join("state.sqlite3")).unwrap());
-        let row = store
-            .add_job(&idm_store::NewJob {
-                url: "http://127.0.0.1:9/paywalled.bin".into(),
-                filename: "paywalled.bin".into(),
-                output_dir: dir.path().join("downloads").display().to_string(),
-                needs_browser_auth: true,
-                ..Default::default()
-            })
-            .unwrap();
-        store.set_job_state(row, idm_store::JobState::Running, None).unwrap();
-        store.requeue_interrupted().unwrap();
-
-        let engine = engine_with_store(dir.path(), Arc::clone(&store));
-        // Even with automatic resume asked for.
-        set_resume_on_start(&engine, true).await;
-        engine.restore_interrupted().await;
-
-        let Response::Status { jobs } = engine.status(None).await else {
-            panic!("expected a listing");
-        };
-        assert_eq!(jobs[0].state, JobState::Paused, "it must not start by itself");
-        assert_eq!(engine.outstanding().await, 0, "and must not hold a slot");
-        let reason = jobs[0].error.clone().unwrap_or_default();
-        assert!(reason.contains("browser"), "it should say why: {reason}");
     }
 
     #[tokio::test]

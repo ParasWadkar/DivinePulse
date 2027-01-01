@@ -62,6 +62,7 @@ an extension you have not approved.
 ## Using it
 
 - **Paste a link.** Put it in the box at the top and press **Download**.
+  Paste several at once and they are listed to be ticked.
 - **From the browser.** With the extension paired and switched on, downloads
   over 2 MB are handed to DivinePulse automatically, before the browser asks
   where to save them. Smaller ones stay in the browser, which is usually what
@@ -72,7 +73,9 @@ an extension you have not approved.
 - **Pause and resume.** The buttons next to a download's status, or **Pause
   all** and **Resume all** above the list and in the menu on the icon by the
   clock. Closing the app or losing your connection is also safe: it picks up
-  where it left off, and verifies what it already has before adding to it.
+  where it left off, and verifies what it already has before adding to it. One
+  that needs a sign-in from your browser is tried as well, and says so if the
+  site wants you to click it there again.
 - **Several at once.** Tick the boxes on their icons, or use Ctrl and Shift with
   the mouse as in Explorer, or Ctrl+A for all of them. A bar appears to pause,
   resume, cancel or move the ones you picked.
@@ -150,6 +153,9 @@ an extension you have not approved.
   waits in the list saying when and where you got it, with **Download again**
   and **Dismiss**. A new link to the same file is recognised by its name and
   size.
+- **Checking a download.** **Verify** on a finished one looks for the checksum
+  its publisher gave and compares the file with it, or takes one you paste:
+  SHA-256, SHA-512, SHA-1 or MD5.
 - **A link that has expired.** Big downloads often use links that stop working
   after an hour or two. Click **New link** on the stopped download, paste a
   fresh address for the same file, and it carries on from where it was
@@ -204,7 +210,9 @@ an extension you have not approved.
   The `idm` command line takes a URL and exits when the file is done, so it
   works in a script without a window open. With `--json` it prints exactly
   one JSON object on stdout — on failure as well as success — and exits with
-  a code saying which kind of failure it was; `idm --help` lists them.
+  a code saying which kind of failure it was; `idm --help` lists them. A file
+  already there is kept and the new one numbered, unless you give a `--name`:
+  then that is exactly where it goes.
 
   The **aria2-compatible interface** lets tools written for aria2 drive
   DivinePulse instead: AriaNg, Motrix, the Android remotes, browser add-ons,
@@ -288,19 +296,19 @@ Being straight about this so nothing surprises you:
   since the same address fetched plainly is a different file -- usually a
   login page saved under the right name. A name in a list is reduced to
   its last part, so a list cannot choose where a download lands.
-- **Unpacking an archive that needs a password.**
-  Otherwise, switch it on in Settings and a finished `.zip`, `.rar` or `.7z` is
-  unpacked into a folder of the same name beside it -- numbered if one is
-  already there, since two archives of the same name are not the same archive.
-  `.rar` and `.7z` are read by a part of Windows 11 (23H2 or later); on an older
+- **Unpacking without being asked, or anything with a password on it.**
+  Switch it on in Settings and a finished `.zip`, `.rar` or `.7z` is unpacked
+  into a folder of the same name beside it -- numbered if one is already
+  there, since two archives of the same name are not the same archive. `.rar`
+  and `.7z` are read by a part of Windows 11 (23H2 or later); on an older
   Windows you are told they were not unpacked. An archive in several parts
   (`.part1.rar`, `.r00`, `.7z.001`, `.zip.001`) is unpacked when the last of
   them arrives, if they are in the same folder. The archive is kept. An entry
   whose name points outside that folder, or names a Windows device, or is a
-  symbolic link, is skipped rather than written, and the download says how many
-  were; an archive that claims to expand to more than a few gigabytes is refused
-  before anything is written at all. Off by default, because writing files you
-  did not ask for into a folder you did not name is hard to undo.
+  symbolic link, is skipped rather than written, and the download says how
+  many were; an archive that claims to expand to more than a few gigabytes is
+  refused before anything is written at all. Off by default, because writing
+  files you did not ask for into a folder you did not name is hard to undo.
 - **Running a command line when a download finishes.** DivinePulse runs a
   program, not a command. Settings takes the full path to a `.exe` and a list
   of arguments, one per line, and hands each line to the program as one
@@ -339,8 +347,8 @@ could not be started. Open DivinePulse yourself from the Start menu and try the
 download again.
 
 **The browser icon says it is not paired.** Click the icon, then approve the
-prompt in the app window. If no prompt appears, check Settings → Browser
-Integration — the browser may be switched off there.
+prompt in the app window. A browser you turned down or removed does not ask
+again by itself: press **Ask DivinePulse to connect** under the icon.
 
 **A download sits on "Reconnecting".** It is retrying, and the reason it gives
 is the server's. It will keep trying; pause it if you would rather stop.

@@ -24,6 +24,7 @@ pub enum Algorithm {
     Md5,
     Sha1,
     Sha256,
+    Sha512,
 }
 
 impl Algorithm {
@@ -38,18 +39,20 @@ impl Algorithm {
             Self::Md5 => "MD5",
             Self::Sha1 => "SHA-1",
             Self::Sha256 => "SHA-256",
+            Self::Sha512 => "SHA-512",
         }
     }
 
     /// Which algorithm produces a hash written like this one.
     ///
-    /// The three lengths do not collide, so whoever pastes it does not
+    /// The lengths do not collide, so whoever pastes it does not
     /// have to know or say which kind they have.
     pub fn for_hash(hash: &str) -> Option<Self> {
         match hash.len() {
             32 => Some(Self::Md5),
             40 => Some(Self::Sha1),
             64 => Some(Self::Sha256),
+            128 => Some(Self::Sha512),
             _ => None,
         }
     }
@@ -67,8 +70,16 @@ pub struct Verdict {
 /// What was pasted, with the noise people paste around it taken off.
 ///
 /// A published line is usually the hash followed by the filename, and one
-/// copied out of a table arrives with spaces or a `sha256:` label on it.
+/// copied out of a table arrives with spaces or a `sha256:` label on it. The
+/// BSD tools put the hash last, as `SHA256 (name) = hash`. So a word that is
+/// plainly a hash is taken wherever it stands.
 fn tidy(expected: &str) -> String {
+    let found = expected.split(|c: char| !c.is_ascii_alphanumeric()).find(|word| {
+        Algorithm::for_hash(word).is_some() && word.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    if let Some(found) = found {
+        return found.to_ascii_lowercase();
+    }
     let trimmed = expected.trim();
     let without_label = trimmed.rsplit_once(':').map_or(trimmed, |(_, rest)| rest);
     without_label
@@ -94,7 +105,8 @@ pub fn check(path: &Path, expected: &str) -> Result<Verdict, String> {
     }
     let Some(algorithm) = Algorithm::for_hash(&wanted) else {
         return Err(format!(
-            "a hash of {} characters is not one this knows; MD5 is 32, SHA-1 is 40, SHA-256 is 64",
+            "a hash of {} characters is not one this knows; MD5 is 32, SHA-1 is 40, \
+             SHA-256 is 64, SHA-512 is 128",
             wanted.len()
         ));
     };
@@ -129,6 +141,7 @@ fn hash(path: &Path, algorithm: Algorithm) -> Result<String, String> {
         Algorithm::Md5 => digest_file::<md5::Md5>(&mut file, &mut buffer, path),
         Algorithm::Sha1 => digest_file::<sha1::Sha1>(&mut file, &mut buffer, path),
         Algorithm::Sha256 => digest_file::<sha2::Sha256>(&mut file, &mut buffer, path),
+        Algorithm::Sha512 => digest_file::<sha2::Sha512>(&mut file, &mut buffer, path),
     }
 }
 
@@ -143,6 +156,9 @@ mod tests {
     const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
     const EMPTY_SHA1: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    const EMPTY_SHA512: &str = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce\
+                                47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e";
 
     fn file_of(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -162,7 +178,7 @@ mod tests {
     #[test]
     fn a_file_matching_its_published_hash_is_said_to_match() {
         let (_dir, path) = file_of(b"");
-        for published in [EMPTY_MD5, EMPTY_SHA1, EMPTY_SHA256] {
+        for published in [EMPTY_MD5, EMPTY_SHA1, EMPTY_SHA256, EMPTY_SHA512] {
             let verdict = check(&path, published).unwrap();
             assert!(verdict.matched, "{} should match: {verdict:?}", verdict.algorithm.name());
             assert_eq!(verdict.actual, published);
@@ -189,6 +205,8 @@ mod tests {
             // What `sha256sum` prints, and what a web page tends to give.
             format!("{EMPTY_SHA256}  payload.bin"),
             format!("sha256:{EMPTY_SHA256}"),
+            format!("SHA256 (payload v2.bin) = {EMPTY_SHA256}"),
+            format!("sha256sum: {EMPTY_SHA256} *payload.bin"),
             EMPTY_SHA256.to_ascii_uppercase(),
         ] {
             assert!(check(&path, &pasted).unwrap().matched, "should match: {pasted:?}");

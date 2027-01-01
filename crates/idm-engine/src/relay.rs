@@ -18,6 +18,10 @@
 //! knows. yt-dlp has ffmpeg do the fetching when only part of a video is
 //! wanted.
 //!
+//! Where the person has a proxy of their own, everything goes on from here
+//! through that. Handed to yt-dlp instead, a SOCKS one was no use to ffmpeg,
+//! and the limits stopped holding.
+//!
 //! It listens on this machine only, on a port of the system's choosing, for
 //! as long as one download runs, and asks for a password made up for it.
 
@@ -27,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use idm_net::limiter::{RateLimiter, Reader};
+use idm_net::upstream::Upstream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -47,7 +52,11 @@ pub struct Relay {
 }
 
 impl Relay {
-    pub async fn start(limiter: Option<Arc<RateLimiter>>) -> std::io::Result<Self> {
+    /// `via` is a proxy to send everything on through.
+    pub async fn start(
+        limiter: Option<Arc<RateLimiter>>,
+        via: Option<Upstream>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let password = format!("{:032x}", rand::random::<u128>());
@@ -57,6 +66,7 @@ impl Relay {
         let mut serving = JoinSet::new();
         serving.spawn(async move {
             let password: Arc<str> = password.into();
+            let via = Arc::new(via);
             // Here, so that they end when this does.
             let mut open = JoinSet::new();
             loop {
@@ -64,9 +74,10 @@ impl Relay {
                     taken = listener.accept() => {
                         let Ok((client, _)) = taken else { continue };
                         let (password, limiter) = (Arc::clone(&password), limiter.clone());
-                        let brought = Arc::clone(&counter);
+                        let (brought, via) = (Arc::clone(&counter), Arc::clone(&via));
                         open.spawn(async move {
-                            if let Err(error) = serve(client, &password, limiter, &brought).await {
+                            let via = via.as_ref().as_ref();
+                            if let Err(error) = serve(client, &password, via, limiter, &brought).await {
                                 tracing::debug!(%error, "a relayed connection ended");
                             }
                         });
@@ -103,15 +114,16 @@ fn refuse(why: &str) -> std::io::Error {
 async fn serve(
     mut client: TcpStream,
     password: &str,
+    via: Option<&Upstream>,
     limiter: Option<Arc<RateLimiter>>,
     brought: &AtomicU64,
 ) -> std::io::Result<()> {
     let mut first = [0];
     client.peek(&mut first).await?;
     let site = if first == [5] {
-        by_socks(&mut client, password).await?
+        by_socks(&mut client, password, via).await?
     } else {
-        by_http(&mut client, password).await?
+        by_http(&mut client, password, via).await?
     };
     let _ = site.set_nodelay(true);
     let _ = client.set_nodelay(true);
@@ -119,15 +131,25 @@ async fn serve(
 }
 
 /// Reaches a site for whoever is asking, or says why it cannot be.
-async fn reach(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    tokio::time::timeout(CONNECT, TcpStream::connect((host, port)))
+async fn reach(host: &str, port: u16, via: Option<&Upstream>) -> std::io::Result<TcpStream> {
+    let reaching = async {
+        match via {
+            Some(proxy) => proxy.connect(host, port).await,
+            None => TcpStream::connect((host, port)).await,
+        }
+    };
+    tokio::time::timeout(CONNECT, reaching)
         .await
         .unwrap_or_else(|_| Err(refuse("the site did not answer")))
 }
 
 /// Both ways of asking an HTTP proxy: `CONNECT`, for a line that is then left
 /// alone, and an ordinary request with the whole address in it.
-async fn by_http(client: &mut TcpStream, password: &str) -> std::io::Result<TcpStream> {
+async fn by_http(
+    client: &mut TcpStream,
+    password: &str,
+    via: Option<&Upstream>,
+) -> std::io::Result<TcpStream> {
     /// More than any browser sends.
     const MOST: usize = 64 * 1024;
     let mut head = Vec::new();
@@ -178,7 +200,14 @@ async fn by_http(client: &mut TcpStream, password: &str) -> std::io::Result<TcpS
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
         return Err(refuse("not an address"));
     };
-    let mut site = match reach(host.trim_matches(['[', ']']), port).await {
+    // One that fetches such addresses itself is asked to, in the words it was
+    // asked in here.
+    let whole = via.filter(|proxy| !tunnel && proxy.fetches_plain_addresses());
+    let reached = match whole {
+        Some(proxy) => proxy.dial().await,
+        None => reach(host.trim_matches(['[', ']']), port, via).await,
+    };
+    let mut site = match reached {
         Ok(site) => site,
         Err(error) => {
             client
@@ -195,11 +224,15 @@ async fn by_http(client: &mut TcpStream, password: &str) -> std::io::Result<TcpS
     }
     // One request a connection. The next might be for another site, and
     // nothing after this one is looked at.
-    let path = match url.query() {
-        Some(query) => format!("{}?{query}", url.path()),
-        None => url.path().to_owned(),
+    let path = match (whole, url.query()) {
+        (Some(_), _) => target.to_owned(),
+        (None, Some(query)) => format!("{}?{query}", url.path()),
+        (None, None) => url.path().to_owned(),
     };
     let mut request = format!("{method} {path} {version}\r\n");
+    if let Some(proxy) = whole {
+        request.push_str(&proxy.signature());
+    }
     for line in theirs {
         let name = line.split(':').next().unwrap_or_default();
         if !name.eq_ignore_ascii_case("connection") {
@@ -212,7 +245,11 @@ async fn by_http(client: &mut TcpStream, password: &str) -> std::io::Result<TcpS
     Ok(site)
 }
 
-async fn by_socks(client: &mut TcpStream, password: &str) -> std::io::Result<TcpStream> {
+async fn by_socks(
+    client: &mut TcpStream,
+    password: &str,
+    via: Option<&Upstream>,
+) -> std::io::Result<TcpStream> {
     // Which ways of signing in it knows. Only the one with a password will do.
     let [version, ways] = read(client).await?;
     let mut offered = vec![0; usize::from(ways)];
@@ -254,7 +291,7 @@ async fn by_socks(client: &mut TcpStream, password: &str) -> std::io::Result<Tcp
         return Err(refuse("asked for something other than a connection"));
     }
 
-    match reach(&host, port).await {
+    match reach(&host, port, via).await {
         Ok(site) => {
             client.write_all(&reply(0)).await?;
             Ok(site)
@@ -342,7 +379,7 @@ mod tests {
     async fn what_goes_through_it_arrives_whole_and_is_held_to_the_limit() {
         let url = site(600_000).await;
         let limiter = Arc::new(RateLimiter::new(400_000));
-        let relay = Relay::start(Some(Arc::clone(&limiter))).await.unwrap();
+        let relay = Relay::start(Some(Arc::clone(&limiter)), None).await.unwrap();
 
         let started = Instant::now();
         assert_eq!(through(&relay.address(), &url).await.unwrap(), 600_000);
@@ -355,7 +392,7 @@ mod tests {
     async fn a_limit_set_half_way_through_takes_hold() {
         let url = site(80_000_000).await;
         let limiter = Arc::new(RateLimiter::new(0));
-        let relay = Relay::start(Some(Arc::clone(&limiter))).await.unwrap();
+        let relay = Relay::start(Some(Arc::clone(&limiter)), None).await.unwrap();
         let address = relay.address();
         let going = tokio::spawn(async move { through(&address, &url).await });
         while limiter.passed() == 0 {
@@ -373,9 +410,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn it_goes_on_through_the_persons_own_proxy() {
+        // One relay standing in for theirs, which speaks both kinds and will
+        // not serve anybody without the password.
+        let url = site(50_000).await;
+        let theirs = Relay::start(None, None).await.unwrap();
+        for address in [theirs.address(), theirs.http_address()] {
+            let (scheme, rest) = address.split_once("://").unwrap();
+            let (login, at) = rest.split_once('@').unwrap();
+            let (name, password) = login.split_once(':').unwrap();
+            let bare = format!("{scheme}://{at}");
+            let login = idm_net::auth::HttpCredential::new(name, password);
+
+            let before = theirs.brought().load(Ordering::Relaxed);
+            let via = Upstream::parse(&bare, Some(login));
+            assert!(via.is_some());
+            let ours = Relay::start(None, via).await.unwrap();
+            for way in [ours.address(), ours.http_address()] {
+                assert_eq!(through(&way, &url).await.unwrap(), 50_000, "{way} by {scheme}");
+            }
+            let went = theirs.brought().load(Ordering::Relaxed) - before;
+            assert!(went >= 100_000, "{went} bytes went by {scheme}");
+
+            // Without it there is no way round: not straight out instead.
+            let ours = Relay::start(None, Upstream::parse(&bare, None)).await.unwrap();
+            assert!(through(&ours.address(), &url).await.is_err(), "{scheme}");
+        }
+    }
+
+    #[tokio::test]
     async fn nobody_else_on_this_machine_can_use_it() {
         let url = site(10).await;
-        let relay = Relay::start(None).await.unwrap();
+        let relay = Relay::start(None, None).await.unwrap();
         let address = relay.address();
         let port = address.rsplit(':').next().unwrap();
         for address in
@@ -396,7 +462,7 @@ mod tests {
     async fn it_is_an_http_proxy_as_well_and_counts_what_it_brings() {
         let url = site(300_000).await;
         let limiter = Arc::new(RateLimiter::new(0));
-        let relay = Relay::start(Some(Arc::clone(&limiter))).await.unwrap();
+        let relay = Relay::start(Some(Arc::clone(&limiter)), None).await.unwrap();
         assert_eq!(through(&relay.http_address(), &url).await.unwrap(), 300_000);
         assert!(relay.brought().load(Ordering::Relaxed) >= 300_000);
         assert!(limiter.passed() >= 300_000, "held to the limits like anything else");

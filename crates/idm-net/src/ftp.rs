@@ -369,8 +369,8 @@ where
     // Marked as having come from outside, like any other download. Without the
     // name and password: the mark can be read by anybody who gets the file.
     let from = format!("{scheme}://{}{}", target.host, target.path);
-    let path = options.place.finish(final_path, |path| {
-        prealloc::finalize(&working_file(path, "idmpart"), path, &from, "")
+    let path = options.place.finish(final_path, |path, whole| {
+        prealloc::finalize(&working_file(path, "idmpart"), whole, &from, "")
     })?;
     Ok(FtpReport {
         path,

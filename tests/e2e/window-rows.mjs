@@ -302,5 +302,26 @@ if (typeof show === "function") {
   check("and one that cannot has none", pencils(false) === had + 1);
 }
 
+// The address box is one line, and pasting a list into it used to leave one
+// long address with every link in it run together.
+const paste = (text) => {
+  let kept = false;
+  find("links-modal").hidden = true;
+  find("url").listeners.paste?.({
+    clipboardData: { getData: () => text },
+    preventDefault: () => (kept = true),
+  });
+  return kept && !find("links-modal").hidden;
+};
+check(
+  "several links pasted at once are listed, all of them ticked",
+  paste("Here:\r\nhttps://a.invalid/1.zip\r\nmagnet:?xt=urn:btih:0\nhttps://a.invalid/1.zip") &&
+    find("links-add").textContent === "Download 2" &&
+    find("links-message").textContent === "2 links to download.",
+  `${find("links-add").textContent}; ${find("links-message").textContent}`,
+);
+check("one link is pasted as ever", !paste("https://a.invalid/1.zip\n"));
+check("and so are plain words", !paste("two words"));
+
 console.log(failures ? `\n${failures} failed` : "\nall good");
 process.exit(failures ? 1 : 0);

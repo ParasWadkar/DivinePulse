@@ -927,7 +927,15 @@ pub enum Request {
     /// is only ever "pending" until a human says otherwise in the app.
     RequestPairing {
         label: String,
+        /// Somebody pressed a button to ask, rather than the extension saying
+        /// hello as it does each time it wakes. A browser that was turned
+        /// down can only ask again this way.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_hand: bool,
     },
+    /// How things stand with this client. Asks nothing of anybody, which is
+    /// what sets it apart from [`Request::RequestPairing`].
+    PairingState,
     /// Listing, approving, denying and revoking are all refused for browser
     /// clients, so a browser can neither pair itself nor see what else is
     /// paired.
@@ -1202,7 +1210,7 @@ impl Request {
             // The browser integration's whole job, and the pairing that
             // earns it. Nothing here reaches past one download.
             Request::Hello { .. } | Request::Ping | Request::Enqueue(_) => None,
-            Request::RequestPairing { .. } => None,
+            Request::RequestPairing { .. } | Request::PairingState => None,
 
             // What the web interface may do: look at what is downloading,
             // and stop or start it. None of these names an address, so none
@@ -1784,6 +1792,15 @@ pub enum Response {
         request_id: String,
     },
     PairingApproved,
+    /// The answer to [`Request::PairingState`].
+    PairingState {
+        /// Whether a download from this browser would be looked at: neither
+        /// the browser integration nor this browser is switched off.
+        enabled: bool,
+        paired: bool,
+        /// Whether a person has been asked and has not answered.
+        waiting: bool,
+    },
     Pairings {
         paired: Vec<PairedClient>,
         pending: Vec<PendingPairing>,

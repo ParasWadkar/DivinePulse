@@ -341,12 +341,20 @@ async fn answer(shared: &Shared, method: &str, params: &[Value]) -> Result<Value
                 return Err((code::BAD_PARAMS, "no address given".to_owned()));
             };
             let options = rest.get(1);
+            // Either way of saying it counts. What a browser extension sends
+            // is nearly always the headers, the cookies among them, and
+            // without those anything behind a sign-in came back as the page
+            // that asks for one.
+            let named = |name, header| option(options, name).or_else(|| sent(options, header));
             let request = DownloadRequest {
                 url,
                 mirrors: addresses.collect(),
                 filename: option(options, "out"),
-                referrer: option(options, "referer"),
-                user_agent: option(options, "user-agent"),
+                referrer: named("referer", "referer"),
+                user_agent: named("user-agent", "user-agent"),
+                cookies: sent(options, "cookie"),
+                username: option(options, "http-user"),
+                password: option(options, "http-passwd"),
                 ..Default::default()
             };
             match shared.engine.handle(&ClientInfo::rpc(), Request::Enqueue(request)).await {
@@ -407,7 +415,9 @@ async fn answer(shared: &Shared, method: &str, params: &[Value]) -> Result<Value
             let mut waiting = 0u32;
             let mut stopped = 0u32;
             let mut speed = 0f64;
+            let mut giving = 0f64;
             for job in &jobs {
+                giving += job.torrent.as_ref().map_or(0.0, |view| view.upload_bytes_per_sec);
                 match job.state {
                     JobState::Running | JobState::Reconnecting => {
                         active += 1;
@@ -422,7 +432,7 @@ async fn answer(shared: &Shared, method: &str, params: &[Value]) -> Result<Value
             // in JavaScript, and clients parse them as strings.
             Ok(json!({
                 "downloadSpeed": (speed as u64).to_string(),
-                "uploadSpeed": "0",
+                "uploadSpeed": (giving as u64).to_string(),
                 "numActive": active.to_string(),
                 "numWaiting": waiting.to_string(),
                 "numStopped": stopped.to_string(),
@@ -555,6 +565,22 @@ fn option(options: Option<&Value>, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A header the caller wants sent, out of aria2's `header` option: one
+/// `Name: value`, or a list of them.
+fn sent(options: Option<&Value>, name: &str) -> Option<String> {
+    let given = options?.get("header")?;
+    let one = std::slice::from_ref(given);
+    given
+        .as_array()
+        .map_or(one, Vec::as_slice)
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(given, _)| given.trim().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 fn unexpected(other: Response) -> (i64, String) {
     tracing::warn!(?other, "unexpected reply for the RPC interface");
     (code::INVALID_REQUEST, "the engine said something unexpected".to_owned())
@@ -595,6 +621,17 @@ mod tests {
             assert!(written.chars().all(|c| c.is_ascii_hexdigit()));
             assert_eq!(parse_gid(&written), Some(JobId(raw)));
         }
+    }
+
+    #[test]
+    fn headers_are_read_however_they_are_sent() {
+        let several = json!({ "header": ["User-Agent: Someone/1", "cookie: a=1; b=x:y"] });
+        assert_eq!(sent(Some(&several), "cookie").as_deref(), Some("a=1; b=x:y"));
+        assert_eq!(sent(Some(&several), "user-agent").as_deref(), Some("Someone/1"));
+        assert_eq!(sent(Some(&several), "referer"), None);
+        let one = json!({ "header": "Referer: https://example.invalid/" });
+        assert_eq!(sent(Some(&one), "referer").as_deref(), Some("https://example.invalid/"));
+        assert_eq!(sent(None, "referer"), None);
     }
 
     fn plain_job() -> JobStatus {

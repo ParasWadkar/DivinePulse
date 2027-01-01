@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::edges::{self, Lookup, Reach};
+use crate::opening::{StartAt, Watched};
 use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderValue};
 use reqwest::{Client, ClientBuilder};
 
@@ -335,18 +336,24 @@ pub(crate) fn through_proxy(
 
 /// A client that follows redirects, used once to resolve the user's URL.
 pub fn redirect_resolver(config: &HttpConfig) -> Result<Client, ClientError> {
-    Ok(prober(config, 0)?.0)
+    Ok(prober(config, StartAt::default())?.0)
 }
 
-/// The same, watched, and starting `skip` addresses further down the list than
-/// it otherwise would: for asking again when the first ones do not answer.
-pub(crate) fn prober(
+/// The same, watched, and starting from an address of its own: for asking again
+/// when the first does not answer.
+pub(crate) fn prober(config: &HttpConfig, from: StartAt) -> Result<Watched, ClientError> {
+    watched(base_builder(config, Role::Resolver)?, config, from)
+}
+
+/// Builds a client that says how it is getting on with being connected.
+pub(crate) fn watched(
+    builder: ClientBuilder,
     config: &HttpConfig,
-    skip: usize,
-) -> Result<(Client, Reach, Lookup), ClientError> {
+    from: StartAt,
+) -> Result<Watched, ClientError> {
     let reach = Reach::default();
-    let lookup = Lookup::new(skip, config.addresses.clone());
-    let client = base_builder(config, Role::Resolver)?
+    let lookup = Lookup::new(from, config.addresses.clone());
+    let client = builder
         .connector_layer(reach.clone())
         .dns_resolver(lookup.clone())
         .build()
@@ -396,6 +403,11 @@ struct Edges {
 /// wrong costs a handshake with one of the others.
 const SLOWEST_TO_CONNECT: u32 = 4;
 const SOONEST_TO_GIVE_UP: Duration = Duration::from_millis(500);
+
+/// And how much longer than it, at the most. On a machine too busy to get round
+/// to things every connection takes a second, and four times that is a long
+/// time to wait for somebody who is not there.
+const LONGEST_BEHIND: Duration = Duration::from_millis(1500);
 
 impl LanePool {
     /// Builds `count` lanes with no address pinning.
@@ -469,8 +481,9 @@ impl LanePool {
             return Vec::new();
         };
         let quickest = self.lanes.iter().filter_map(|lane| lane.reach.took()).min();
-        let patience =
-            quickest.map_or(alone, |took| (took * SLOWEST_TO_CONNECT).max(SOONEST_TO_GIVE_UP));
+        let patience = quickest.map_or(alone, |took| {
+            (took * SLOWEST_TO_CONNECT).clamp(SOONEST_TO_GIVE_UP, took + LONGEST_BEHIND)
+        });
 
         let mut moved = Vec::new();
         for at in 0..self.lanes.len() {

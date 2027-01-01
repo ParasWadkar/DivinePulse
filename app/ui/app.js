@@ -1070,7 +1070,7 @@ function fillCard(card, job, kept) {
       "sign-in",
       "Sign in",
       "Save a password for this site, then try again",
-      () => signInFor(now()),
+      () => signInFor(now(), { command: "resume_job" }),
     );
     signIn.classList.add("is-wanted");
     foot.append(signIn);
@@ -3545,7 +3545,10 @@ function historyMenuItems(job, outcome) {
       // rather than on the message, because matching on prose makes the
       // wording load-bearing: rewording it would quietly remove the entry.
       if (job.error_kind === "auth.required") {
-        items.push({ label: "Sign in…", run: () => signInFor(job) });
+        items.push({
+          label: "Sign in…",
+          run: () => signInFor(job, { command: "resume_from_history" }),
+        });
       }
       items.push({ label: "New link…", run: () => relinkFromHistory(job) });
     }
@@ -3896,6 +3899,51 @@ async function runGrab(url, follow, button) {
   }
 }
 
+/** What a file is likely to be called, going by its address alone. */
+function nameIn(url) {
+  try {
+    const { protocol, pathname, searchParams } = new URL(url);
+    return protocol === "magnet:"
+      ? (searchParams.get("dn") ?? "")
+      : decodeURIComponent(pathname.split("/").pop());
+  } catch {
+    return "";
+  }
+}
+
+/** The addresses in a piece of text, each of them once. */
+function addressesIn(text) {
+  const found = text.split(/\s+/).filter((word) => /^((https?|ftps?|sftp):\/\/.|magnet:\?)/i.test(word));
+  return [...new Set(found)];
+}
+
+/**
+ * Shows the addresses somebody pasted or dropped, when there are several.
+ *
+ * The address box is one line, and a browser pastes into one by taking the
+ * line breaks out: a list of links became one long address that led nowhere.
+ * All ticked, since every one of them was chosen by somebody already.
+ */
+function offerSeveral(text) {
+  const urls = addressesIn(text);
+  if (urls.length < 2) return false;
+  grabbed = {
+    links: urls.map((url) => {
+      const text = nameIn(url);
+      const { category } = categoryOf(text);
+      return { url, text, category: category === "other" ? undefined : category };
+    }),
+    chosen: new Set(urls),
+    url: "",
+    pages: 0,
+    note: null,
+    pasted: true,
+  };
+  for (const id of ["links-deeper", "links-follow", "links-words-row"]) $(id).hidden = true;
+  openLinks();
+  return true;
+}
+
 /** Which kind a link is filed under, for the filter and the row. */
 function kindOf(link) {
   return link.category ?? "Other";
@@ -3983,7 +4031,9 @@ function openLinks() {
   picker.addEventListener("change", renderLinks);
   overlay.addEventListener("keydown", onKey);
   overlay.hidden = false;
-  close.focus();
+  // What somebody pasted they want, so Enter is enough. A page's links are
+  // still to be chosen from.
+  (grabbed.pasted ? add : close).focus();
 }
 
 /** The links the filter is letting through. */
@@ -4037,11 +4087,13 @@ function renderLinks() {
   const pages = grabbed.pages === 1 ? "page" : "pages";
   const thing = grabbed.videos ? "video" : "link";
   const counted = `${grabbed.links.length} ${thing}${grabbed.links.length === 1 ? "" : "s"}`;
-  const where = grabbed.feed
-    ? "in this feed"
-    : grabbed.videos
-      ? "in this list"
-      : `on ${grabbed.pages} ${pages}`;
+  const where = grabbed.pasted
+    ? "to download"
+    : grabbed.feed
+      ? "in this feed"
+      : grabbed.videos
+        ? "in this list"
+        : `on ${grabbed.pages} ${pages}`;
   $("links-message").textContent = grabbed.note
     ? `${counted} ${where} — ${grabbed.note}.`
     : `${counted} ${where}.`;
@@ -4676,12 +4728,17 @@ $("paste").addEventListener("click", async () => {
   try {
     const text = (await navigator.clipboard.readText()).trim();
     if (!text) return toast("Nothing on the clipboard", true);
+    if (offerSeveral(text)) return;
     $("url").value = text;
     $("url").focus();
     showPeekButton();
   } catch (error) {
     toast(String(error), true);
   }
+});
+
+$("url").addEventListener("paste", (event) => {
+  if (offerSeveral(event.clipboardData?.getData("text") ?? "")) event.preventDefault();
 });
 
 $("sidebar-folder").addEventListener("click", () => {
@@ -4764,7 +4821,7 @@ window.addEventListener("drop", async (event) => {
     return;
   }
   const text = event.dataTransfer?.getData("text")?.trim();
-  if (!text) return;
+  if (!text || offerSeveral(text)) return;
   try {
     await invoke("add_download", { url: text, filename: null });
     refresh();
@@ -5161,7 +5218,7 @@ async function verifyDownload(job) {
   const expected =
     found?.hash ??
     (await askFor(`Paste the hash published for ${job.filename}:`, {
-      placeholder: "SHA-256, SHA-1 or MD5",
+      placeholder: "SHA-256, SHA-512, SHA-1 or MD5",
       confirm: "Check it",
     }));
   if (!expected) return;
@@ -5361,8 +5418,13 @@ async function refreshBrowsers() {
  * address between the two. The resume is part of the same action for the
  * same reason: having just supplied what was missing, being left with a
  * still-failed download and a second button to find would be absurd.
+ *
+ * Which command starts it depends on where it was pressed. A card and a
+ * History row are both called `job` here and both have an `id`, but one is
+ * the engine's number for a live download and the other is a row in the
+ * database: given the wrong one, the engine starts some other download.
  */
-async function signInFor(job) {
+async function signInFor(job, { command }) {
   // The site, not the address. One password covers the whole site, which is
   // what the engine stores and what the list will show, so naming the exact
   // URL here would promise something narrower than what is saved.
@@ -5389,19 +5451,18 @@ async function signInFor(job) {
     return;
   }
   renderCredentials();
-  // From the History row rather than a live job id: a download is taken off
-  // the active list the moment it fails, so by the time anybody can reach
-  // this there is no live job left to resume. The bytes and the journal are
-  // still on disk, so this carries on rather than starting over.
+  // The bytes and the journal are still on disk, so this carries on rather
+  // than starting over.
   try {
-    await invoke("resume_from_history", { id: job.id });
+    await invoke(command, { id: job.id });
     toast(`Signed in and picked ${job.filename} up again`);
   } catch (error) {
     // The password was still saved, which is worth saying: the next
     // attempt will use it even though this one could not start.
     toast(`Password saved, but it could not be started again: ${error}`, true);
   }
-  await showHistory();
+  await refresh();
+  if (command === "resume_from_history") await showHistory();
 }
 
 // --------------------------------------------------------------- schedule

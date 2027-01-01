@@ -857,9 +857,6 @@ async fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result
     autostart::apply(wanted)
 }
 
-/// Opens the system folder picker and returns the choice, or nothing if the
-/// person cancelled.
-///
 /// Checks a finished download against a hash published by its source.
 ///
 /// Takes the path rather than a job, because what is being checked is the
@@ -906,6 +903,9 @@ async fn file_icon(extension: String) -> Result<fileicon::Icon, String> {
         .map_err(|error| error.to_string())?
 }
 
+/// Opens the system folder picker and returns the choice, or nothing if the
+/// person cancelled.
+///
 /// A command of our own rather than the dialog plugin's JavaScript API, so
 /// the page is not granted the plugin: a window that can open arbitrary
 /// dialogs is a larger permission than a window that can ask this one
@@ -965,16 +965,36 @@ async fn remove_history_row(state: State<'_, AppState>, id: i64) -> Result<(), S
 
 /// Opens a finished file with whatever Windows uses for it.
 ///
-/// Through `explorer.exe` rather than a shell string: the path arrives as one
-/// argv element, so a filename containing quotes or an ampersand cannot turn
-/// into extra arguments. A download's name comes from a server, which makes
-/// that the difference between opening a file and running a command.
+/// Through `explorer.exe` rather than a shell string: a download's name comes
+/// from a server, and a shell would read an ampersand in it as the start of
+/// another command.
 #[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
+    explorer(&for_explorer("", &path)?)
+}
+
+/// What Explorer is to be told about a file, which has to be there.
+///
+/// Told of one that is not, it says nothing and opens Documents, which looks
+/// like the button being broken rather than the file having been moved.
+///
+/// Always in quotes. Explorer reads its own command line and takes a comma as
+/// the end of a path, and the quotes put round an argument for it are only
+/// put there for a space: `a,b.zip` opened somewhere else entirely. No name
+/// on Windows can hold a quote, so one that does is not a name.
+fn for_explorer(how: &str, path: &str) -> Result<String, String> {
+    if path.contains('"') || !std::path::Path::new(path).exists() {
+        return Err("That file has been moved or deleted since.".into());
+    }
+    Ok(format!("{how}\"{path}\""))
+}
+
+fn explorer(told: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
     std::process::Command::new("explorer.exe")
-        .arg(&path)
+        .raw_arg(told)
         .spawn()
-        .map(|_| ())
+        .map(drop)
         .map_err(|error| error.to_string())
 }
 
@@ -1005,18 +1025,13 @@ fn delete_file(path: String) -> Result<(), String> {
     }
 }
 
-/// Shows a finished file in Explorer, selected.
+/// Shows a finished file in Explorer, selected, or the folder it was in when
+/// the file itself has gone.
 #[tauri::command]
 fn reveal(path: String) -> Result<(), String> {
-    // An argv array, never a shell string: the path comes from a server's
-    // Content-Disposition by way of the engine, and a shell would read
-    // quotes and ampersands in it as syntax.
-    std::process::Command::new("explorer.exe")
-        .arg("/select,")
-        .arg(&path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    let selected = for_explorer("/select,", &path);
+    let folder = std::path::Path::new(&path).parent().map(|folder| folder.display().to_string());
+    explorer(&selected.or_else(|gone| for_explorer("", &folder.ok_or(gone)?))?)
 }
 
 /// Lets a finished file be dragged out of the window, until it is dropped.
@@ -1176,12 +1191,12 @@ fn main() {
     // Tauri runs its own tokio runtime, so there is no second one here. The
     // engine's download tasks and the IPC server both live on it.
     tauri::Builder::default()
-        // Registered first, as the plugin requires: a second launch hands
+        .plugin(tauri_plugin_dialog::init())
+        // A second launch hands
         // its arguments to the copy already running and exits, rather than
         // starting a second engine that opens the same database and loses a
         // race for the same named pipe. Double-clicking the icon while the
         // app sits in the tray is the ordinary way to hit this.
-        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // A second launch is how a double-clicked file reaches an app that
             // is already running in the tray.
@@ -1773,8 +1788,21 @@ mod pace_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::display_path;
+    use super::{display_path, for_explorer};
     use std::path::Path;
+
+    #[test]
+    fn explorer_is_only_told_of_files_that_are_there_and_always_in_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        // Without a space in it nothing else would have quoted this, and
+        // Explorer would have read two paths.
+        let path = dir.path().join("a,b&c.zip");
+        std::fs::write(&path, "").unwrap();
+        let path = path.display().to_string();
+        assert_eq!(for_explorer("/select,", &path), Ok(format!("/select,\"{path}\"")));
+        assert!(for_explorer("", &format!("{path}.gone")).is_err());
+        assert!(for_explorer("", &format!("{path}\" /root,\"C:")).is_err());
+    }
 
     #[test]
     fn the_verbatim_prefix_is_dropped() {

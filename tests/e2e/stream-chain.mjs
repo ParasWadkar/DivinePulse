@@ -184,6 +184,29 @@ async function main() {
       rmSync(dir, { recursive: true, force: true });
     }
 
+    // 6. A stream behind a password, which every list and every piece of it
+    //    is asked for. Not given, and it says that is what is wanted.
+    for (const lock of ["basic", "digest"]) {
+      const address = `http://127.0.0.1:${PORT}/locked-${lock}/hls/master.m3u8?segments=9&size=16384`;
+      const dir = mkdtempSync(join(tmpdir(), "idm-stream-"));
+      const got = run(address, dir, ["--user", "mufasa", "--password", "circle-of-life"]);
+      const file = onlyFile(dir);
+      const body = file ? readFileSync(file) : Buffer.alloc(0);
+      check(
+        `a stream behind a ${lock} password is let in`,
+        got.status === 0 && body.length === 9 * 16384 && body.every((b, i) => b === byteAt(i)),
+        (got.stderr || got.stdout).trim().split("\n")[0],
+      );
+      rmSync(dir, { recursive: true, force: true });
+      const none = run(address, dir);
+      check(
+        "and is not without it",
+        none.status !== 0 && /401/.test(none.stderr + none.stdout),
+        (none.stderr || none.stdout).trim().split("\n")[0],
+      );
+      rmSync(dir, { recursive: true, force: true });
+    }
+
   } finally {
     mock.kill();
     await sleep(500);

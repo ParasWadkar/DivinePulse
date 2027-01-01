@@ -380,7 +380,7 @@ const routes = {
       "AES-128 encrypted HLS media playlist. ?iv=stated uses an explicit IV; " +
       "otherwise the media sequence number is the IV, which is the usual case.",
     handler: (req, res, url) => {
-      const origin = `http://${req.headers.host}`;
+      const origin = `http://${req.headers.host}${req.under ?? ""}`;
       const count = Number(url.searchParams.get("segments") ?? 6);
       const size = Number(url.searchParams.get("size") ?? 32768);
       const first = Number(url.searchParams.get("first") ?? 0);
@@ -438,7 +438,7 @@ const routes = {
   "/hls/master.m3u8": {
     description: "HLS master playlist offering three renditions.",
     handler: (req, res, url) => {
-      const origin = `http://${req.headers.host}`;
+      const origin = `http://${req.headers.host}${req.under ?? ""}`;
       const query = url.search ?? "";
       const body = [
         "#EXTM3U",
@@ -495,6 +495,29 @@ const routes = {
       res.writeHead(200, {
         "Content-Type": "video/mp2t",
         "Content-Length": body.length,
+      });
+      res.end(body);
+    },
+  },
+
+  "/dash/manifest.mpd": {
+    description:
+      "DASH manifest with one rendition and no sound, whose pieces are slices of the generated " +
+      "sequence; ?segments=N&size=B sets its shape.",
+    handler: (req, res, url) => {
+      const count = Number(url.searchParams.get("segments") ?? 6);
+      const size = Number(url.searchParams.get("size") ?? 65536);
+      const body = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT${count * 2}S">`,
+        '<Period><AdaptationSet mimeType="video/mp4">',
+        `<SegmentTemplate media="seg$Number$.m4s?size=${size}" startNumber="0" duration="2" timescale="1"/>`,
+        '<Representation id="v" bandwidth="1000000" width="1280" height="720"/>',
+        "</AdaptationSet></Period></MPD>",
+      ].join("\n");
+      res.writeHead(200, {
+        "Content-Type": "application/dash+xml",
+        "Content-Length": Buffer.byteLength(body),
       });
       res.end(body);
     },
@@ -1483,11 +1506,36 @@ const server = makeServer((req, res) => {
   // Rendition directories and segment names are generated, so they are
   // matched by shape rather than listed one by one.
   let pathname = url.pathname;
+
+  // Anything at all, behind a password: `/locked-basic/hls/master.m3u8`. A
+  // stream is many addresses, and every one of them has to be let in.
+  const locked = pathname.match(/^\/locked-(basic|digest)(?=\/)/);
+  if (locked) {
+    const digest = locked[1] === "digest";
+    const letIn = digest
+      ? checkDigest(req, "MD5", true) === "ok"
+      : req.headers.authorization === basicExpected();
+    if (!letIn) {
+      const realm = 'realm="' + AUTH_REALM + '"';
+      return sendChallenge(
+        res,
+        digest
+          ? "Digest " + realm + ', qop="auth", algorithm=MD5, nonce="' + mintNonce() + '"'
+          : "Basic " + realm,
+      );
+    }
+    req.under = locked[0];
+    pathname = pathname.slice(locked[0].length);
+  }
+
   if (/^\/hls\/[^/]+\/index\.m3u8$/.test(pathname)) {
     pathname = "/hls/index.m3u8";
   } else if (/^\/hls-aes\/seg\d+\.ts$/.test(pathname)) {
     pathname = "/hls-aes/segment";
   } else if (/^\/hls\/[^/]+\/seg\d+\.ts$/.test(pathname)) {
+    pathname = "/hls/segment";
+  } else if (/^\/dash\/seg\d+\.m4s$/.test(pathname)) {
+    url.searchParams.set("index", pathname.match(/\d+/)[0]);
     pathname = "/hls/segment";
   } else if (/^\/site\/[^/]+\.(bin|png)$/.test(pathname)) {
     // The files the pages under /site link to. Generated rather than

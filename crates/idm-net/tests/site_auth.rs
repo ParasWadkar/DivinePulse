@@ -186,3 +186,48 @@ async fn nothing_is_sent_to_a_server_that_never_asked() {
         "a server that never challenged must not have taught us a scheme",
     );
 }
+
+// ---------------------------------------------------------------- streams
+
+/// A stream is a list, perhaps a second list, perhaps a key, and then pieces
+/// by the hundred. Each was asked for as if nobody had signed in.
+async fn stream_from(
+    path: &str,
+    credential: Option<(&str, &str)>,
+) -> Result<Vec<u8>, idm_net::stream::StreamError> {
+    let server = MockServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = idm_net::stream::StreamOptions::new(dir.path());
+    options.http.auth = credential
+        .map(|(user, password)| Arc::new(AuthState::new(HttpCredential::new(user, password))));
+    let url = server.url(&format!("{path}?segments=24&size=32768"));
+    let report = idm_net::stream::download(&url, &options, |_| {}).await?;
+    Ok(std::fs::read(report.path).unwrap())
+}
+
+#[tokio::test]
+async fn a_stream_behind_a_password_is_let_in_at_every_piece() {
+    let wanted: Vec<u8> = (0..24 * 32768).map(byte_at).collect();
+    // Digest refuses a count it has seen before, and eight pieces are asked
+    // for at once.
+    for lock in ["/locked-basic", "/locked-digest"] {
+        // Two lists; a key and its pieces; and the other kind of stream.
+        for stream in ["/hls/master.m3u8", "/hls-aes/index.m3u8", "/dash/manifest.mpd"] {
+            let path = format!("{lock}{stream}");
+            let got = stream_from(&path, Some((USER, PASS))).await;
+            let got = got.unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert!(got == wanted, "{path}: {} bytes, and not the right ones", got.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stream_says_that_it_wants_a_password_or_another_one() {
+    for credential in [None, Some((USER, "nope"))] {
+        let error = stream_from("/locked-basic/hls/master.m3u8", credential).await.unwrap_err();
+        // What the window offers to sign in for.
+        assert!(matches!(error.cause(), idm_net::cause::Cause::Status(401)), "{error}");
+    }
+    let error = stream_from("/auth-ntlm-only", Some((USER, PASS))).await.unwrap_err();
+    assert!(error.to_string().contains("NTLM") || error.to_string().contains("Windows"), "{error}");
+}

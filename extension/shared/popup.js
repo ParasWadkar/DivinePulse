@@ -48,12 +48,16 @@ function render({ state = {}, settings = {} }) {
     $("pair").hidden = true;
   } else if (state.integrationEnabled === false) {
     box.className = "status warn";
-    box.textContent = "Browser integration is switched off inside DivinePulse.";
+    box.textContent = "Switched off in DivinePulse, under Settings, Browser Integration.";
     $("pair").hidden = true;
   } else if (state.paired === false) {
     box.className = "status warn";
-    box.textContent = "Waiting for you to approve this browser in DivinePulse.";
-    $("pair").hidden = false;
+    // Said only when it is so. After a no there is nothing in the app to
+    // approve, and somebody sent there to look for it would not find it.
+    box.textContent = state.waiting
+      ? "Waiting for you to approve this browser in DivinePulse."
+      : "This browser is not connected to DivinePulse.";
+    $("pair").hidden = Boolean(state.waiting);
   } else {
     box.className = "status ok";
     box.textContent = "Connected and paired.";
