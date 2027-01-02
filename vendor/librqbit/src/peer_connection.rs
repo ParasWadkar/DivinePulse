@@ -292,10 +292,19 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
         use tokio::io::AsyncWriteExt;
 
+        // DivinePulse: a peer with nothing to say says so once in two minutes, and
+        // one that is keeping us waiting for a turn has nothing to say. Ten seconds
+        // of it was taken for a dead connection, so nearly every peer that did not
+        // give at once was hung up on, and asked again later and later. One that
+        // owes us something is another matter: see `mind_the_silence`.
+        let silence = self
+            .options
+            .read_write_timeout
+            .unwrap_or_else(|| Duration::from_secs(150));
         let rwtimeout = self
             .options
             .read_write_timeout
-            .unwrap_or_else(|| Duration::from_secs(10));
+            .unwrap_or_else(|| Duration::from_secs(30));
 
         let extended_handshake: RwLock<Option<PeerExtendedMessageIds>> = RwLock::new(None);
         let extended_handshake_ref = &extended_handshake;
@@ -339,14 +348,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 trace!("sent bitfield");
             }
 
-            let len = Message::Unchoke.serialize(&mut *write_buf, &Default::default)?;
-            with_timeout(
-                "writing",
-                rwtimeout,
-                write.write_all(&write_buf[..len]).map_err(Error::Write),
-            )
-            .await?;
-            trace!("sent unchoke");
+            // DivinePulse: nobody is unchoked here. Who is sent to is settled once
+            // they say they want something: see `torrent_state/live/slots.rs`.
 
             let mut broadcast_closed = false;
 
@@ -477,7 +480,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
         let reader = async move {
             loop {
-                let message = read_buf.read_message(&mut read, rwtimeout).await?;
+                let message = read_buf.read_message(&mut read, silence).await?;
                 trace!("received: {:?}", &message);
 
                 tokio::task::yield_now().await;

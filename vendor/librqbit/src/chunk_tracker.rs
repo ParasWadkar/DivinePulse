@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use buffers::ByteBuf;
+use librqbit_core::constants::CHUNK_SIZE;
 use librqbit_core::lengths::{ChunkInfo, Lengths, ValidPieceIndex};
 use peer_binary_protocol::Piece;
 use tracing::{debug, trace};
@@ -252,6 +253,28 @@ impl ChunkTracker {
         self.have.as_slice()[id.get() as usize]
     }
 
+    /// DivinePulse: whether a piece is waiting for somebody to begin it.
+    pub fn is_piece_queued(&self, id: ValidPieceIndex) -> bool {
+        self.queue_pieces[id.get() as usize]
+    }
+
+    /// DivinePulse: which blocks of a piece are on disk.
+    pub fn chunks_here(&self, id: ValidPieceIndex) -> Option<&BS> {
+        self.chunk_status.get(self.lengths.chunk_range(id))
+    }
+
+    /// DivinePulse: how much has come of the pieces that are not whole yet.
+    pub fn bytes_in_part_pieces(&self) -> u64 {
+        self.lengths
+            .iter_piece_infos()
+            .filter(|piece| !self.is_piece_have(piece.piece_index))
+            .filter_map(|piece| {
+                let here = self.chunks_here(piece.piece_index)?.count_ones() as u64;
+                Some((here * u64::from(CHUNK_SIZE)).min(u64::from(piece.len)))
+            })
+            .sum()
+    }
+
     pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {
         if self
             .have
@@ -379,7 +402,8 @@ impl ChunkTracker {
             for idx in b.iter_ones() {
                 #[allow(clippy::cast_possible_truncation)]
                 if let Some(idx) = self.lengths.validate_piece_index(idx as u32) {
-                    self.mark_piece_broken_if_not_have(idx);
+                    // DivinePulse: what there is of it is as good as it was.
+                    self.requeue_begun_piece(idx);
                 }
             }
         }

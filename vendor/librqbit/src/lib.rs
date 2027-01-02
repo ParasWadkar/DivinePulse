@@ -84,6 +84,7 @@ pub mod watch;
 
 pub use error::{Error, Result};
 pub use file_info::local_names;
+pub use torrent_state::live::web_seed::{WebSeedStats, web_seeds_in};
 
 pub use api::Api;
 pub use api_error::{ApiError, WithStatus, WithStatusError};

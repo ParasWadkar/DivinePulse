@@ -188,6 +188,14 @@ fn display_name(address: &str) -> Option<String> {
     None
 }
 
+/// The web servers a magnet names that hold what it names, in its `ws`.
+pub(crate) fn web_seeds(address: &str) -> Vec<url::Url> {
+    query_pairs(address)
+        .filter(|(key, _)| key.eq_ignore_ascii_case("ws"))
+        .filter_map(|(_, value)| percent_decode(value).parse().ok())
+        .collect()
+}
+
 /// The query parameters of a URI, as borrowed key/value pairs.
 ///
 /// Written out rather than taken from a URL parser because a magnet link is
@@ -406,6 +414,16 @@ mod tests {
             Source::parse(&link).unwrap().provisional_name(),
             "Ubuntu 24.04.1 Desktop (amd64)"
         );
+    }
+
+    #[test]
+    fn a_magnet_may_say_which_web_servers_have_it() {
+        let hash = "a".repeat(40);
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{hash}&ws=https%3A%2F%2Fa.b%2Fx%2520y.iso&WS=http://c.d/&ws=nonsense"
+        );
+        let named: Vec<_> = web_seeds(&magnet).iter().map(ToString::to_string).collect();
+        assert_eq!(named, ["https://a.b/x%20y.iso", "http://c.d/"]);
     }
 
     #[test]

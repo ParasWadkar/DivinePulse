@@ -1,4 +1,11 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
 use dashmap::DashMap;
 use librqbit_core::lengths::ValidPieceIndex;
@@ -6,7 +13,7 @@ use parking_lot::RwLock;
 
 use crate::{
     Error,
-    torrent_state::utils::{TimedExistence, atomic_inc},
+    torrent_state::utils::{TimedExistence, atomic_dec, atomic_inc},
     type_aliases::{BF, PeerHandle},
 };
 
@@ -23,6 +30,8 @@ pub(crate) struct PeerStates {
     pub live_outgoing_peers: RwLock<HashSet<PeerHandle>>,
     pub stats: AggregatePeerStatsAtomic,
     pub states: DashMap<PeerHandle, Peer>,
+    /// DivinePulse: how many connected peers have each piece.
+    pub copies: Box<[AtomicU32]>,
 }
 
 impl Drop for PeerStates {
@@ -34,6 +43,29 @@ impl Drop for PeerStates {
 }
 
 impl PeerStates {
+    /// DivinePulse: see `copies`.
+    pub fn copies_of(&self, piece: ValidPieceIndex) -> u32 {
+        self.copies
+            .get(piece.get_usize())
+            .map_or(0, |copies| copies.load(Ordering::Relaxed))
+    }
+
+    pub fn forget_copies(&self, had: &BF) {
+        for piece in had.iter_ones() {
+            if let Some(copies) = self.copies.get(piece) {
+                atomic_dec(copies);
+            }
+        }
+    }
+
+    fn count_copies(&self, has: &BF) {
+        for piece in has.iter_ones() {
+            if let Some(copies) = self.copies.get(piece) {
+                atomic_inc(copies);
+            }
+        }
+    }
+
     pub fn stats(&self) -> AggregatePeerStats {
         self.stats.snapshot()
     }
@@ -118,6 +150,8 @@ impl PeerStates {
         total_pieces: usize,
     ) -> Option<()> {
         self.with_live_mut(handle, "update_bitfield", |live| {
+            self.forget_copies(&live.bitfield);
+            self.count_copies(&bitfield);
             live.bitfield = bitfield;
             self.update_seeder_flag(live, total_pieces);
         })
@@ -159,12 +193,7 @@ impl PeerStates {
         Some(prev)
     }
 
-    pub(crate) fn on_steal(
-        &self,
-        from_peer: SocketAddr,
-        to_peer: SocketAddr,
-        stolen_idx: ValidPieceIndex,
-    ) {
+    pub(crate) fn on_steal(&self, from_peer: SocketAddr, to_peer: SocketAddr) {
         self.with_peer(to_peer, |p| {
             atomic_inc(&p.stats.counters.times_i_stole);
         });
@@ -173,10 +202,6 @@ impl PeerStates {
         });
         self.stats.inc_steals();
         self.session_stats.inc_steals();
-
-        self.with_live_mut(from_peer, "send_cancellations", |live| {
-            live.cancel_inflight_requests_for_piece(stolen_idx);
-        });
     }
 }
 
@@ -203,6 +228,7 @@ mod tests {
             live_outgoing_peers: Default::default(),
             stats: Default::default(),
             states: Default::default(),
+            copies: Default::default(),
         }
     }
 

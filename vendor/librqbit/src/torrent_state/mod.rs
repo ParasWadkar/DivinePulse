@@ -197,6 +197,10 @@ pub struct ManagedTorrentShared {
 
     pub(crate) download_gate: RwLock<Option<Arc<dyn crate::limits::DownloadGate>>>,
 
+    /// DivinePulse: see `set_web_seeds`.
+    pub(crate) web_seeds: RwLock<Vec<url::Url>>,
+    pub(crate) web_seeds_changed: Notify,
+
     pub(crate) client_name_and_version: String,
 }
 
@@ -239,6 +243,13 @@ impl ManagedTorrent {
     /// place of the session's. At once, and through a pause.
     pub fn set_download_gate(&self, gate: Arc<dyn crate::limits::DownloadGate>) {
         *self.shared.download_gate.write() = Some(gate);
+    }
+
+    /// DivinePulse: web servers that hold what this torrent holds. At once, and
+    /// through a pause; one being used already is not stopped by being left out.
+    pub fn set_web_seeds(&self, seeds: Vec<url::Url>) {
+        *self.shared.web_seeds.write() = seeds;
+        self.shared.web_seeds_changed.notify_waiters();
     }
 
     /// The resolved on-disk folder this torrent's files are written under.

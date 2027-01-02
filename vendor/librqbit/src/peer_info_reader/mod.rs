@@ -56,7 +56,13 @@ pub(crate) async fn read_metainfo_from_peer(
         info_hash,
         peer_id,
         handler,
-        peer_connection_options,
+        // DivinePulse: this one is asked a question at once, so silence is an answer.
+        Some(PeerConnectionOptions {
+            read_write_timeout: peer_connection_options
+                .and_then(|options| options.read_write_timeout)
+                .or(Some(std::time::Duration::from_secs(10))),
+            ..peer_connection_options.unwrap_or_default()
+        }),
         spawner,
         connector,
     );

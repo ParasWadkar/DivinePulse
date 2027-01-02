@@ -81,7 +81,9 @@ against the same code with the change:
 
 The rivals were not raced at these sizes either.
 
-Torrents were compared separately: qBittorrent was about 16% ahead. See
+Torrents were compared separately: qBittorrent was about 16% ahead then. Since the
+torrent engine was rewritten on 2 January 2027 the two are level on a real torrent
+that fills the line, and ours is quicker in nine pretend swarms. See
 [the benchmark notes](../tests/bench/results/README.md).
 
 ## Against Internet Download Manager

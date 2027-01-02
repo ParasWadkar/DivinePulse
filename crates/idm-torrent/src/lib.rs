@@ -188,9 +188,26 @@ pub struct Listing {
     bytes: bytes::Bytes,
     /// Peers met while looking the metadata up, so the real start is warm.
     peers: Vec<std::net::SocketAddr>,
+    /// Web servers that hold the same files, which are fetched from as well.
+    web_seeds: Vec<url::Url>,
 }
 
 impl Listing {
+    /// Adds the web servers `source` names itself.
+    ///
+    /// A magnet's are in the link and nowhere else, so a listing read from
+    /// what the swarm or the session had to say does not know of them.
+    pub fn with_web_seeds_of(mut self, source: &Source) -> Self {
+        if let Source::Magnet(address) = source {
+            for seed in source::web_seeds(address) {
+                if !self.web_seeds.contains(&seed) {
+                    self.web_seeds.push(seed);
+                }
+            }
+        }
+        self
+    }
+
     /// Whether this is one bare file rather than a folder of them.
     ///
     /// Not the same as holding one file: a torrent can be a folder with a
@@ -587,7 +604,8 @@ impl Torrents {
     /// carries the resolved bytes and the peers it met: starting from those
     /// does not look anything up a second time.
     pub async fn inspect(&self, source: &Source) -> Result<Listing> {
-        self.list(self.describe(source)?, source.provisional_name()).await
+        let listing = self.list(self.describe(source)?, source.provisional_name()).await?;
+        Ok(listing.with_web_seeds_of(source))
     }
 
     async fn list(&self, add: AddTorrent<'_>, or_called: String) -> Result<Listing> {
@@ -647,6 +665,7 @@ impl Torrents {
             info_hash: listed.info_hash.as_string(),
             suggested: listed.only_files,
             files,
+            web_seeds: librqbit::web_seeds_in(&listed.torrent_bytes),
             bytes: listed.torrent_bytes,
             peers: listed.seen_peers,
         })
@@ -690,14 +709,17 @@ impl Torrents {
         gate: Arc<dyn Gate>,
     ) -> Result<Torrent> {
         let chosen = only_files.map(|chosen| vet_selection(listing, chosen)).transpose()?;
-        self.add_bytes(
-            AddTorrent::from_bytes(listing.bytes.clone()),
-            output_dir,
-            Some(listing.peers.clone()),
-            chosen,
-            Some(gate),
-        )
-        .await
+        let torrent = self
+            .add_bytes(
+                AddTorrent::from_bytes(listing.bytes.clone()),
+                output_dir,
+                Some(listing.peers.clone()),
+                chosen,
+                Some(gate),
+            )
+            .await?;
+        torrent.handle.set_web_seeds(listing.web_seeds.clone());
+        Ok(torrent)
     }
 
     /// Adds a torrent and starts it, without asking anybody anything.
@@ -862,12 +884,30 @@ impl Torrent {
     }
 
     pub fn progress(&self) -> Progress {
+        let live = self.handle.live();
+        let swarm = translate(self.handle.stats());
+        // A web server that gives is one more who has it all. Left out, a
+        // torrent arriving at full speed from one alone would say nobody is
+        // there.
+        let servers = live
+            .as_ref()
+            .map_or(0, |live| live.web_seeds().iter().filter(|seed| seed.working).count() as u32);
         Progress {
             // Asked of the estimator directly: the statistics carry the same
             // figure in a wrapper that can only be printed.
-            eta: self.handle.live().and_then(|live| live.down_speed_estimator().time_remaining()),
-            ..translate(self.handle.stats())
+            eta: live.and_then(|live| live.down_speed_estimator().time_remaining()),
+            peers: swarm.peers + servers,
+            seeders: swarm.seeders + servers,
+            ..swarm
         }
+    }
+
+    /// What has come of pieces that are not whole yet.
+    ///
+    /// [`Progress::downloaded`] leaves it out, because none of it is checked.
+    /// Other programs count it, so a comparison with one has to.
+    pub fn unchecked(&self) -> u64 {
+        self.handle.live().map_or(0, |live| live.get_unchecked_bytes())
     }
 
     /// Changes which files are wanted, while it runs.
@@ -888,6 +928,9 @@ impl Torrent {
     }
 
     /// Who is connected right now, biggest suppliers first.
+    ///
+    /// Web servers among them: they supply like anybody else, and somebody
+    /// wondering where it all comes from wants to know.
     pub fn peers(&self) -> Vec<Peer> {
         let Some(live) = self.handle.live() else { return Vec::new() };
         let mut peers: Vec<Peer> = live
@@ -902,6 +945,15 @@ impl Torrent {
                 uploaded: peer.counters.uploaded_bytes,
                 incoming: peer.counters.incoming_connections > 0,
             })
+            .chain(live.web_seeds().into_iter().filter(|seed| seed.working).map(|seed| Peer {
+                // Without its path, for the reason trackers go without.
+                address: seed.url.host_str().unwrap_or_default().to_owned(),
+                client: Some("Web server".to_owned()),
+                transport: Some(seed.url.scheme().to_owned()),
+                fetched: seed.fetched_bytes,
+                uploaded: 0,
+                incoming: false,
+            }))
             .collect();
         peers.sort_by(|a, b| b.fetched.cmp(&a.fetched).then_with(|| a.address.cmp(&b.address)));
         peers
@@ -1109,6 +1161,15 @@ mod tests {
     impl Limit {
         fn new(limiter: Arc<RateLimiter>) -> Arc<Self> {
             Arc::new(Self(Purse::new(limiter)))
+        }
+    }
+
+    /// No limit of any kind.
+    struct Open;
+
+    impl Gate for Open {
+        fn pass(&self, _: NonZeroU32) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(std::future::ready(()))
         }
     }
 
@@ -1588,6 +1649,229 @@ mod tests {
         println!("{took:.2} s, {extra:.1}% fetched twice");
         assert!(extra < 10.0, "{extra:.1}% fetched twice; it was 12 before, and 3 after");
         assert_eq!(std::fs::read(dir.path().join("got").join("film.bin")).unwrap(), body);
+    }
+
+    /// A peer with all of it that gives in turns: it takes requests, answers
+    /// `each` of them, and then chokes, which throws the rest away. A moment
+    /// later it unchokes again.
+    async fn peer_who_takes_turns(
+        torrent: &[u8],
+        body: Vec<u8>,
+        each: usize,
+    ) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hash = librqbit::torrent_from_bytes(torrent).unwrap().info_hash;
+        let pieces = body.len().div_ceil(2 << 20);
+        let door = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = door.local_addr().unwrap();
+        let body = Arc::new(body);
+        tokio::spawn(async move {
+            while let Ok((mut caller, _)) = door.accept().await {
+                let body = Arc::clone(&body);
+                tokio::spawn(async move {
+                    let mut hello = [0u8; 68];
+                    caller.read_exact(&mut hello).await?;
+                    hello[20..28].fill(0);
+                    hello[28..48].copy_from_slice(&hash.0);
+                    hello[48..].copy_from_slice(b"-TT0001-taking--turn");
+                    caller.write_all(&hello).await?;
+                    let mut has = vec![0u8; pieces.div_ceil(8)];
+                    for piece in 0..pieces {
+                        has[piece / 8] |= 0x80 >> (piece % 8);
+                    }
+                    caller.write_u32(1 + has.len() as u32).await?;
+                    caller.write_u8(5).await?;
+                    caller.write_all(&has).await?;
+
+                    const CHOKE: [u8; 5] = [0, 0, 0, 1, 0];
+                    const UNCHOKE: [u8; 5] = [0, 0, 0, 1, 1];
+                    caller.write_all(&UNCHOKE).await?;
+                    let mut answered = 0;
+                    loop {
+                        let mut said = vec![0u8; caller.read_u32().await? as usize];
+                        caller.read_exact(&mut said).await?;
+                        if said.first() != Some(&6) {
+                            continue;
+                        }
+                        if answered == each {
+                            // With more asked for and not answered, which is how
+                            // a turn ends.
+                            caller.write_all(&CHOKE).await?;
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            // What had come in before it heard goes unheard too.
+                            let mut unheard = [0u8; 65536];
+                            while caller.try_read(&mut unheard).is_ok_and(|n| n > 0) {}
+                            caller.write_all(&UNCHOKE).await?;
+                            answered = 0;
+                            continue;
+                        }
+                        let word = |at: usize| {
+                            u32::from_be_bytes(said[at..at + 4].try_into().unwrap()) as usize
+                        };
+                        let (piece, begin, length) = (word(1), word(5), word(9));
+                        let from = piece * (2 << 20) + begin;
+                        caller.write_u32(9 + length as u32).await?;
+                        caller.write_u8(7).await?;
+                        caller.write_all(&said[1..9]).await?;
+                        caller.write_all(&body[from..from + length]).await?;
+                        answered += 1;
+                    }
+                    #[allow(unreachable_code)]
+                    std::io::Result::Ok(())
+                });
+            }
+        });
+        address
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_gives_in_turns_is_asked_again_each_time() {
+        // Nearly everybody in a busy swarm does. What was asked for when a turn
+        // ended was waited for and never asked for again, until the peer was
+        // given up on for its silence.
+        let dir = tempfile::tempdir().unwrap();
+        let (_, body, torrent) = something_to_share(dir.path(), 4 << 20).await;
+        let door = peer_who_takes_turns(&torrent, body.clone(), 20).await;
+
+        let taker = Torrents::offline(dir.path(), dir.path().join("got")).await.unwrap();
+        let running = taker
+            .add_bytes(
+                AddTorrent::from_bytes(torrent),
+                &dir.path().join("got"),
+                Some(vec![door]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(comes_to(&running).await, Phase::Finished);
+        assert!(std::fs::read(dir.path().join("got").join("film.bin")).unwrap() == body);
+    }
+
+    /// A web server for the files in `folder`, and how often it was asked.
+    ///
+    /// `spoil` changes what it says to a request for a file: nothing, or
+    /// bytes that are not the file's, or that there is no such thing.
+    async fn web_server(
+        folder: PathBuf,
+        spoil: fn(&mut Vec<u8>) -> bool,
+    ) -> (url::Url, Arc<std::sync::atomic::AtomicU32>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let door = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = format!("http://{}/", door.local_addr().unwrap()).parse().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counting = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut caller, _)) = door.accept().await {
+                let (folder, asked) = (folder.clone(), Arc::clone(&counting));
+                tokio::spawn(async move {
+                    let (from, mut to) = caller.split();
+                    let mut lines = BufReader::new(from).lines();
+                    while let Ok(Some(request)) = lines.next_line().await {
+                        let path = request.split(' ').nth(1).unwrap().replace("%20", " ");
+                        let mut range = (0, 0);
+                        while let Ok(Some(line)) = lines.next_line().await
+                            && !line.is_empty()
+                        {
+                            if let Some((_, bytes)) = line.split_once("bytes=") {
+                                let (from, to) = bytes.split_once('-').unwrap();
+                                range = (from.parse().unwrap(), to.parse::<usize>().unwrap() + 1);
+                            }
+                        }
+                        asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Ok(whole) = std::fs::read(folder.join(path.trim_start_matches('/')))
+                        else {
+                            let _ =
+                                to.write_all(b"HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n").await;
+                            continue;
+                        };
+                        let mut part = whole[range.0..range.1].to_vec();
+                        if !spoil(&mut part) {
+                            let _ =
+                                to.write_all(b"HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n").await;
+                            continue;
+                        }
+                        let head = format!(
+                            "HTTP/1.1 206 Part\r\nContent-Length: {}\r\n\
+                             Content-Range: bytes {}-{}/{}\r\n\r\n",
+                            part.len(),
+                            range.0,
+                            range.1 - 1,
+                            whole.len()
+                        );
+                        let _ = to.write_all(head.as_bytes()).await;
+                        let _ = to.write_all(&part).await;
+                    }
+                });
+            }
+        });
+        (address, asked)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_torrent_nobody_is_sharing_comes_from_the_web_server_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("web").join("a set");
+        std::fs::create_dir_all(shared.join("inner")).unwrap();
+        // Uneven on purpose, so that pieces lie across the files.
+        let files =
+            [("one.bin", 3_000_001), ("inner/two.bin", 77), ("inner/z three.bin", 5_123_456)];
+        for (name, size) in files {
+            let body: Vec<u8> =
+                (0..size as u32).map(|n| (n.wrapping_mul(2654435761) >> 24) as u8).collect();
+            std::fs::write(shared.join(name), body).unwrap();
+        }
+        let made = librqbit::create_torrent(
+            &shared,
+            librqbit::CreateTorrentOptions { piece_length: Some(1 << 18), ..Default::default() },
+            &librqbit::spawn_utils::BlockingSpawner::new(2),
+        )
+        .await
+        .unwrap();
+        let (server, _) = web_server(dir.path().join("web"), |_| true).await;
+
+        let taker = Torrents::offline(dir.path(), dir.path().join("got")).await.unwrap();
+        let magnet = format!("magnet:?xt=urn:btih:{}&ws={server}", "a".repeat(40));
+        let listing = taker
+            .inspect_bytes(made.as_bytes().unwrap())
+            .await
+            .unwrap()
+            .with_web_seeds_of(&Source::parse(&magnet).unwrap());
+        let gate = Arc::new(Open);
+        let running =
+            taker.start_listed(&listing, &dir.path().join("got"), None, gate).await.unwrap();
+        assert_eq!(comes_to(&running).await, Phase::Finished);
+        for (name, _) in files {
+            let (was, is) = (shared.join(name), dir.path().join("got").join(name));
+            assert!(std::fs::read(was).unwrap() == std::fs::read(is).unwrap(), "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_web_server_that_is_no_use_is_left_alone_and_costs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, body, torrent) = something_to_share(dir.path(), 16 << 20).await;
+        let (_sharer, door) = sharer(&shared, &torrent, Some(8 << 20)).await;
+        let (refuses, refused) = web_server(shared.clone(), |_| false).await;
+        let (lies, lied) = web_server(shared.clone(), |part| {
+            part.fill(7);
+            true
+        })
+        .await;
+
+        let taker = Torrents::offline(dir.path(), dir.path().join("got")).await.unwrap();
+        let mut listing = taker.inspect_bytes(torrent.into()).await.unwrap();
+        listing.peers = vec![door];
+        listing.web_seeds = vec![refuses, lies];
+        let gate = Arc::new(Open);
+        let running =
+            taker.start_listed(&listing, &dir.path().join("got"), None, gate).await.unwrap();
+        assert_eq!(comes_to(&running).await, Phase::Finished);
+        assert!(std::fs::read(dir.path().join("got").join("film.bin")).unwrap() == body);
+        let count =
+            |asked: &std::sync::atomic::AtomicU32| asked.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(count(&refused), 1);
+        assert!((1..=4).contains(&count(&lied)), "asked {} times", count(&lied));
     }
 
     #[test]

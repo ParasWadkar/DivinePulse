@@ -108,7 +108,10 @@ an extension you have not approved.
   and how much is leeching. A magnet link does not know its own name until the
   swarm tells it, so a new one sits briefly under whatever name the link
   carried. One with more than one file asks which of them you actually want
-  before it fetches anything, and puts them in a folder of their own.
+  before it fetches anything, and puts them in a folder of their own. Some
+  torrents, most Linux images among them, also name a web server that has the
+  same files. That is fetched from as well, so they arrive even when nobody is
+  sharing them.
 - **Inside a torrent.** **Details** on its row shows each file with its own
   progress, who you are connected to, and its trackers. Tick or untick files
   while it runs. **In order** fetches one file from the beginning, so a video

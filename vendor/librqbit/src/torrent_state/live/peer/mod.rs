@@ -3,9 +3,10 @@ pub mod stats;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
+use std::time::Instant;
 
 use librqbit_core::hash_id::Id20;
-use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
+use librqbit_core::lengths::ChunkInfo;
 use peer_binary_protocol::{Message, Request};
 
 use tokio::sync::{
@@ -40,7 +41,7 @@ impl Peer {
         counters: &PeerStates,
         connection_kind: ConnectionKind,
     ) -> Self {
-        let state = PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind));
+        let state = PeerState::Live(LivePeerState::new(peer_id, tx, connection_kind));
         for counter in [&counters.session_stats, &counters.stats] {
             counter.inc(&state);
         }
@@ -155,6 +156,10 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.incdec(&self.state, &new);
         }
+        // DivinePulse: what it had is no longer to be had from it.
+        if let PeerState::Live(live) = &self.state {
+            counters.forget_copies(&live.bitfield);
+        }
         if let Some(addr) = self.outgoing_address {
             if matches!(&self.state, PeerState::Live(..)) {
                 counters.live_outgoing_peers.write().remove(&addr);
@@ -213,7 +218,7 @@ impl Peer {
         match self.take_state(counters) {
             PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {
                 self.set_state(
-                    PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind)),
+                    PeerState::Live(LivePeerState::new(peer_id, tx, connection_kind)),
                     counters,
                 );
             }
@@ -234,7 +239,7 @@ impl Peer {
                 _ => unreachable!(),
             };
             self.set_state(
-                PeerState::Live(LivePeerState::new(peer_id, tx, false, conn_kind)),
+                PeerState::Live(LivePeerState::new(peer_id, tx, conn_kind)),
                 counters,
             );
             self.get_live_mut()
@@ -256,6 +261,14 @@ pub(crate) struct LivePeerState {
     pub client_name: Option<String>,
 
     pub peer_interested: bool,
+
+    /// DivinePulse: whether this one is being sent to, which is to say not
+    /// choked. See `slots.rs`.
+    pub has_slot: bool,
+
+    /// DivinePulse: when it connected, and when it last sent anything asked for.
+    pub since: Instant,
+    pub last_gave: Option<Instant>,
 
     // This is used to track the pieces the peer has.
     pub bitfield: BF,
@@ -283,16 +296,14 @@ pub(crate) struct LivePeerState {
 }
 
 impl LivePeerState {
-    pub fn new(
-        peer_id: Id20,
-        tx: PeerTx,
-        initial_interested: bool,
-        connection_kind: ConnectionKind,
-    ) -> Self {
+    pub fn new(peer_id: Id20, tx: PeerTx, connection_kind: ConnectionKind) -> Self {
         LivePeerState {
             peer_id,
             client_name: None,
-            peer_interested: initial_interested,
+            peer_interested: false,
+            has_slot: false,
+            since: Instant::now(),
+            last_gave: None,
             bitfield: BF::default(),
             seeder: false,
             inflight_requests: Default::default(),
@@ -321,6 +332,7 @@ impl LivePeerState {
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
         if self.inflight_requests.remove(chunk) {
+            self.last_gave = Some(Instant::now());
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }
@@ -329,37 +341,40 @@ impl LivePeerState {
             // This may be any unexpected chunk, not necessarily the exact canceled
             // one, but the tolerance is bounded by cancels we sent.
             self.late_cancelled_request_tolerance -= 1;
-            RemoveInflightRequestResult::LateCanceled
+            RemoveInflightRequestResult::Late
         } else {
             RemoveInflightRequestResult::Unexpected
         }
     }
 
-    pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
-        let tx = &self.tx;
-        let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
-        let before = self.inflight_requests.len();
-        self.inflight_requests.retain(|req| {
-            if req.piece_index == piece {
-                let _ = tx.send(WriterRequest::Message(Message::Cancel(Request {
-                    index: piece.get(),
-                    begin: req.offset,
-                    length: req.size,
+    /// DivinePulse: tells the peer not to bother with a block after all.
+    pub fn call_off(&mut self, block: &ChunkInfo) {
+        if self.inflight_requests.remove(block) {
+            let _ = self
+                .tx
+                .send(WriterRequest::Message(Message::Cancel(Request {
+                    index: block.piece_index.get(),
+                    begin: block.offset,
+                    length: block.size,
                 })));
-                *late_cancelled_request_tolerance += 1;
-                false
-            } else {
-                true
-            }
-        });
-
-        if self.inflight_requests.len() != before {
+            self.late_cancelled_request_tolerance += 1;
             self.request_slots_changed.notify_waiters();
         }
     }
 
-    pub fn inflight_requests(&self) -> impl Iterator<Item = &InflightRequest> {
-        self.inflight_requests.iter()
+    /// DivinePulse: a peer that chokes forgets what it was asked for. What it
+    /// had already sent may still be on its way.
+    pub fn forget_requests(&mut self) {
+        #[allow(clippy::cast_possible_truncation)]
+        let asked = self.inflight_requests.len() as u32;
+        self.late_cancelled_request_tolerance += asked;
+        self.inflight_requests.clear();
+        self.request_slots_changed.notify_waiters();
+    }
+
+    /// DivinePulse: whether a request is still to be sent, or answered.
+    pub fn is_asked_for(&self, block: &ChunkInfo) -> bool {
+        self.inflight_requests.contains(block)
     }
 
     pub fn inflight_requests_debug(&self) -> &HashSet<InflightRequest> {
@@ -369,6 +384,7 @@ impl LivePeerState {
 
 pub(crate) enum RemoveInflightRequestResult {
     Expected,
-    LateCanceled,
+    /// DivinePulse: given up on, or called off, and here all the same.
+    Late,
     Unexpected,
 }

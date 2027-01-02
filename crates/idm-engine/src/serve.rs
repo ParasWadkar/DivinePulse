@@ -3438,7 +3438,7 @@ async fn run_torrent(
                 None => None,
             };
             let listing = match (held, &source) {
-                (Some(held), _) => held,
+                (Some(held), source) => held.with_web_seeds_of(source),
                 // Asked for as any other file at that address would be. The
                 // library sends no cookies, no password and goes round the
                 // proxy, and a tracker's links are mostly behind a sign-in.

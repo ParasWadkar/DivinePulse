@@ -117,7 +117,7 @@ pub struct Session {
     listen_addr: Option<SocketAddr>,
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
-    reqwest_client: reqwest::Client,
+    pub(crate) reqwest_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -730,6 +730,18 @@ impl Session {
                 };
 
                 builder
+                    // DivinePulse: a server out there has no business sending
+                    // anybody to an address on their own network.
+                    .redirect(reqwest::redirect::Policy::custom(|next| {
+                        use crate::torrent_state::live::web_seed::is_local;
+                        let strays =
+                            is_local(next.url()) && !next.previous().last().is_some_and(is_local);
+                        if strays || next.previous().len() > 10 {
+                            next.error("sent somewhere it should not go")
+                        } else {
+                            next.follow()
+                        }
+                    }))
                     .user_agent(&client_name_and_version)
                     .build()
                     .context("error building HTTP(S) client")?
@@ -1381,6 +1393,8 @@ impl Session {
                 session: Arc::downgrade(self),
                 magnet_name: name,
                 download_gate: RwLock::new(self.download_gate.clone()),
+                web_seeds: Default::default(),
+                web_seeds_changed: Default::default(),
                 client_name_and_version: self.client_name_and_version.clone(),
             });
 

@@ -109,7 +109,7 @@ before the cause was fixed (0.3.2).
 
 **What the app does not do**, and these are deliberate, not missing: no protocol
 encryption for BitTorrent (librqbit has none at all — a real gap against
-qBittorrent); no web seeds; no forced recheck or reannounce; no per-file torrent
+qBittorrent); no forced recheck or reannounce; no per-file torrent
 priorities beyond include/exclude; DRM video; deleting a file Defender objected to.
 
 ---

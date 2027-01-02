@@ -16,7 +16,7 @@ numbers below describe 0.7.0, before them.
 | 3 | Take work from slow connections, by their speed and not by fixed sizes | 10.6 s | 2.7 s | built |
 | 4 | Use the first request to fetch data | 0.82 s for 1 MiB far away | 0.55 s | built |
 | 5 | Settle on fewer connections sooner when they share one limit | | at most about 2% | not tried, medium |
-| 6 | Waste less on slow torrent peers | | up to about 16% | not tried, large |
+| 6 | Waste less on slow torrent peers | 16% behind qBittorrent | level with it | built |
 
 The first three were where the big losses were. The throwaway code they were first
 tried with is kept as
@@ -169,7 +169,10 @@ gains only a quarter of a second. The rule stays.
   runs](https://arxiv.org/pdf/1708.03053). We find it too, but late, and cut
   connections on the way cost up to 5% extra data on a shared limit in 0.7.0.
 - **Torrents.** The gap to qBittorrent is data fetched twice when a peer is slow.
-  That lives inside librqbit, so it is a separate and larger piece of work.
+  **Built:** what is asked of whom was written anew inside librqbit. Waste turned
+  out to be the smaller part of it. Peers who choke and unchoke by turns, as nearly
+  all do, were being hung up on. See [what is
+  different](../vendor/librqbit/CHANGES.md).
 
 ## Before calling it the fastest
 

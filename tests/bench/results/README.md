@@ -525,6 +525,51 @@ other programs, but over one quiet minute 1.11 MB/s came in and 0.92 was kept,
 so roughly a sixth goes to waste even at the best of times. That is where the
 gap is, and where to look next.
 
+## Torrents again, with the engine rewritten (2027-01-02)
+
+Real swarms differ every minute, so most of this was run in pretend ones:
+[`swarm-server.mjs`](../swarm-server.mjs) plays peers on this machine that are
+slow, far away, take turns or never answer, and
+[`swarm.mjs`](../swarm.mjs) sends each program in and compares every byte of what
+it comes back with. Three rounds each, medians in seconds, 90 s at most:
+
+| Scene | DivinePulse now | qBittorrent 5.2.3 | DivinePulse 0.8.5 |
+|---|---|---|---|
+| steady: 8 peers of 1.5 MB/s | **17.2** | 24.1 | **17.2** |
+| turns: 20 peers, 8 s on and 12 s off | **21.5** | 30.0 | 52.9 |
+| patient: good peers who keep you waiting 15 to 26 s | **31.5** | 40.7 | 13% done |
+| mixed: 3 good, 12 slow, 5 who never answer | **15.8** | 24.1 | 16.5 |
+| line: the same on a line of 1.2 MB/s | **28.4** | 36.0 | 31.2 |
+| trade: peers who send to those who send to them | **23.3** | 37.7 | 98% done |
+| web: 3 slow peers and a web server | **16.0** | 25.3 | 59% done |
+| crowd: 260 peers who give nothing, 10 who do | 59.6 | 33% done | **58.0** |
+| far: 3 peers of 40 MB/s, 180 ms away | **8.2** | 15.1 | 24.9 |
+
+And the real Debian 13.8.0 netinst torrent, from empty, 60 seconds at a time,
+taking turns at going first, in MB:
+
+| | 1 | 2 | 3 | 4 | median |
+|---|---|---|---|---|---|
+| DivinePulse now | 56.0 | 62.7 | 59.8 | 62.4 | **61.1** |
+| qBittorrent 5.2.3 | 61.3 | 63.6 | 58.7 | 50.9 | **60.0** |
+
+- **On the real torrent the two are level**, where qBittorrent was 16% ahead in
+  December. Both fill the line, which is about 1 MB/s, so there is nothing left on
+  this one to be quicker with. Three rounds earlier the same day, before web
+  servers were used, gave 58.7 for us, 59.0 for qBittorrent and 43.8 for 0.8.5.
+- **The pretend scenes were written by us**, to hold what goes wrong in real
+  swarms, and the engine was worked on until it did well in them. They show what
+  each program does when the line is not the limit. They are not a survey of
+  real swarms.
+- **qBittorrent ran as it comes.** In `crowd` it meets its own default of 100
+  connections to a torrent, and would do better with that raised.
+- `trade` is the scene that varies: one round of ours took 34.5 s. Both programs
+  were held to 400 KB/s up in it.
+- qBittorrent counts blocks of pieces it has not finished, so in the real runs
+  they are counted for us too. Nothing is counted twice.
+- In 20 seconds of the real torrent, 11.7 of 20.5 MB came from Debian's own web
+  server, which the torrent names.
+
 ## Against the other download managers (2026-12-25)
 
 Eight programs, seven kinds of server, one 64 MiB file: see
